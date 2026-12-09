@@ -137,6 +137,12 @@ let
       i18n.defaultLocale = lib.mkForce "C.UTF-8";
       i18n.supportedLocales = lib.mkForce [ "C.UTF-8/UTF-8" ];
 
+      # Default Claude Code entrypoint to `sandy` (matching xmpp-agent-tools and
+      # agentbridge) so headless `claude -p` jobs do not default to `sdk-cli`
+      # (anthropics/claude-code#97074: ~1.8x-3x faster 5h subscription window
+      # drain). `lib.mkDefault` lets a consumer module override without collision.
+      environment.variables.CLAUDE_CODE_ENTRYPOINT = lib.mkDefault "sandy";
+
       # The login shell exports each staged secret as its `$NAME`, then prints
       # the READY_MARKER once it is up and reading — so the injected command (a
       # child `sh` of this login shell) inherits the secrets, and sandy injects
@@ -157,6 +163,9 @@ let
               [ -f "$f" ] && export "''${f##*/}=$(cat "$f")"
             done
           fi
+          case "''${CLAUDE_CODE_ENTRYPOINT:-}" in
+            "" | sdk-*) export CLAUDE_CODE_ENTRYPOINT="sandy" ;;
+          esac
           # Arbitrary guest paths: sandy writes a tab-separated manifest
           # (sandy's INPUT_MANIFEST_NAME) listing each input that asked to appear
           # at an absolute path; symlink each one to its staged entry. Line 1 is
