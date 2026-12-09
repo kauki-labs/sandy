@@ -530,6 +530,7 @@
                   nativeBuildInputs = [ pkgs.bash ];
                 }
                 ''
+                  set -euo pipefail
                   run_init() {
                     local init_val="$1"
                     if [ "$init_val" = "__UNSET__" ]; then
@@ -549,7 +550,9 @@
                   }
                   expect_ep "unset becomes sandy" "__UNSET__" "sandy"
                   expect_ep "empty becomes sandy" "" "sandy"
+                  expect_ep "whitespace becomes sandy" "   " "sandy"
                   expect_ep "sdk-cli overridden to sandy" "sdk-cli" "sandy"
+                  expect_ep "SDK-CLI overridden to sandy" "SDK-CLI" "sandy"
                   expect_ep "sdk-ts overridden to sandy" "sdk-ts" "sandy"
                   expect_ep "custom non-sdk-* preserved" "lab" "lab"
                   touch "$out"

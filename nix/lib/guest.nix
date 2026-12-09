@@ -164,7 +164,7 @@ let
             done
           fi
           case "''${CLAUDE_CODE_ENTRYPOINT:-}" in
-            "" | sdk-*) export CLAUDE_CODE_ENTRYPOINT="sandy" ;;
+            "" | *[[:space:]]* | [sS][dD][kK]-*) export CLAUDE_CODE_ENTRYPOINT="sandy" ;;
           esac
           # Arbitrary guest paths: sandy writes a tab-separated manifest
           # (sandy's INPUT_MANIFEST_NAME) listing each input that asked to appear
