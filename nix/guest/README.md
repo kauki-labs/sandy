@@ -18,7 +18,9 @@ One shared config, two hypervisor variants (microvm.nix drives both):
 | `packages.aarch64-darwin.guest-runner-vfkit` | macOS (Apple M) | aarch64-linux | vfkit      | `hvc0`  |
 
 Both: hostname `sandy` (so getty prints the `sandy login:` READY_MARKER),
-autologin root on the serial console, and an **erofs store** on disk
+autologin root on the serial console, `CLAUDE_CODE_ENTRYPOINT=sandy` in the guest
+environment (overridable via `environment.variables`, with `loginShellInit`
+guarding against `sdk-*` values; see `anthropics/claude-code#97074`), and an **erofs store** on disk
 (`microvm.storeOnDisk`) — sandy attaches the store as a read-only block device and
 refuses a virtiofs store.
 
