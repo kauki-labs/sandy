@@ -499,6 +499,62 @@
               assert lib.assertMsg (failed == [ ]) "guest-setup-eval failed: ${builtins.toJSON failed}";
               pkgs.runCommand "guest-setup-eval" { } "touch $out";
           }
+          // {
+            # Eval + shell proof for CLAUDE_CODE_ENTRYPOINT=sandy in `commonModule`
+            # (anthropics/claude-code#97074: prevents headless `claude -p` from defaulting to `sdk-cli`).
+            guest-claude-entrypoint-eval =
+              let
+                guest =
+                  extraModules:
+                  inputs.self.lib.mkGuest {
+                    system = "x86_64-linux";
+                    hypervisor = "qemu";
+                    inherit extraModules;
+                  };
+                defaultCfg = (guest [ ]).config;
+                overrideCfg = (guest [ { environment.variables.CLAUDE_CODE_ENTRYPOINT = "custom-ep"; } ]).config;
+                loginInit = builtins.unsafeDiscardStringContext defaultCfg.programs.bash.loginShellInit;
+                checks = {
+                  defaultEnvVarIsSandy = (defaultCfg.environment.variables.CLAUDE_CODE_ENTRYPOINT or null) == "sandy";
+                  consumerCanOverrideEnvVar =
+                    (overrideCfg.environment.variables.CLAUDE_CODE_ENTRYPOINT or null) == "custom-ep";
+                };
+                failed = builtins.attrNames (lib.filterAttrs (_: ok: !ok) checks);
+              in
+              assert lib.assertMsg (
+                failed == [ ]
+              ) "guest-claude-entrypoint-eval failed: ${builtins.toJSON failed}";
+              pkgs.runCommand "guest-claude-entrypoint-eval"
+                {
+                  inherit loginInit;
+                  nativeBuildInputs = [ pkgs.bash ];
+                }
+                ''
+                  run_init() {
+                    local init_val="$1"
+                    if [ "$init_val" = "__UNSET__" ]; then
+                      env -i PATH="$PATH" bash -c "$loginInit; printf '%s' \"\''${CLAUDE_CODE_ENTRYPOINT-unset}\"" | tail -n 1
+                    else
+                      env -i PATH="$PATH" CLAUDE_CODE_ENTRYPOINT="$init_val" bash -c "$loginInit; printf '%s' \"\''${CLAUDE_CODE_ENTRYPOINT-unset}\"" | tail -n 1
+                    fi
+                  }
+                  expect_ep() {
+                    local label="$1" initial="$2" want="$3"
+                    local got
+                    got=$(run_init "$initial")
+                    if [ "$got" != "$want" ]; then
+                      echo "FAIL $label: wanted '$want', got '$got'" >&2
+                      exit 1
+                    fi
+                  }
+                  expect_ep "unset becomes sandy" "__UNSET__" "sandy"
+                  expect_ep "empty becomes sandy" "" "sandy"
+                  expect_ep "sdk-cli overridden to sandy" "sdk-cli" "sandy"
+                  expect_ep "sdk-ts overridden to sandy" "sdk-ts" "sandy"
+                  expect_ep "custom non-sdk-* preserved" "lab" "lab"
+                  touch "$out"
+                '';
+          }
           # Eval-only proof that `nix/guest-wrapper/flake.nix` (#325, "never
           # evaluated directly" per its own description — sandy always drives
           # it with `--override-input target <ref>`) actually composes a real
