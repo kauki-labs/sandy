@@ -2105,6 +2105,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
@@ -2124,12 +2125,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
 ]
 
@@ -2477,6 +2480,7 @@ dependencies = [
  "rustls",
  "sandy-api",
  "sandy-control-proto",
+ "sandy-fsutil",
  "sha2 0.11.3",
  "socket2",
  "tempfile",
@@ -2505,12 +2509,19 @@ name = "sandy-egress-proxy"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "nix 0.32.0",
  "proptest",
+ "reqwest",
  "rstest",
  "rustix",
  "sandy-api",
  "sandy-egress-proxy",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -2518,6 +2529,8 @@ dependencies = [
  "tokio-vsock",
  "tracing",
  "tracing-subscriber",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -2529,6 +2542,7 @@ dependencies = [
  "fs2",
  "rustix",
  "sandy-api",
+ "sandy-conn",
  "sandy-fsutil",
  "tempfile",
  "thiserror 2.0.21",
@@ -3681,6 +3695,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23f0c9c52aa7cd7d77769a4cfe2a9adb1b331f489a41d912ce14513d5ab995c6"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

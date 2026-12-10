@@ -18,6 +18,7 @@ command-group.workspace = true
 fs2.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 sandy-api.workspace = true
+sandy-conn.workspace = true
 sandy-fsutil.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
