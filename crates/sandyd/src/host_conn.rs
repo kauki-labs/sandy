@@ -2403,7 +2403,9 @@ mod tests {
         let dest = tempfile::tempdir().context("dest")?;
         // About 3.9 KiB of directories, then 256 files with 200-byte names: every path is about 4 KiB.
         let mut dir = dest.path().to_owned();
-        for level in 0..15 {
+        // On Linux paths can be up to ~4 KiB; on macOS PATH_MAX is 1024 bytes (sys/syslimits.h).
+        let levels = if cfg!(target_os = "macos") { 2 } else { 15 };
+        for level in 0..levels {
             dir.push(format!("{level:02}{}", "d".repeat(248)));
         }
         std::fs::create_dir_all(&dir)?;

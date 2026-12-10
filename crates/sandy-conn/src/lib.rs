@@ -467,6 +467,7 @@ impl TlsIdentity {
     }
 }
 
+#[allow(deprecated)]
 fn ensure_crypto_provider() {
     static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INSTALLED.get_or_init(|| {
@@ -486,6 +487,7 @@ fn ensure_crypto_provider() {
 /// not which one (another dependency may install `aws-lc-rs` first). The
 /// `ring` fallback only matters if this is somehow called before any
 /// `connect_tls`/`listen_tls` call has run `ensure_crypto_provider`.
+#[allow(deprecated)]
 fn active_verification_algorithms() -> &'static rustls::crypto::WebPkiSupportedAlgorithms {
     if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
         return &provider.signature_verification_algorithms;

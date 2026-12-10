@@ -5,6 +5,7 @@
 #   "RUSTSEC-2026-0194", # quick-xml 0.26.0 via pprof -> inferno; dev-only
 ignore = [
   "RUSTSEC-2026-0543", # chrono 0.4.45 unmaintained via octocrab 0.54.9 (sandy-cli, sandy-lib); remove when octocrab drops chrono or the advisory is withdrawn
+  "RUSTSEC-2026-0592", # url 2.5.8 stack overflow in Url::origin() on nested blob: URLs via octocrab -> reqwest; remove when url >= 2.5.9 is compatible with rust 1.88
 ]
 informational_warnings = ["unmaintained"]
 severity_threshold = "low"

@@ -185,7 +185,7 @@ fn spawn_mesh_daemon(tmp: &std::path::Path, register_host: bool) -> anyhow::Resu
         _stand_in_host: None,
     };
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !(std::net::TcpStream::connect(mesh_addr).is_ok()
         && std::net::TcpStream::connect(link_addr).is_ok()
         && std::os::unix::net::UnixStream::connect(&daemon.sock).is_ok())

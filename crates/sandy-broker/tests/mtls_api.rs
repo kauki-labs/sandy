@@ -598,6 +598,7 @@ async fn a_client_presenting_no_certificate_is_refused_at_the_handshake() -> Res
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let f = fixture_with_opts(mtls()).await?;
     let m = f.mtls.as_ref().context("an mTLS fixture")?;
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()?
