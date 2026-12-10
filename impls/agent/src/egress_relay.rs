@@ -155,6 +155,37 @@ pub fn proxy_env(addr: SocketAddr) -> [(&'static str, String); 6] {
     ]
 }
 
+/// Non-secret placeholder API key exposed to guest harnesses when the host transparent LLM
+/// proxy injects the real upstream key.
+pub const LLM_PROXY_PLACEHOLDER_KEY: &str = "sandy-proxy-placeholder";
+
+/// The variables a guest harness needs to route LLM API calls through the local transparent
+/// LLM relay (`127.0.0.1:3129`) without holding any real provider API keys (INV-1, INV-5).
+///
+/// Base URLs are always pointed at `http://{addr}/<prefix>`. Placeholder keys are included only
+/// for key names not already present in `existing_keys` so SDKs that check for a non-empty env var
+/// proceed to the local proxy, which strips guest auth headers and injects the real host key.
+#[must_use]
+pub fn llm_proxy_env(addr: SocketAddr, existing_keys: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
+    let mut vars = vec![
+        ("ANTHROPIC_BASE_URL", format!("http://{addr}/anthropic")),
+        ("OPENAI_BASE_URL", format!("http://{addr}/openai/v1")),
+        ("GEMINI_API_BASE", format!("http://{addr}/gemini")),
+        ("OPENROUTER_BASE_URL", format!("http://{addr}/openrouter/api/v1")),
+    ];
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+    ] {
+        if !existing_keys(key) {
+            vars.push((key, LLM_PROXY_PLACEHOLDER_KEY.to_string()));
+        }
+    }
+    vars
+}
+
 /// The `egress-relay` entry point: bind, start `<rest>`, relay until it exits, and
 /// exit with its status. A usage or bind failure aborts like any agent-internal
 /// failure, so the backend reports an infra fault, never a job exit code.
@@ -274,6 +305,11 @@ pub async fn run_with_llm<C1: Connector, C2: Connector>(
     command.args(args).kill_on_drop(true);
     for (name, value) in proxy_env(listener.local_addr()?) {
         command.env(name, value);
+    }
+    if let Some(ref llm_l) = llm_listener {
+        for (name, value) in llm_proxy_env(llm_l.local_addr()?, |k| std::env::var_os(k).is_some()) {
+            command.env(name, value);
+        }
     }
     let mut child = command.spawn()?;
     let server = tokio::spawn(serve(listener, connector));
@@ -600,6 +636,80 @@ mod tests {
         assert_eq!(&l_reply, b"llm-ok");
 
         relay_task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn llm_proxy_env_should_export_all_base_urls_and_placeholders_when_unset() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3129);
+        let vars = llm_proxy_env(addr, |_| false);
+        assert!(vars.contains(&("ANTHROPIC_BASE_URL", "http://127.0.0.1:3129/anthropic".to_string())));
+        assert!(vars.contains(&("OPENAI_BASE_URL", "http://127.0.0.1:3129/openai/v1".to_string())));
+        assert!(vars.contains(&("GEMINI_API_BASE", "http://127.0.0.1:3129/gemini".to_string())));
+        assert!(vars.contains(&(
+            "OPENROUTER_BASE_URL",
+            "http://127.0.0.1:3129/openrouter/api/v1".to_string()
+        )));
+        assert!(vars.contains(&("ANTHROPIC_API_KEY", LLM_PROXY_PLACEHOLDER_KEY.to_string())));
+
+        let existing = llm_proxy_env(addr, |k| k == "ANTHROPIC_API_KEY");
+        assert!(
+            !existing.iter().any(|(k, _)| *k == "ANTHROPIC_API_KEY"),
+            "existing key must not be overwritten"
+        );
+        assert!(existing.iter().any(|(k, _)| *k == "OPENAI_API_KEY"));
+    }
+
+    #[tokio::test]
+    async fn run_with_llm_should_export_llm_base_urls_to_child_only_when_llm_listener_is_present() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let out_with = dir.path().join("with-llm.env");
+        let out_without = dir.path().join("without-llm.env");
+        let connect_sock = dir.path().join("connect.sock");
+        let llm_sock = dir.path().join("llm.sock");
+
+        let connect_listener = loopback().await?;
+        let llm_listener = loopback().await?;
+        let llm_addr = llm_listener.local_addr()?;
+        let status = run_with_llm(
+            connect_listener,
+            Arc::new(UnixConnector(connect_sock.clone())),
+            Some(llm_listener),
+            Some(Arc::new(UnixConnector(llm_sock))),
+            &args(&["sh", "-c", &format!("env > {}", out_with.display())]),
+        )
+        .await?;
+        assert!(status.success());
+        let with_env = std::fs::read_to_string(&out_with)?;
+        assert!(
+            with_env.contains(&format!("ANTHROPIC_BASE_URL=http://{llm_addr}/anthropic")),
+            "{with_env}"
+        );
+        assert!(
+            with_env.contains(&format!("OPENAI_BASE_URL=http://{llm_addr}/openai/v1")),
+            "{with_env}"
+        );
+
+        let connect_listener2 = loopback().await?;
+        let status2 = run_with_llm::<UnixConnector, UnixConnector>(
+            connect_listener2,
+            Arc::new(UnixConnector(connect_sock)),
+            None,
+            None,
+            &args(&[
+                "sh",
+                "-c",
+                &format!("env -u ANTHROPIC_BASE_URL > /dev/null; env > {}", out_without.display()),
+            ]),
+        )
+        .await?;
+        assert!(status2.success());
+        let without_env = std::fs::read_to_string(&out_without)?;
+        assert!(
+            !without_env.contains(&format!("http://{llm_addr}/anthropic")),
+            "{without_env}"
+        );
         Ok(())
     }
 }

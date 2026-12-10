@@ -23,7 +23,7 @@
       # would pull the root flake's own nixpkgs/microvm pins into this nested
       # flake's lock, when each flake's pins are meant to stay independent.
       guestLib = import ../lib/guest.nix { inherit nixpkgs microvm; };
-      inherit (guestLib) mkGuest mkTopology;
+      inherit (guestLib) mkGuest mkTopology mkAcpModule;
 
       # A minimal HTTP service for the environment and bridge live gates. The service workload kind (#589) starts
       # it, never the image; the image holds no key, token or config. `sandy-http-ready` is the probe: it succeeds
@@ -174,6 +174,25 @@
         ];
       };
 
+      # ACP coding-agent guests: carry git/gh refresh-safe credential helpers, curl/jq/rg/cacert,
+      # and sandy-agent (`acp-bridge` + `egress-relay`). Harnesses can be layered via `mkAcpModule { harnesses = [...]; }`.
+      qemuAcpGuest = mkGuest {
+        system = "x86_64-linux";
+        hypervisor = "qemu";
+        extraModules = [
+          (mkAcpModule { })
+        ];
+      };
+
+      vfkitAcpGuest = mkGuest {
+        system = "aarch64-linux";
+        hypervisor = "vfkit";
+        vmHostPackages = nixpkgs.legacyPackages.aarch64-darwin;
+        extraModules = [
+          (mkAcpModule { })
+        ];
+      };
+
     in
     {
       # microvm.nix's own runners — used to prove each guest boots and speaks the
@@ -185,6 +204,8 @@
       packages.x86_64-linux.guest-runner-service = qemuServiceGuest.config.microvm.declaredRunner;
       packages.aarch64-darwin.guest-runner-vfkit-service =
         vfkitServiceGuest.config.microvm.declaredRunner;
+      packages.x86_64-linux.guest-runner-acp = qemuAcpGuest.config.microvm.declaredRunner;
+      packages.aarch64-darwin.guest-runner-vfkit-acp = vfkitAcpGuest.config.microvm.declaredRunner;
 
       # The built guest configs (the topology attrs read kernel/initrd/store off
       # these).
@@ -192,6 +213,8 @@
       nixosConfigurations.sandy-guest-vfkit = vfkitGuest;
       nixosConfigurations.sandy-guest-qemu-service = qemuServiceGuest;
       nixosConfigurations.sandy-guest-vfkit-service = vfkitServiceGuest;
+      nixosConfigurations.sandy-guest-qemu-acp = qemuAcpGuest;
+      nixosConfigurations.sandy-guest-vfkit-acp = vfkitAcpGuest;
 
       # The guest-side sandy-agent, per guest system (#238) — the same
       # `pkgs.sandy-agent` the guest config itself carries (via the overlay
@@ -278,12 +301,35 @@
             touch $out
           '';
 
+      # Eval-only acceptance for the ACP guest image: carries git-credential-sandy-gh, gh wrapper,
+      # curl, jq, ripgrep, and SSL_CERT_FILE.
+      checks.x86_64-linux.acp-guest-packages =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          config = self.nixosConfigurations.sandy-guest-qemu-acp.config;
+          names = map (p: p.pname or p.name) config.environment.systemPackages;
+          wanted = [
+            "git-credential-sandy-gh"
+            "gh"
+            "curl"
+            "jq"
+            "ripgrep"
+          ];
+          missing = builtins.filter (w: !(builtins.elem w names)) wanted;
+        in
+        assert missing == [ ] || throw "the ACP guest image lacks: ${builtins.toString missing}";
+        assert
+          (config.environment.variables ? SSL_CERT_FILE) || throw "the ACP guest image lacks SSL_CERT_FILE";
+        pkgs.runCommand "acp-guest-packages" { } "touch $out";
+
       # sandy's `Topology` per guest: `nix eval --json <flake>#topologies.<sys>.<hv>`.
       topologies = {
         x86_64-linux.qemu = mkTopology qemuGuest;
         aarch64-linux.vfkit = mkTopology vfkitGuest;
         x86_64-linux.qemu-service = mkTopology qemuServiceGuest;
         aarch64-linux.vfkit-service = mkTopology vfkitServiceGuest;
+        x86_64-linux.qemu-acp = mkTopology qemuAcpGuest;
+        aarch64-linux.vfkit-acp = mkTopology vfkitAcpGuest;
       };
     };
 }

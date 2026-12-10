@@ -22,10 +22,12 @@ workspace = true
 [dependencies]
 sandy.workspace = true
 sandy-api.workspace = true
+sandy-conn.workspace = true
 sandy-fsutil.workspace = true
 sandy-egress-proxy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "net", "io-util"] }
 tracing.workspace = true
 uuid = { workspace = true }
 # The console driver (moved from sandy, #147): the sentinel protocol's base64

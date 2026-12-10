@@ -29,15 +29,18 @@ use sandy::{
     collect_outputs, ensure_sandy_staging_base, plan_shares, topology_until, wipe, with_digests,
 };
 use sandy_api::{
-    agent::{AGENT_VSOCK_PORT, AgentLaunch, PORT_RELAY_VSOCK_PORT},
+    agent::{ACP_VSOCK_PORT, AGENT_VSOCK_PORT, AgentLaunch, PORT_RELAY_VSOCK_PORT},
     share::{GuestShareTransport, ShareSpec},
 };
+use sandy_conn::dial::UnixDialer;
+use sandy_egress_proxy::LlmRouteConfig;
 use uuid::Uuid;
 
 use crate::{
+    acp::AcpBridgeGuard,
     agent::{agent_outcome, spawn_connector},
     console::{Markers, PtyTransport, run_console},
-    egress_proxy::{EGRESS_VSOCK_PORT, EgressLaunch, ProxyHandle, console_command},
+    egress_proxy::{EGRESS_VSOCK_PORT, EgressLaunch, LLM_VSOCK_PORT, ProxyHandle, console_command},
     orphans::{BoxRecorder, SweepReport, unrecorded, wipe_staging},
     share::VirtioFsTransport,
 };
@@ -69,9 +72,15 @@ pub struct StagedArgs {
     /// Egress-proxy mode (#405): the host unix socket vfkit dials for each guest
     /// connection to the fixed egress vsock port. The proxy listens there.
     pub egress_socket: Option<PathBuf>,
+    /// Transparent LLM proxy mode (INV-1, INV-5): the host unix socket vfkit dials for each
+    /// guest connection to [`LLM_VSOCK_PORT`] (5002). `sandy-egress-proxy` listens there.
+    pub llm_socket: Option<PathBuf>,
     /// Service bridge (#590): the host unix socket vfkit exposes the guest port relay's vsock port at, for the host
     /// to connect to.
     pub service_vsock: Option<PathBuf>,
+    /// ACP bridge mode: the host unix socket vfkit exposes guest `acp-bridge` ([`ACP_VSOCK_PORT`], 5003) at,
+    /// for the host `AcpHostBridge` to dial.
+    pub acp_vsock: Option<PathBuf>,
 }
 
 impl StagedArgs {
@@ -82,7 +91,9 @@ impl StagedArgs {
             shares,
             agent_vsock: None,
             egress_socket: None,
+            llm_socket: None,
             service_vsock: None,
+            acp_vsock: None,
         }
     }
 }
@@ -204,6 +215,25 @@ pub fn vfkit_args(topology: &Topology, spec: &RunSpec, staged: &StagedArgs) -> R
         ));
     }
 
+    // Transparent LLM proxy mode: `listen` lets vfkit dial `sandy-egress-proxy`'s LLM unix socket for guest
+    // connections to `LLM_VSOCK_PORT` (5002).
+    if let Some(socket) = &staged.llm_socket {
+        args.push("--device".to_string());
+        args.push(format!(
+            "virtio-vsock,port={LLM_VSOCK_PORT},socketURL={},listen",
+            socket.display()
+        ));
+    }
+
+    // ACP bridge mode: `connect` exposes guest `acp-bridge` on `ACP_VSOCK_PORT` (5003) at a host unix socket.
+    if let Some(socket) = &staged.acp_vsock {
+        args.push("--device".to_string());
+        args.push(format!(
+            "virtio-vsock,port={ACP_VSOCK_PORT},socketURL={},connect",
+            socket.display()
+        ));
+    }
+
     Ok(args)
 }
 
@@ -227,6 +257,13 @@ pub struct VfkitBackend {
     /// Set by a service-socket backend's one run: the socket path serves one VM, so a second run would unlink the
     /// first one's live socket.
     service_used: AtomicBool,
+    /// Host-side transparent LLM proxy routes forwarded to `sandy-egress-proxy` (INV-1, INV-5).
+    llm_routes: Vec<LlmRouteConfig>,
+    /// When set, the guest job runs behind `sandy-agent acp-bridge` on [`ACP_VSOCK_PORT`] and the
+    /// host exposes a single-client `AcpHostBridge` at this Unix socket path.
+    acp_socket: Option<PathBuf>,
+    /// Set by an ACP-mode backend's one run so a second run cannot clobber the live socket.
+    acp_used: AtomicBool,
 }
 
 impl VfkitBackend {
@@ -250,6 +287,9 @@ impl VfkitBackend {
             agent_used: AtomicBool::new(false),
             service_socket: None,
             service_used: AtomicBool::new(false),
+            llm_routes: Vec::new(),
+            acp_socket: None,
+            acp_used: AtomicBool::new(false),
         }
     }
 
@@ -276,6 +316,26 @@ impl VfkitBackend {
     #[must_use]
     pub fn with_service_socket(mut self, socket: impl Into<PathBuf>) -> Self {
         self.service_socket = Some(socket.into());
+        self
+    }
+
+    /// Configure host-side transparent LLM proxy routes for `sandy-egress-proxy` (INV-1, INV-5).
+    ///
+    /// Requires `RunSpec::egress` to be `Some` (even an empty allow-list); otherwise [`run`](VirtualizationBackend::run)
+    /// refuses fail-closed rather than silently dropping the routes.
+    #[must_use]
+    pub fn with_llm_routes(mut self, routes: Vec<LlmRouteConfig>) -> Self {
+        self.llm_routes = routes;
+        self
+    }
+
+    /// Expose the guest's `sandy-agent acp-bridge` (listening on [`ACP_VSOCK_PORT`]) at the host
+    /// Unix socket `socket`.
+    ///
+    /// The socket's parent directory must be `0700` owned by the current user (`AcpHostBridge`).
+    #[must_use]
+    pub fn with_acp_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.acp_socket = Some(socket.into());
         self
     }
 }
@@ -307,6 +367,7 @@ impl VfkitBackend {
         agent: Option<&AgentRun>,
         egress: Option<&EgressLaunch<'_>>,
         service: Option<&Path>,
+        acp: Option<&AgentRun>,
     ) -> Result<Outcome, BackendError> {
         // The shares (secret/input/output, their read-only flags, the #49 secret_dir
         // rule) are staged by `plan_shares` in `run`; here they only become argv. The
@@ -320,8 +381,11 @@ impl VfkitBackend {
         }
         // Service bridge: a stale socket from a killed run would make vfkit's bind fail, so clear it first.
         staged.service_vsock = service.map(Path::to_path_buf);
-        // Proxy mode: vfkit dials the proxy's unix socket for the egress port.
+        // Proxy mode: vfkit dials the proxy's unix socket for the egress and LLM ports.
         staged.egress_socket = egress.and_then(EgressLaunch::unix_socket).map(Path::to_path_buf);
+        staged.llm_socket = egress.and_then(EgressLaunch::llm_socket).map(Path::to_path_buf);
+        // ACP bridge mode: vfkit exposes guest `acp-bridge` on port 5003 as a host unix socket.
+        staged.acp_vsock = acp.map(|a| a.socket.clone());
         let args = vfkit_args(topology, spec, &staged)?;
 
         // The proxy belongs to this attempt and starts before vfkit. `ProxyHandle` kills on
@@ -332,6 +396,14 @@ impl VfkitBackend {
         let mut proxy = egress
             .map(|launch| launch.start_recorded(&mut |pid| record.add(pid)))
             .transpose()?;
+        // Bind the host ACP UDS bridge before vfkit spawns so an invalid parent dir fails closed immediately.
+        let acp_bridge = match (&self.acp_socket, acp) {
+            (Some(host_sock), Some(acp_run)) => Some(AcpBridgeGuard::start(
+                host_sock.clone(),
+                UnixDialer::new(&acp_run.socket),
+            )?),
+            _ => None,
+        };
         // The console launches the image's agent around the job (agent mode) and the egress
         // relay around that (proxy mode).
         let console_command = console_command(
@@ -341,6 +413,7 @@ impl VfkitBackend {
             egress
                 .zip(proxy.as_ref())
                 .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
+            acp.map(|a| (a.program.as_path(), ACP_VSOCK_PORT)),
         );
         let console_spec = RunSpec {
             digests: false,
@@ -392,8 +465,9 @@ impl VfkitBackend {
         let markers = Markers::for_run(BOOT_READY_MARKER, run_id);
         let outcome = run_console(&mut transport, &console_spec, &markers);
 
-        // The guest is done: stop connecting, check the proxy BEFORE killing it (our own
-        // kill is never a death), then tear the proxy and vfkit down and deregister.
+        // The guest is done: stop connecting, drop the ACP bridge, check the proxy BEFORE killing it
+        // (our own kill is never a death), then tear the proxy and vfkit down and deregister.
+        drop(acp_bridge);
         stop.store(true, Ordering::SeqCst);
         let verdict = connector.map(|(verdict, thread)| (verdict, thread.join().unwrap_or(false)));
         let proxy_exit = proxy.as_mut().and_then(ProxyHandle::exited);
@@ -519,6 +593,16 @@ fn egress_socket(base: &Path, run_id: Uuid) -> Result<PathBuf, BackendError> {
     run_socket(base, run_id, "eg", "egress proxy")
 }
 
+/// The run's transparent LLM proxy socket in the private staging base, beside the egress socket.
+fn llm_socket(base: &Path, run_id: Uuid) -> Result<PathBuf, BackendError> {
+    run_socket(base, run_id, "lm", "llm proxy")
+}
+
+/// The run's vfkit ACP vsock socket in the private staging base.
+fn acp_vsock_socket(base: &Path, run_id: Uuid) -> Result<PathBuf, BackendError> {
+    run_socket(base, run_id, "ac", "acp bridge")
+}
+
 impl VirtualizationBackend for VfkitBackend {
     fn run(&self, spec: &RunSpec) -> Result<Outcome, BackendError> {
         self.run_with(spec, None)
@@ -551,6 +635,17 @@ impl VfkitBackend {
                 "this service-socket backend already ran its one job; build one per environment".to_string(),
             ));
         }
+        if self.acp_socket.is_some() && self.acp_used.swap(true, Ordering::SeqCst) {
+            return Err(BackendError::Spawn(
+                "this ACP-mode backend already ran its one job; build one per sandbox run".to_string(),
+            ));
+        }
+        if !self.llm_routes.is_empty() && spec.egress.is_none() {
+            return Err(BackendError::Spawn(
+                "LLM proxy routes require an egress policy (RunSpec::egress); refusing to boot without the proxy"
+                    .to_string(),
+            ));
+        }
         // The eval can take minutes on a cold store: a cancel during it (SIGTERM to `sandy run`, #687) kills it and
         // boots nothing.
         let Some(topology) = topology_until(spec.template, || spec.control.is_cancelled())? else {
@@ -573,6 +668,19 @@ impl VfkitBackend {
             }),
             None => None,
         };
+        let acp = match &self.acp_socket {
+            Some(_) => Some(AgentRun {
+                program: topology.agent_program.clone().ok_or_else(|| {
+                    BackendError::Spawn(
+                        "ACP mode needs a topology that names its agent (agent_program) to run acp-bridge; this image \
+                         carries no sandy-agent"
+                            .to_string(),
+                    )
+                })?,
+                socket: acp_vsock_socket(&base, run_id)?,
+            }),
+            None => None,
+        };
         // Proxy mode: the relay runs the image's own `sandy-agent`, so the topology must name it.
         let egress = match spec.egress {
             Some(policy) => {
@@ -584,6 +692,11 @@ impl VfkitBackend {
                     )
                 })?;
                 let mut launch = EgressLaunch::new_unix(policy, egress_socket(&base, run_id)?, program);
+                if !self.llm_routes.is_empty() {
+                    launch = launch
+                        .with_llm_routes(self.llm_routes.clone())
+                        .with_llm_socket(llm_socket(&base, run_id)?);
+                }
                 if let Some((bin, ready_deadline)) = proxy_override {
                     launch.bin = bin.to_path_buf();
                     launch.ready_deadline = ready_deadline;
@@ -634,6 +747,7 @@ impl VfkitBackend {
                 agent.as_ref(),
                 egress.as_ref(),
                 service_prepared.as_deref(),
+                acp.as_ref(),
             )
         });
 
@@ -651,7 +765,9 @@ impl VfkitBackend {
             .as_ref()
             .map(|agent| agent.socket.as_path())
             .into_iter()
+            .chain(acp.as_ref().map(|a| a.socket.as_path()))
             .chain(egress.as_ref().and_then(EgressLaunch::unix_socket))
+            .chain(egress.as_ref().and_then(EgressLaunch::llm_socket))
             .chain(service_prepared.as_deref());
         for socket in sockets {
             if let Err(err) = std::fs::remove_file(socket)
@@ -1003,10 +1119,10 @@ mod tests {
             "5001",
             "--",
         ];
-        let console_only = console_command(&job, &[], None, relay);
+        let console_only = console_command(&job, &[], None, relay, None);
         assert_eq!(console_only[..5], prefix);
         assert_eq!(console_only[5..], job);
-        let agent_mode = console_command(&job, &[], Some(program), relay);
+        let agent_mode = console_command(&job, &[], Some(program), relay, None);
         assert_eq!(agent_mode[..5], prefix);
         assert_eq!(
             agent_mode[5..8],
@@ -1017,10 +1133,60 @@ mod tests {
 
     /// #405: both run sockets fit macOS's 104-byte `sun_path` under a realistic staging base.
     #[test]
+    fn vfkit_args_should_emit_llm_and_acp_vsock_devices_on_distinct_ports() -> anyhow::Result<()> {
+        let topology = parse_topology(AARCH64_FIXTURE).context("parse aarch64 fixture")?;
+        let command = ["claude-agent-acp".to_string()];
+        let grants = grants();
+        let staged = StagedArgs {
+            agent_vsock: Some((AGENT_VSOCK_PORT, PathBuf::from("/tmp/sandy/ag-0123456789ab.sock"))),
+            egress_socket: Some(PathBuf::from("/tmp/sandy/eg-0123456789ab.sock")),
+            llm_socket: Some(PathBuf::from("/tmp/sandy/lm-0123456789ab.sock")),
+            acp_vsock: Some(PathBuf::from("/tmp/sandy/ac-0123456789ab.sock")),
+            ..StagedArgs::default()
+        };
+        let args = vfkit_args(&topology, &spec_for("demo", &command, &grants), &staged)?;
+        let devices: Vec<&String> = args.iter().filter(|a| a.starts_with("virtio-vsock,port=")).collect();
+        assert_eq!(
+            devices,
+            [
+                "virtio-vsock,port=5000,socketURL=/tmp/sandy/ag-0123456789ab.sock,connect",
+                "virtio-vsock,port=5001,socketURL=/tmp/sandy/eg-0123456789ab.sock,listen",
+                "virtio-vsock,port=5002,socketURL=/tmp/sandy/lm-0123456789ab.sock,listen",
+                "virtio-vsock,port=5003,socketURL=/tmp/sandy/ac-0123456789ab.sock,connect",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vfkit_backend_should_refuse_llm_routes_without_egress_policy() {
+        let command = ["true".to_string()];
+        let grants = grants();
+        let route = LlmRouteConfig {
+            prefix: "/anthropic".to_string(),
+            upstream: "https://api.anthropic.com".to_string(),
+            auth_header: sandy_egress_proxy::LlmAuthHeader::XApiKey,
+            secret_file: PathBuf::from("/tmp/nonexistent"),
+        };
+        let result = VfkitBackend::new("/nonexistent/vfkit")
+            .with_llm_routes(vec![route])
+            .run(&spec_for("demo", &command, &grants));
+        assert!(
+            matches!(result, Err(BackendError::Spawn(ref msg)) if msg.contains("LLM proxy routes require")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
     fn the_run_sockets_fit_a_macos_sun_path() -> anyhow::Result<()> {
         let base = Path::new("/var/folders/xx/yyyyyyyyyyyyyyyyyyyyyyyyyyyyyy/T/sandy");
         let run_id = Uuid::new_v4();
-        for socket in [egress_socket(base, run_id)?, agent_socket(base, run_id)?] {
+        for socket in [
+            egress_socket(base, run_id)?,
+            llm_socket(base, run_id)?,
+            acp_vsock_socket(base, run_id)?,
+            agent_socket(base, run_id)?,
+        ] {
             assert!(
                 socket.as_os_str().len() <= MAX_SOCKET_PATH,
                 "{} is {} bytes",

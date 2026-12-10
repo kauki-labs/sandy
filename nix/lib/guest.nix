@@ -265,4 +265,8 @@ in
       # The agent this image carries, at its in-guest store path (#238).
       agent_program = "${cfg.pkgs.sandy-agent}/bin/sandy-agent";
     };
+
+  # Reusable NixOS module for ACP coding-agent guests (`harnesses`, `extraPackages`,
+  # refresh-safe git/gh credential helpers, and CA bundle for host-proxied HTTPS).
+  mkAcpModule = import ./acp-guest.nix;
 }
