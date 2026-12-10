@@ -77,6 +77,10 @@ pub(crate) struct EgressLaunch<'a> {
     pub(crate) bin: PathBuf,
     /// How long the proxy has to print `READY`.
     pub(crate) ready_deadline: Duration,
+    /// Host-side transparent LLM proxy routes (INV-1, INV-5).
+    pub(crate) llm_routes: Vec<sandy_egress_proxy::LlmRouteConfig>,
+    /// Socket for LLM proxy under Unix listen mode.
+    pub(crate) llm_socket: Option<PathBuf>,
 }
 
 impl<'a> EgressLaunch<'a> {
@@ -98,7 +102,29 @@ impl<'a> EgressLaunch<'a> {
             relay_program,
             bin,
             ready_deadline: READY_DEADLINE,
+            llm_routes: Vec::new(),
+            llm_socket: None,
         }
+    }
+
+    /// Configure host-side LLM routes for the proxy.
+    #[allow(dead_code)]
+    pub(crate) fn with_llm_routes(mut self, routes: Vec<sandy_egress_proxy::LlmRouteConfig>) -> Self {
+        self.llm_routes = routes;
+        self
+    }
+
+    /// Configure explicit LLM Unix socket path for vfkit.
+    #[allow(dead_code)]
+    pub(crate) fn with_llm_socket(mut self, socket: PathBuf) -> Self {
+        self.llm_socket = Some(socket);
+        self
+    }
+
+    /// The LLM routes configured for this launch.
+    #[allow(dead_code)]
+    pub(crate) fn llm_routes(&self) -> &[sandy_egress_proxy::LlmRouteConfig] {
+        &self.llm_routes
     }
 
     /// The proxy's unix socket, when it listens on one.
@@ -107,6 +133,12 @@ impl<'a> EgressLaunch<'a> {
             ProxyListen::Unix { socket } => Some(socket),
             ProxyListen::Vsock { .. } => None,
         }
+    }
+
+    /// The proxy's LLM unix socket, when it listens on one and LLM routes are configured.
+    #[allow(dead_code)]
+    pub(crate) fn llm_socket(&self) -> Option<&Path> {
+        self.llm_socket.as_deref()
     }
 
     /// Start the proxy for this attempt.
@@ -137,6 +169,7 @@ impl<'a> EgressLaunch<'a> {
 pub(crate) struct ProxyHandle {
     child: Child,
     port: u32,
+    llm_port: Option<u32>,
 }
 
 /// Why one start attempt failed.
@@ -159,6 +192,11 @@ impl ProxyHandle {
         self.port
     }
 
+    /// The vsock port the guest relay dials for LLM proxy requests, if configured.
+    pub(crate) fn llm_port(&self) -> Option<u32> {
+        self.llm_port
+    }
+
     /// `Some(code)` when the proxy has already exited (`code` is `None` for a signal). Call it BEFORE
     /// [`kill`](Self::kill), so the backend's own kill is never read as a proxy death.
     pub(crate) fn exited(&mut self) -> Option<Option<i32>> {
@@ -178,14 +216,35 @@ impl ProxyHandle {
         launch: &EgressLaunch<'_>,
         on_spawn: &mut dyn FnMut(u32) -> std::io::Result<()>,
     ) -> Result<Self, BackendError> {
-        let policy = serde_json::to_vec(launch.policy)
-            .map_err(|err| BackendError::Spawn(format!("egress proxy did not start: encode policy: {err}")))?;
+        let policy = if launch.llm_routes.is_empty() {
+            serde_json::to_vec(launch.policy)
+                .map_err(|err| BackendError::Spawn(format!("egress proxy did not start: encode policy: {err}")))?
+        } else {
+            let env = serde_json::json!({
+                "allow": launch.policy,
+                "llm_routes": launch.llm_routes,
+            });
+            serde_json::to_vec(&env)
+                .map_err(|err| BackendError::Spawn(format!("egress proxy did not start: encode policy: {err}")))?
+        };
         let cid = match &launch.listen {
             ProxyListen::Vsock { cid } => *cid,
             // A bind failure on the unix socket is not a port clash: no retry.
             ProxyListen::Unix { socket } => {
-                let args = ["--unix".to_owned(), socket.to_string_lossy().into_owned()];
-                return match start_once(launch, &args, EGRESS_VSOCK_PORT, &policy, on_spawn) {
+                let mut args = vec!["--unix".to_owned(), socket.to_string_lossy().into_owned()];
+                let llm_port = if !launch.llm_routes.is_empty() {
+                    let llm_sock = launch.llm_socket.clone().unwrap_or_else(|| {
+                        let mut s = socket.clone();
+                        s.set_extension("llm.sock");
+                        s
+                    });
+                    args.push("--llm-unix".to_owned());
+                    args.push(llm_sock.to_string_lossy().into_owned());
+                    Some(LLM_VSOCK_PORT)
+                } else {
+                    None
+                };
+                return match start_once(launch, &args, EGRESS_VSOCK_PORT, llm_port, &policy, on_spawn) {
                     Ok(handle) => Ok(handle),
                     Err(StartFailure::AddrInUse(why) | StartFailure::Other(why)) => {
                         Err(BackendError::Spawn(format!("egress proxy did not start: {why}")))
@@ -196,13 +255,24 @@ impl ProxyHandle {
         let mut last = String::new();
         for attempt in 1..=PORT_ATTEMPTS {
             let port = random_proxy_port();
-            let args = [
+            let mut args = vec![
                 "--vsock-port".to_owned(),
                 port.to_string(),
                 "--peer-cid".to_owned(),
                 cid.to_string(),
             ];
-            match start_once(launch, &args, port, &policy, on_spawn) {
+            let llm_port = if !launch.llm_routes.is_empty() {
+                let mut lp = random_proxy_port();
+                while lp == port {
+                    lp = random_proxy_port();
+                }
+                args.push("--llm-vsock-port".to_owned());
+                args.push(lp.to_string());
+                Some(lp)
+            } else {
+                None
+            };
+            match start_once(launch, &args, port, llm_port, &policy, on_spawn) {
                 Ok(handle) => return Ok(handle),
                 Err(StartFailure::AddrInUse(why)) => {
                     tracing::debug!(attempt, port, "egress proxy port in use; retrying");
@@ -232,34 +302,69 @@ fn random_proxy_port() -> u32 {
     PORT_MIN + bits % (PORT_MAX - PORT_MIN + 1)
 }
 
+/// The vsock port the guest relay dials for LLM proxy under vfkit.
+pub(crate) const LLM_VSOCK_PORT: u32 = 5002;
+
+/// A target for wrapping a guest command in the egress relay.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RelayTarget<'a> {
+    pub(crate) program: &'a Path,
+    pub(crate) port: u32,
+    pub(crate) llm_port: Option<u32>,
+}
+
+impl<'a> From<(&'a Path, u32)> for RelayTarget<'a> {
+    fn from((program, port): (&'a Path, u32)) -> Self {
+        Self {
+            program,
+            port,
+            llm_port: None,
+        }
+    }
+}
+
+impl<'a> From<(&'a Path, u32, Option<u32>)> for RelayTarget<'a> {
+    fn from((program, port, llm_port): (&'a Path, u32, Option<u32>)) -> Self {
+        Self {
+            program,
+            port,
+            llm_port,
+        }
+    }
+}
+
 /// The guest command in proxy mode: the relay wrapper around `rest` (the job, or the agent-mode
 /// invocation).
-pub(crate) fn egress_relay_argv(program: &Path, port: u32, rest: &[String]) -> Vec<String> {
+pub(crate) fn egress_relay_argv(program: &Path, port: u32, llm_port: Option<u32>, rest: &[String]) -> Vec<String> {
     let mut argv = vec![
         program.to_string_lossy().into_owned(),
         "egress-relay".to_owned(),
         "--vsock-port".to_owned(),
         port.to_string(),
-        "--".to_owned(),
     ];
+    if let Some(lp) = llm_port {
+        argv.push("--llm-vsock-port".to_owned());
+        argv.push(lp.to_string());
+    }
+    argv.push("--".to_owned());
     argv.extend(rest.iter().cloned());
     argv
 }
 
 /// The guest command: the job, behind the agent in agent mode, behind the egress relay in proxy mode
 /// (outermost, so the relay's variables reach the agent and the job).
-pub(crate) fn console_command(
+pub(crate) fn console_command<'a>(
     job: &[String],
     env: &[(String, String)],
     agent: Option<&Path>,
-    relay: Option<(&Path, u32)>,
+    relay: Option<RelayTarget<'a>>,
 ) -> Vec<String> {
     let inner = match agent {
         Some(program) => agent_command_argv(program, AGENT_VSOCK_PORT, job, env),
         None => job.to_vec(),
     };
     match relay {
-        Some((program, port)) => egress_relay_argv(program, port, &inner),
+        Some(target) => egress_relay_argv(target.program, target.port, target.llm_port, &inner),
         None => inner,
     }
 }
@@ -270,6 +375,7 @@ fn start_once(
     launch: &EgressLaunch<'_>,
     args: &[String],
     port: u32,
+    llm_port: Option<u32>,
     policy: &[u8],
     on_spawn: &mut dyn FnMut(u32) -> std::io::Result<()>,
 ) -> Result<ProxyHandle, StartFailure> {
@@ -287,7 +393,7 @@ fn start_once(
         .spawn()
         .map_err(|err| StartFailure::Other(format!("spawn `{}`: {err}", launch.bin.display())))?;
     // Reported before the wait for READY below: a kill during it must still leave a record of the proxy.
-    let mut handle = ProxyHandle { child, port };
+    let mut handle = ProxyHandle { child, port, llm_port };
     // A record that cannot take the proxy stops it (the handle kills on drop) and fails the start (#676).
     if let Err(err) = on_spawn(handle.child.id()) {
         return Err(StartFailure::Other(crate::orphans::unrecorded_message(&err)));
@@ -514,6 +620,8 @@ pub(crate) mod tests {
             relay_program: Path::new("/nix/store/x-sandy-agent/bin/sandy-agent"),
             bin,
             ready_deadline: deadline,
+            llm_routes: Vec::new(),
+            llm_socket: None,
         }
     }
 
@@ -537,12 +645,27 @@ pub(crate) mod tests {
     fn the_relay_wraps_the_rest_as_one_flat_argv() {
         let rest = ["sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()];
         assert_eq!(
-            egress_relay_argv(Path::new("/p/sandy-agent"), 50000, &rest),
+            egress_relay_argv(Path::new("/p/sandy-agent"), 50000, None, &rest),
             [
                 "/p/sandy-agent",
                 "egress-relay",
                 "--vsock-port",
                 "50000",
+                "--",
+                "sh",
+                "-c",
+                "echo hi"
+            ]
+        );
+        assert_eq!(
+            egress_relay_argv(Path::new("/p/sandy-agent"), 50000, Some(5002), &rest),
+            [
+                "/p/sandy-agent",
+                "egress-relay",
+                "--vsock-port",
+                "50000",
+                "--llm-vsock-port",
+                "5002",
                 "--",
                 "sh",
                 "-c",
@@ -792,7 +915,7 @@ pub(crate) mod tests {
         ];
         let program = Path::new("/nix/store/a-sandy-agent/bin/sandy-agent");
         assert_eq!(
-            console_command(&job, &[], None, Some((program, 50123))),
+            console_command(&job, &[], None, Some((program, 50123).into())),
             [
                 "/nix/store/a-sandy-agent/bin/sandy-agent",
                 "egress-relay",
@@ -812,7 +935,7 @@ pub(crate) mod tests {
         let job = ["sh".to_string(), "-c".to_string(), "env".to_string()];
         let program = Path::new("/nix/store/a-sandy-agent/bin/sandy-agent");
         assert_eq!(
-            console_command(&job, &[], Some(program), Some((program, 50123))),
+            console_command(&job, &[], Some(program), Some((program, 50123).into())),
             [
                 "/nix/store/a-sandy-agent/bin/sandy-agent",
                 "egress-relay",

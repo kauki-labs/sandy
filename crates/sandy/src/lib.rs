@@ -32,6 +32,7 @@ mod config;
 mod containment;
 mod cred;
 mod cred_bracket;
+mod cred_broker;
 mod cred_github;
 mod discovery;
 mod egress;
@@ -64,6 +65,7 @@ pub use cred::{
     refresh_once, refresh_once_checked, render_github_permissions, should_refresh, trust_roots_dir, write_trust_secret,
 };
 pub use cred_bracket::{CredentialBracket, SharedProvider, StagingTarget, TokenRedactor};
+pub use cred_broker::{BrokerCredentialProvider, read_client_key_0600};
 pub use cred_github::{CALL_DEADLINE, GithubAdapter, resolve_adapter, resolve_provider};
 pub use discovery::{Discovery, Placement, StaticRegistry, parse_builder_systems};
 pub use egress::{

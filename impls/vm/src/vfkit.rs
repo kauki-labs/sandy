@@ -338,7 +338,9 @@ impl VfkitBackend {
             spec.command,
             spec.env,
             agent.map(|agent| agent.program.as_path()),
-            egress.zip(proxy.as_ref()).map(|(e, p)| (e.relay_program, p.port())),
+            egress
+                .zip(proxy.as_ref())
+                .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
         );
         let console_spec = RunSpec {
             digests: false,
@@ -993,7 +995,7 @@ mod tests {
     fn the_console_command_starts_with_the_relay_on_the_constant_port() {
         let job = ["sh".to_string(), "-c".to_string(), "env".to_string()];
         let program = Path::new("/nix/store/a-sandy-agent/bin/sandy-agent");
-        let relay = Some((program, EGRESS_VSOCK_PORT));
+        let relay = Some((program, EGRESS_VSOCK_PORT).into());
         let prefix = [
             "/nix/store/a-sandy-agent/bin/sandy-agent",
             "egress-relay",
