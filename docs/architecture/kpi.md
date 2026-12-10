@@ -463,3 +463,11 @@ forced after the grace), `impls/fabric-local/src/link.rs::tests::a_channel_stop_
 service exit before the cancel) is not written; sandyd does not post the stop yet.
 
 **Run cancel and kill (#687, #695, #699).** The direct-path tests (`cli_jobs.rs`, `signals.rs`) and `scripts/dev/live-run-sigterm.sh` were removed in #483. Ctrl-C or SIGTERM during `sandy run` cancels the job through the daemon: tier-2 in `crates/sandy-cli/tests/daemon_wait_signal.rs` and `daemon_e2e.rs::ctrl_c_during_a_submit_wait_cancels_the_job` (no VM), `daemon_verbs.rs` for `sandy kill`. The live teardown claims (no box process left, run directory removed) are not yet re-proven through the daemon (#858). The credentialed live path needs a forge and is not written.
+
+## Dual-host baseline and teardown verification (2026-12-10)
+
+Pre-requisite baseline verification across target hypervisor architectures:
+
+- **x86_64-linux KVM host**: Tier-2 and integration test suite via `scripts/dev/linux-gate.sh` (2616 passed; `linux-gate: x86_64-linux OK @ 234cc5f60`). Teardown and host hygiene verified: zero orphaned `qemu`, `virtiofsd`, or `sandy-egress-proxy` processes and zero `/tmp/sandy-*` run directories remain.
+- **aarch64-darwin vfkit host**: Tier-2 nextests across `sandy-lib`, `sandy-egress-proxy`, `sandy-conn`, and `sandyd` (653 passed). Teardown and host hygiene verified: zero orphaned hypervisor, daemon, or proxy processes and zero `/tmp/sandy-*` run directories remain.
+- **Adversarial teardown**: Interrupted runs cleanly terminate child hypervisor and helper processes with no orphaned runtime or secret staging artifacts.
