@@ -31,6 +31,109 @@ pub type BoxedBody = BoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 /// Maximum size of an LLM secret file (64 KiB).
 pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 
+/// Environment variable naming the host operator secrets directory for LLM API keys.
+pub const OPERATOR_SECRETS_DIR_ENV: &str = "SANDY_OPERATOR_SECRETS_DIR";
+
+/// A well-known LLM provider route mapping from a host secret file to a pinned upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WellKnownLlmRoute {
+    /// Host secret filename (e.g. `ANTHROPIC_API_KEY`).
+    pub secret_name: &'static str,
+    /// Guest-facing URL path prefix on the transparent LLM proxy (e.g. `/anthropic`).
+    pub prefix: &'static str,
+    /// Static pinned upstream origin URL (e.g. `https://api.anthropic.com`).
+    pub upstream: &'static str,
+    /// Authentication header expected by the upstream.
+    pub auth_header: LlmAuthHeader,
+}
+
+/// Well-known LLM provider routes supported by the host transparent LLM proxy.
+pub const WELL_KNOWN_LLM_ROUTES: &[WellKnownLlmRoute] = &[
+    WellKnownLlmRoute {
+        secret_name: "ANTHROPIC_API_KEY",
+        prefix: "/anthropic",
+        upstream: "https://api.anthropic.com",
+        auth_header: LlmAuthHeader::XApiKey,
+    },
+    WellKnownLlmRoute {
+        secret_name: "OPENAI_API_KEY",
+        prefix: "/openai",
+        upstream: "https://api.openai.com",
+        auth_header: LlmAuthHeader::AuthorizationBearer,
+    },
+    WellKnownLlmRoute {
+        secret_name: "GEMINI_API_KEY",
+        prefix: "/gemini",
+        upstream: "https://generativelanguage.googleapis.com",
+        auth_header: LlmAuthHeader::XGoogApiKey,
+    },
+    WellKnownLlmRoute {
+        secret_name: "OPENROUTER_API_KEY",
+        prefix: "/openrouter",
+        upstream: "https://openrouter.ai",
+        auth_header: LlmAuthHeader::AuthorizationBearer,
+    },
+];
+
+fn ensure_no_llm_secret_staged(staged_guest_secrets: &[String]) -> Result<(), String> {
+    for route in WELL_KNOWN_LLM_ROUTES {
+        if staged_guest_secrets.iter().any(|s| {
+            let leaf = s.rsplit('/').next().unwrap_or(s);
+            leaf.eq_ignore_ascii_case(route.secret_name)
+        }) {
+            return Err(format!(
+                "INV-1 violation: LLM secret {} must never be staged into guest secrets share",
+                route.secret_name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Build validated host-side [`LlmRouteConfig`]s from `store_dir`, refusing if any well-known
+/// LLM secret is also scheduled for staging into the guest (INV-1) or fails 0600/O_NOFOLLOW checks.
+///
+/// # Errors
+/// Returns an error message on INV-1 violation or invalid secret file permissions/ownership.
+pub fn load_llm_routes_from_dir(
+    store_dir: &Path,
+    staged_guest_secrets: &[String],
+) -> Result<Vec<LlmRouteConfig>, String> {
+    ensure_no_llm_secret_staged(staged_guest_secrets)?;
+    if !store_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut routes = Vec::new();
+    for route in WELL_KNOWN_LLM_ROUTES {
+        let secret_path = store_dir.join(route.secret_name);
+        if secret_path.exists() || secret_path.symlink_metadata().is_ok() {
+            let _ = load_secret_file(&secret_path).map_err(|e| e.to_string())?;
+            routes.push(LlmRouteConfig {
+                prefix: route.prefix.to_string(),
+                upstream: route.upstream.to_string(),
+                auth_header: route.auth_header.clone(),
+                secret_file: secret_path,
+            });
+        }
+    }
+    Ok(routes)
+}
+
+/// Build validated [`LlmRouteConfig`]s from `SANDY_OPERATOR_SECRETS_DIR`, always enforcing INV-1
+/// against `staged_guest_secrets` even when the env var is unset.
+///
+/// # Errors
+/// Returns an error message on INV-1 violation or invalid secret file permissions/ownership.
+pub fn load_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<Vec<LlmRouteConfig>, String> {
+    match std::env::var_os(OPERATOR_SECRETS_DIR_ENV) {
+        Some(dir) if !dir.is_empty() => load_llm_routes_from_dir(Path::new(&dir), staged_guest_secrets),
+        _ => {
+            ensure_no_llm_secret_staged(staged_guest_secrets)?;
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// Supported authentication header types for upstream LLM routes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -403,5 +506,58 @@ impl LlmProxy {
                     )
                     .unwrap_or_default()
             })
+    }
+}
+
+#[cfg(test)]
+mod route_loader_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn load_llm_routes_should_load_valid_0600_secrets_and_skip_missing() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let anthropic = dir.path().join("ANTHROPIC_API_KEY");
+        std::fs::write(&anthropic, "sk-ant-test-value\n")?;
+        std::fs::set_permissions(&anthropic, std::fs::Permissions::from_mode(0o600))?;
+
+        let routes =
+            load_llm_routes_from_dir(dir.path(), &["GITHUB_TOKEN".to_string()]).map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].prefix, "/anthropic");
+        assert_eq!(routes[0].upstream, "https://api.anthropic.com");
+        assert_eq!(routes[0].auth_header, LlmAuthHeader::XApiKey);
+        assert_eq!(routes[0].secret_file, anthropic);
+        Ok(())
+    }
+
+    #[test]
+    fn load_llm_routes_should_refuse_when_llm_secret_is_staged_to_guest() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let err = load_llm_routes_from_dir(dir.path(), &["ANTHROPIC_API_KEY".to_string()]).unwrap_err();
+        assert!(err.contains("INV-1"), "{err}");
+
+        let path_err =
+            load_llm_routes_from_dir(dir.path(), &["/run/sandy/secrets/OPENAI_API_KEY".to_string()]).unwrap_err();
+        assert!(path_err.contains("INV-1"), "{path_err}");
+        Ok(())
+    }
+
+    #[test]
+    fn load_llm_routes_should_refuse_group_readable_or_symlink_secret_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let loose = dir.path().join("OPENAI_API_KEY");
+        std::fs::write(&loose, "sk-test")?;
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))?;
+        assert!(load_llm_routes_from_dir(dir.path(), &[]).is_err());
+
+        std::fs::remove_file(&loose)?;
+        let target = dir.path().join("real");
+        std::fs::write(&target, "sk-test")?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+        std::os::unix::fs::symlink(&target, &loose)?;
+        assert!(load_llm_routes_from_dir(dir.path(), &[]).is_err());
+        Ok(())
     }
 }

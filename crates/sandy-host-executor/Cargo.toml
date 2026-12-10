@@ -32,6 +32,7 @@ sandy.workspace = true
 sandy-api.workspace = true
 sandy-conn.workspace = true
 sandy-control-proto.workspace = true
+sandy-egress-proxy.workspace = true
 sandy-executor-proto.workspace = true
 sandy-fabric.workspace = true
 sandy-fabric-local.workspace = true

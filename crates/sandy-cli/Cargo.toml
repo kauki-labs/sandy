@@ -24,6 +24,13 @@ name = "live-vfkit-guest"
 path = "src/bin/live_vfkit_guest.rs"
 required-features = ["live"]
 
+# Boots an ephemeral QEMU (Linux) or vfkit (macOS) microVM running an ACP harness behind
+# `sandy-agent acp-bridge`, exposed on a 0700 host Unix socket with optional egress + LLM proxy.
+[[bin]]
+name = "live-acp-guest"
+path = "src/bin/live_acp_guest.rs"
+required-features = ["live"]
+
 [lints]
 workspace = true
 
@@ -47,6 +54,7 @@ sandy.workspace = true
 # and sandy-host-executor each load at startup.
 sandy-conn.workspace = true
 sandy-control-proto.workspace = true
+sandy-egress-proxy.workspace = true
 # The flake-template resolution + host->hypervisor pairing logic `--flake`/
 # `daemon submit --flake` call into (#325/#332, extracted to be shared with
 # sandy-host-executor's remote VM dispatch).

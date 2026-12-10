@@ -90,10 +90,14 @@ enum VmRunner {
 }
 
 impl VmRunner {
-    fn new(hypervisor: Hypervisor, agent: AgentLaunch) -> Self {
+    fn new(hypervisor: Hypervisor, agent: AgentLaunch, llm_routes: Vec<sandy_egress_proxy::LlmRouteConfig>) -> Self {
         match hypervisor {
-            Hypervisor::Qemu => Self::Qemu(QemuBackend::new().with_agent(agent)),
-            Hypervisor::Vfkit => Self::Vfkit(VfkitBackend::new(crate::capability::vfkit_bin()).with_agent(agent)),
+            Hypervisor::Qemu => Self::Qemu(QemuBackend::new().with_agent(agent).with_llm_routes(llm_routes)),
+            Hypervisor::Vfkit => Self::Vfkit(
+                VfkitBackend::new(crate::capability::vfkit_bin())
+                    .with_agent(agent)
+                    .with_llm_routes(llm_routes),
+            ),
         }
     }
 
@@ -958,12 +962,23 @@ pub fn handle_dispatch(
             let run_inputs: &[Input] = staged.as_ref().map_or(&path_inputs[..], |s| &s.inputs[..]);
             let staging = stage_outputs(&dispatch.outputs, staged.as_ref())?;
             let run_outputs: &[Output] = staging.as_ref().map_or(&path_outputs[..], OutputStaging::run_outputs);
+            let staged_secret_names: Vec<String> = path_secrets.iter().map(|s| s.name.clone()).collect();
+            let llm_routes = if allow.is_some() {
+                sandy_egress_proxy::load_llm_routes_from_env(&staged_secret_names)
+                    .map_err(|e| BackendError::Spawn(format!("host LLM proxy routes: {e}")))?
+            } else {
+                // Always enforce INV-1 even when egress proxy is off: never stage an LLM API key into guest secrets.
+                let _ = sandy_egress_proxy::load_llm_routes_from_env(&staged_secret_names)
+                    .map_err(|e| BackendError::Spawn(format!("host LLM proxy routes: {e}")))?;
+                Vec::new()
+            };
             let backend = VmRunner::new(
                 hypervisor_for_os(std::env::consts::OS),
                 AgentLaunch {
                     program: agent_program,
                     on_link,
                 },
+                llm_routes,
             );
             let spec = RunSpec {
                 digests: dispatch.digests,
@@ -1913,8 +1928,14 @@ mod tests {
             program: PathBuf::from("/nonexistent/sandy-agent"),
             on_link: Arc::new(|_, _, _| {}),
         };
-        assert!(matches!(VmRunner::new(Hypervisor::Vfkit, agent()), VmRunner::Vfkit(_)));
-        assert!(matches!(VmRunner::new(Hypervisor::Qemu, agent()), VmRunner::Qemu(_)));
+        assert!(matches!(
+            VmRunner::new(Hypervisor::Vfkit, agent(), Vec::new()),
+            VmRunner::Vfkit(_)
+        ));
+        assert!(matches!(
+            VmRunner::new(Hypervisor::Qemu, agent(), Vec::new()),
+            VmRunner::Qemu(_)
+        ));
     }
 
     /// A host with no process containment (a Mac, which declares VM only) refuses a process dispatch instead of

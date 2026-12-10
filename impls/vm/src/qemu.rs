@@ -37,12 +37,14 @@ use sandy::{
 #[cfg(target_os = "linux")]
 use sandy_api::agent::AGENT_VSOCK_PORT;
 use sandy_api::{
-    agent::AgentLaunch,
+    agent::{ACP_VSOCK_PORT, AgentLaunch},
     share::{GuestShareTransport, ShareSpec},
 };
+use sandy_egress_proxy::LlmRouteConfig;
 use uuid::Uuid;
 
 use crate::{
+    acp::AcpBridgeGuard,
     agent::agent_outcome,
     console::{Markers, PipeTransport, run_console},
     egress_proxy::{EgressLaunch, ProxyHandle, console_command},
@@ -271,6 +273,11 @@ pub struct QemuBackend {
     agent: Option<AgentLaunch>,
     /// Set by an agent-mode backend's one run: its cap and channel serve one job.
     agent_used: AtomicBool,
+    /// Host-side transparent LLM proxy routes forwarded to `sandy-egress-proxy` (INV-1, INV-5).
+    llm_routes: Vec<LlmRouteConfig>,
+    /// When set, the guest job runs behind `sandy-agent acp-bridge` on [`ACP_VSOCK_PORT`] and the
+    /// host exposes a single-client `AcpHostBridge` at this Unix socket path.
+    acp_socket: Option<PathBuf>,
 }
 
 impl QemuBackend {
@@ -331,6 +338,27 @@ impl QemuBackend {
         self
     }
 
+    /// Configure host-side transparent LLM proxy routes for `sandy-egress-proxy` (INV-1, INV-5).
+    ///
+    /// Requires `RunSpec::egress` to be `Some` (even an empty allow-list); otherwise [`run`](VirtualizationBackend::run)
+    /// refuses fail-closed rather than silently dropping the routes.
+    #[must_use]
+    pub fn with_llm_routes(mut self, routes: Vec<LlmRouteConfig>) -> Self {
+        self.llm_routes = routes;
+        self
+    }
+
+    /// Expose the guest's `sandy-agent acp-bridge` (listening on [`ACP_VSOCK_PORT`]) at the host
+    /// Unix socket `socket`.
+    ///
+    /// The socket's parent directory must be `0700` owned by the current user (`AcpHostBridge`).
+    /// Linux hosts only (vhost-vsock).
+    #[must_use]
+    pub fn with_acp_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.acp_socket = Some(socket.into());
+        self
+    }
+
     /// Lock the instance registry, mapping a poisoned mutex to a typed error
     /// rather than panicking (no `.unwrap()` in library code).
     fn registry(&self) -> Result<MutexGuard<'_, Vec<BoxState>>, BackendError> {
@@ -356,6 +384,7 @@ impl QemuBackend {
         inst_dir: &Path,
         agent: Option<(&Path, u32)>,
         egress: Option<&EgressLaunch<'_>>,
+        acp: Option<(&Path, u32)>,
     ) -> Result<Outcome, BackendError> {
         sandy_fsutil::OwnedDir::open_or_create(inst_dir)
             .map_err(|err| BackendError::Spawn(format!("create instance dir {}: {err}", inst_dir.display())))?;
@@ -367,7 +396,7 @@ impl QemuBackend {
         // wait must still leave a record of it (#666).
         let mut record = BoxRecorder::open(inst_dir).map_err(|err| unrecorded(&err))?;
         let virtiofsds = VirtiofsdTransport.activate_recorded(shares, &mut |pid| record.add(pid))?;
-        self.launch(spec, args, run_id, inst_dir, agent, egress, virtiofsds)
+        self.launch(spec, args, run_id, inst_dir, agent, egress, acp, virtiofsds)
     }
 
     /// Start the egress proxy (when `egress` is set) beside the already-running
@@ -387,6 +416,7 @@ impl QemuBackend {
         inst_dir: &Path,
         agent: Option<(&Path, u32)>,
         egress: Option<&EgressLaunch<'_>>,
+        acp: Option<(&Path, u32)>,
         mut virtiofsds: Vec<std::process::Child>,
     ) -> Result<Outcome, BackendError> {
         let sock = inst_dir.join("serial.sock");
@@ -415,6 +445,20 @@ impl QemuBackend {
                     return Err(err);
                 }
             };
+
+        // Start the host ACP UDS bridge before qemu spawns so a parent-directory or bind failure
+        // fails closed without booting a guest. Dropped right after the console ends.
+        let acp_bridge: Option<AcpBridgeGuard> = match (&self.acp_socket, acp) {
+            (Some(host_sock), Some((_, cid))) => match start_qemu_acp_bridge(host_sock.clone(), cid) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    drop(proxy);
+                    kill_children(&mut virtiofsds);
+                    return Err(err);
+                }
+            },
+            _ => None,
+        };
 
         // qemu_args emits `-serial chardev:<id>`; bind that id to a Unix-socket
         // chardev qemu creates (server=on, wait=off so the spawn doesn't block).
@@ -471,6 +515,7 @@ impl QemuBackend {
             egress
                 .zip(proxy.as_ref())
                 .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
+            acp.map(|(program, _)| (program, ACP_VSOCK_PORT)),
         );
         let console_spec = RunSpec {
             digests: false,
@@ -500,6 +545,7 @@ impl QemuBackend {
         });
 
         let mut outcome = drive_console(console_spec, run_id, &sock, report, self.console_sink.0.clone());
+        drop(acp_bridge);
         stop.store(true, Ordering::SeqCst);
         let verdict = connector.map(|(verdict, thread)| (verdict, thread.join().unwrap_or(false)));
 
@@ -767,6 +813,22 @@ fn spawn_vsock_connector(
     None
 }
 
+/// Start the host ACP bridge dialing `<cid>:<ACP_VSOCK_PORT>` over Linux vhost-vsock.
+#[cfg(target_os = "linux")]
+fn start_qemu_acp_bridge(host_socket: PathBuf, cid: u32) -> Result<AcpBridgeGuard, BackendError> {
+    let dialer = sandy_conn::dial::VsockDialer::new(cid, ACP_VSOCK_PORT)
+        .map_err(|err| BackendError::Spawn(format!("acp vsock dialer {cid}:{ACP_VSOCK_PORT}: {err}")))?;
+    AcpBridgeGuard::start(host_socket, dialer)
+}
+
+/// No host `AF_VSOCK` off Linux: [`QemuBackend::run`] refuses ACP mode first.
+#[cfg(not(target_os = "linux"))]
+fn start_qemu_acp_bridge(_host_socket: PathBuf, _cid: u32) -> Result<AcpBridgeGuard, BackendError> {
+    Err(BackendError::Spawn(
+        "qemu ACP bridge needs a Linux host: the host reaches guest acp-bridge over AF_VSOCK (vhost-vsock)".to_string(),
+    ))
+}
+
 /// The most recent bytes of a child's stderr to retain for diagnostics (64 KiB).
 const QEMU_STDERR_CAP: usize = 64 * 1024;
 
@@ -917,6 +979,18 @@ impl VirtualizationBackend for QemuBackend {
                     .to_string(),
             ));
         }
+        if !self.llm_routes.is_empty() && spec.egress.is_none() {
+            return Err(BackendError::Spawn(
+                "LLM proxy routes require an egress policy (RunSpec::egress); refusing to boot without the proxy"
+                    .to_string(),
+            ));
+        }
+        if self.acp_socket.is_some() && !cfg!(target_os = "linux") {
+            return Err(BackendError::Spawn(
+                "qemu ACP bridge needs a Linux host: the host reaches guest acp-bridge over AF_VSOCK (vhost-vsock)"
+                    .to_string(),
+            ));
+        }
         // The eval can take minutes on a cold store: a cancel during it (SIGTERM to `sandy run`, #687) kills it and
         // boots nothing.
         let Some(topology) = eval_topology(spec.template, || spec.control.is_cancelled())? else {
@@ -927,6 +1001,16 @@ impl VirtualizationBackend for QemuBackend {
                 BackendError::Spawn(
                     "agent mode needs a topology that names its agent (agent_program); this image carries no \
                      sandy-agent"
+                        .to_string(),
+                )
+            })?),
+            None => None,
+        };
+        let acp_program: Option<PathBuf> = match &self.acp_socket {
+            Some(_) => Some(topology.agent_program.clone().ok_or_else(|| {
+                BackendError::Spawn(
+                    "ACP mode needs a topology that names its agent (agent_program) to run acp-bridge; this image \
+                     carries no sandy-agent"
                         .to_string(),
                 )
             })?),
@@ -985,17 +1069,31 @@ impl VirtualizationBackend for QemuBackend {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            // Agent mode and proxy mode both need the guest to claim a CID.
-            let cid = (agent_program.is_some() || spec.egress.is_some()).then(random_agent_cid);
+            // Agent mode, ACP mode, and proxy mode all need the guest to claim a CID.
+            let cid =
+                (agent_program.is_some() || acp_program.is_some() || spec.egress.is_some()).then(random_agent_cid);
             let agent = agent_program.as_deref().zip(cid);
-            let egress = spec
-                .egress
-                .zip(relay_program)
-                .zip(cid)
-                .map(|((policy, program), cid)| EgressLaunch::new(policy, cid, program));
+            let acp = acp_program.as_deref().zip(cid);
+            let egress = spec.egress.zip(relay_program).zip(cid).map(|((policy, program), cid)| {
+                let mut launch = EgressLaunch::new(policy, cid, program);
+                if !self.llm_routes.is_empty() {
+                    launch = launch.with_llm_routes(self.llm_routes.clone());
+                }
+                launch
+            });
             staged.agent_cid = cid;
-            outcome = qemu_args(&topology, spec, &staged)
-                .and_then(|args| self.boot(spec, &args, &staged.shares, run_id, &inst_dir, agent, egress.as_ref()));
+            outcome = qemu_args(&topology, spec, &staged).and_then(|args| {
+                self.boot(
+                    spec,
+                    &args,
+                    &staged.shares,
+                    run_id,
+                    &inst_dir,
+                    agent,
+                    egress.as_ref(),
+                    acp,
+                )
+            });
             let collided = cid.is_some() && outcome.as_ref().is_ok_and(cid_in_use);
             if !collided {
                 break;
@@ -1631,7 +1729,16 @@ mod tests {
         let inst = dir.path().join("inst");
         std::fs::create_dir(&inst).context("create the instance dir")?;
         let args = vec![qemu.display().to_string()];
-        let result = backend.launch(&spec, &args, Uuid::new_v4(), &inst, None, Some(&egress), vec![daemon]);
+        let result = backend.launch(
+            &spec,
+            &args,
+            Uuid::new_v4(),
+            &inst,
+            None,
+            Some(&egress),
+            None,
+            vec![daemon],
+        );
         let Err(BackendError::Spawn(message)) = result else {
             anyhow::bail!("expected Spawn, got {result:?}");
         };
@@ -1659,7 +1766,7 @@ mod tests {
         let inst = dir.path().join("no-such-inst");
         let args = vec![qemu.display().to_string()];
 
-        let result = QemuBackend::new().launch(&spec, &args, Uuid::new_v4(), &inst, None, None, vec![daemon]);
+        let result = QemuBackend::new().launch(&spec, &args, Uuid::new_v4(), &inst, None, None, None, vec![daemon]);
 
         let Err(BackendError::Spawn(message)) = result else {
             anyhow::bail!("expected Spawn, got {result:?}");
@@ -1693,7 +1800,16 @@ mod tests {
         let inst = dir.path().join("inst");
         sandy_fsutil::OwnedDir::open_or_create(&inst).context("inst dir")?;
         let args = vec![qemu.display().to_string()];
-        let result = backend.launch(&spec, &args, Uuid::new_v4(), &inst, None, Some(&egress), vec![daemon]);
+        let result = backend.launch(
+            &spec,
+            &args,
+            Uuid::new_v4(),
+            &inst,
+            None,
+            Some(&egress),
+            None,
+            vec![daemon],
+        );
         anyhow::ensure!(
             matches!(
                 result,
@@ -1736,7 +1852,16 @@ mod tests {
         sandy_fsutil::OwnedDir::open_or_create(&inst).context("inst dir")?;
         let args = vec![qemu.display().to_string()];
         let outcome = backend
-            .launch(&spec, &args, Uuid::new_v4(), &inst, None, Some(&egress), Vec::new())
+            .launch(
+                &spec,
+                &args,
+                Uuid::new_v4(),
+                &inst,
+                None,
+                Some(&egress),
+                None,
+                Vec::new(),
+            )
             .context("a live proxy must not fail the run")?;
         anyhow::ensure!(!outcome.booted, "the stub qemu never boots: {outcome:?}");
         let pid: u32 = std::fs::read_to_string(&pidfile)?.trim().parse().context("proxy pid")?;
@@ -2111,7 +2236,7 @@ exec sleep 30"#,
         let args = vec![qemu.display().to_string()];
 
         // The run fails (the stub never opens the serial socket); only the record matters here.
-        let _ = QemuBackend::new().launch(&spec, &args, Uuid::new_v4(), &inst, None, None, vec![daemon]);
+        let _ = QemuBackend::new().launch(&spec, &args, Uuid::new_v4(), &inst, None, None, None, vec![daemon]);
 
         let seen = std::fs::read(&capture).context("the stub qemu never saw its own pid in the record")?;
         let record: crate::orphans::BoxRecord = serde_json::from_slice(&seen).context("decode the record")?;
@@ -2158,7 +2283,16 @@ exec sleep 30"#,
         sandy_fsutil::OwnedDir::open_or_create(&inst).context("inst dir")?;
         let args = vec![qemu.display().to_string()];
 
-        let _ = QemuBackend::new().launch(&spec, &args, Uuid::new_v4(), &inst, None, Some(&egress), vec![daemon]);
+        let _ = QemuBackend::new().launch(
+            &spec,
+            &args,
+            Uuid::new_v4(),
+            &inst,
+            None,
+            Some(&egress),
+            None,
+            vec![daemon],
+        );
 
         let seen = std::fs::read(&capture).context("the stub qemu never saw its own pid in the record")?;
         let record: crate::orphans::BoxRecord = serde_json::from_slice(&seen).context("decode the record")?;
@@ -2169,5 +2303,23 @@ exec sleep 30"#,
             record.procs
         );
         Ok(())
+    }
+
+    #[test]
+    fn qemu_backend_should_refuse_llm_routes_without_egress_policy() {
+        let command = ["true".to_string()];
+        let route = LlmRouteConfig {
+            prefix: "/anthropic".to_string(),
+            upstream: "https://api.anthropic.com".to_string(),
+            auth_header: sandy_egress_proxy::LlmAuthHeader::XApiKey,
+            secret_file: PathBuf::from("/tmp/nonexistent"),
+        };
+        let result = QemuBackend::new()
+            .with_llm_routes(vec![route])
+            .run(&demo_spec(&command));
+        assert!(
+            matches!(result, Err(BackendError::Spawn(ref msg)) if msg.contains("LLM proxy routes require")),
+            "got {result:?}"
+        );
     }
 }

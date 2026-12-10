@@ -14,5 +14,8 @@ pub use allow::{Policy, PolicyError};
 pub use decide::{ResolveError, Resolver, decide};
 pub use filter::filter_addrs;
 pub use head::{HeadRead, Host, MAX_HEAD, Target, parse_head, read_head};
-pub use llm::{LlmAuthHeader, LlmProxy, LlmProxyError, LlmRouteConfig, load_secret_file};
+pub use llm::{
+    LlmAuthHeader, LlmProxy, LlmProxyError, LlmRouteConfig, OPERATOR_SECRETS_DIR_ENV, WELL_KNOWN_LLM_ROUTES,
+    WellKnownLlmRoute, load_llm_routes_from_dir, load_llm_routes_from_env, load_secret_file,
+};
 pub use verdict::{Status, Verdict};

@@ -31,6 +31,12 @@ pub type OnLink = Arc<dyn Fn(&str, OwnedFd, AgentReport) + Send + Sync>;
 /// The vsock port a VM backend's guest agent listens on for its link (#238).
 pub const AGENT_VSOCK_PORT: u32 = 5_000;
 
+/// The vsock port `sandy-agent acp-bridge` listens on in a guest for ACP stdio transport.
+///
+/// Distinct from [`PORT_RELAY_VSOCK_PORT`] (1000), [`AGENT_VSOCK_PORT`] (5000), the egress CONNECT
+/// proxy port (5001), and the transparent LLM proxy port (5002).
+pub const ACP_VSOCK_PORT: u32 = 5_003;
+
 /// The job env entry that carries a service's spec (JSON, `ServiceSpec`) to the guest agent (#589). Set only for
 /// a manifest that declares a service.
 pub const SERVICE_ENV: &str = "SANDY_SERVICE";
@@ -137,9 +143,12 @@ mod tests {
                 "a port above 1023 can be bound by any guest process"
             );
         }
-        for other in [AGENT_VSOCK_PORT, 5_001] {
+        for other in [AGENT_VSOCK_PORT, 5_001, 5_002, ACP_VSOCK_PORT] {
             assert_ne!(PORT_RELAY_VSOCK_PORT, other);
         }
+        assert_ne!(ACP_VSOCK_PORT, AGENT_VSOCK_PORT);
+        assert_ne!(ACP_VSOCK_PORT, 5_001);
+        assert_ne!(ACP_VSOCK_PORT, 5_002);
     }
 
     #[test]

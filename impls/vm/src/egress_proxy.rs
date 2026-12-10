@@ -108,23 +108,15 @@ impl<'a> EgressLaunch<'a> {
     }
 
     /// Configure host-side LLM routes for the proxy.
-    #[allow(dead_code)]
     pub(crate) fn with_llm_routes(mut self, routes: Vec<sandy_egress_proxy::LlmRouteConfig>) -> Self {
         self.llm_routes = routes;
         self
     }
 
     /// Configure explicit LLM Unix socket path for vfkit.
-    #[allow(dead_code)]
     pub(crate) fn with_llm_socket(mut self, socket: PathBuf) -> Self {
         self.llm_socket = Some(socket);
         self
-    }
-
-    /// The LLM routes configured for this launch.
-    #[allow(dead_code)]
-    pub(crate) fn llm_routes(&self) -> &[sandy_egress_proxy::LlmRouteConfig] {
-        &self.llm_routes
     }
 
     /// The proxy's unix socket, when it listens on one.
@@ -136,7 +128,6 @@ impl<'a> EgressLaunch<'a> {
     }
 
     /// The proxy's LLM unix socket, when it listens on one and LLM routes are configured.
-    #[allow(dead_code)]
     pub(crate) fn llm_socket(&self) -> Option<&Path> {
         self.llm_socket.as_deref()
     }
@@ -351,17 +342,36 @@ pub(crate) fn egress_relay_argv(program: &Path, port: u32, llm_port: Option<u32>
     argv
 }
 
-/// The guest command: the job, behind the agent in agent mode, behind the egress relay in proxy mode
-/// (outermost, so the relay's variables reach the agent and the job).
+/// The guest command in ACP mode: `sandy-agent acp-bridge --vsock-listen <port> -- <rest>`.
+pub(crate) fn acp_bridge_argv(program: &Path, port: u32, rest: &[String]) -> Vec<String> {
+    let mut argv = vec![
+        program.to_string_lossy().into_owned(),
+        "acp-bridge".to_owned(),
+        "--vsock-listen".to_owned(),
+        port.to_string(),
+        "--".to_owned(),
+    ];
+    argv.extend(rest.iter().cloned());
+    argv
+}
+
+/// The guest command: the job, optionally behind `acp-bridge`, optionally behind the sandbox agent
+/// in agent mode, and behind the egress relay in proxy mode (outermost, so the relay's proxy and
+/// LLM base-URL variables reach the agent, ACP bridge, and harness).
 pub(crate) fn console_command<'a>(
     job: &[String],
     env: &[(String, String)],
     agent: Option<&Path>,
     relay: Option<RelayTarget<'a>>,
+    acp: Option<(&Path, u32)>,
 ) -> Vec<String> {
-    let inner = match agent {
-        Some(program) => agent_command_argv(program, AGENT_VSOCK_PORT, job, env),
+    let job_or_acp = match acp {
+        Some((program, port)) => acp_bridge_argv(program, port, job),
         None => job.to_vec(),
+    };
+    let inner = match agent {
+        Some(program) => agent_command_argv(program, AGENT_VSOCK_PORT, &job_or_acp, env),
+        None => job_or_acp,
     };
     match relay {
         Some(target) => egress_relay_argv(target.program, target.port, target.llm_port, &inner),
@@ -674,6 +684,33 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn console_command_should_nest_egress_relay_around_acp_bridge() {
+        let program = Path::new("/p/sandy-agent");
+        let job = ["claude-agent-acp".to_owned(), "--stdio".to_owned()];
+        let relay = Some((program, 5001, Some(5002)).into());
+        let cmd = console_command(&job, &[], None, relay, Some((program, 5003)));
+        assert_eq!(
+            cmd,
+            [
+                "/p/sandy-agent",
+                "egress-relay",
+                "--vsock-port",
+                "5001",
+                "--llm-vsock-port",
+                "5002",
+                "--",
+                "/p/sandy-agent",
+                "acp-bridge",
+                "--vsock-listen",
+                "5003",
+                "--",
+                "claude-agent-acp",
+                "--stdio"
+            ]
+        );
+    }
+
     /// The proxy gets the policy as JSON on stdin, `--vsock-port`/`--peer-cid` on argv, and an
     /// environment holding PATH only.
     #[test]
@@ -915,7 +952,7 @@ pub(crate) mod tests {
         ];
         let program = Path::new("/nix/store/a-sandy-agent/bin/sandy-agent");
         assert_eq!(
-            console_command(&job, &[], None, Some((program, 50123).into())),
+            console_command(&job, &[], None, Some((program, 50123).into()), None),
             [
                 "/nix/store/a-sandy-agent/bin/sandy-agent",
                 "egress-relay",
@@ -935,7 +972,7 @@ pub(crate) mod tests {
         let job = ["sh".to_string(), "-c".to_string(), "env".to_string()];
         let program = Path::new("/nix/store/a-sandy-agent/bin/sandy-agent");
         assert_eq!(
-            console_command(&job, &[], Some(program), Some((program, 50123).into())),
+            console_command(&job, &[], Some(program), Some((program, 50123).into()), None),
             [
                 "/nix/store/a-sandy-agent/bin/sandy-agent",
                 "egress-relay",
@@ -953,12 +990,12 @@ pub(crate) mod tests {
         );
         let env = [("SANDY_HISTORY_LINES".to_string(), "250".to_string())];
         assert_eq!(
-            console_command(&job, &env, Some(program), None)[..2],
+            console_command(&job, &env, Some(program), None, None)[..2],
             ["env", "SANDY_HISTORY_LINES=250"],
             "the job env reaches the agent through the console command"
         );
         assert_eq!(
-            console_command(&job, &[], None, None),
+            console_command(&job, &[], None, None, None),
             job,
             "no agent, no proxy: the job unchanged"
         );
