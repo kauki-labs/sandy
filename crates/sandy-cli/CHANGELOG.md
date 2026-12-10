@@ -11,11 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- *(vm)* wire ACP bridge, transparent LLM proxy routes, and ACP guest image module ([#937](https://github.com/kauki-labs/sandy/pull/937))
+- _(vm)_ wire ACP bridge, transparent LLM proxy routes, and ACP guest image module ([#937](https://github.com/kauki-labs/sandy/pull/937))
 
 ### Other
 
-- *(kpi)* record dual-host baseline and teardown verification ([#933](https://github.com/kauki-labs/sandy/pull/933))
+- _(kpi)_ record dual-host baseline and teardown verification ([#933](https://github.com/kauki-labs/sandy/pull/933))
 
 ## [0.2.5](https://github.com/kauki-labs/sandy/compare/sandy-cli-v0.2.4...sandy-cli-v0.2.5) - 2026-11-16
 
