@@ -35,6 +35,9 @@ use tokio::{
 /// Where the relay listens, and what the proxy variables name.
 pub const PROXY_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3128);
 
+/// Where the relay listens for transparent plaintext LLM proxy requests.
+pub const LLM_PROXY_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3129);
+
 /// The vsock CID of the host proxy's side of the stream.
 #[cfg_attr(
     not(target_os = "linux"),
@@ -67,25 +70,72 @@ impl Connector for VsockConnector {
     }
 }
 
-const USAGE: &str = "usage: sandy-agent egress-relay --vsock-port PORT -- <rest> [args...]";
+const USAGE: &str = "usage: sandy-agent egress-relay --vsock-port PORT [--llm-vsock-port PORT] -- <rest> [args...]";
 
-/// Parse `--vsock-port PORT -- <rest> [args...]` (the arguments after `egress-relay`).
-pub fn parse_args(args: &[OsString]) -> Result<(u32, Vec<OsString>), String> {
-    let (flag, rest) = args.split_first().ok_or(USAGE)?;
-    if flag != "--vsock-port" {
+/// Parsed arguments for `egress-relay`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RelayArgs {
+    /// Host vsock port for CONNECT egress proxy.
+    pub vsock_port: u32,
+    /// Host vsock port for transparent LLM egress proxy, if configured.
+    pub llm_vsock_port: Option<u32>,
+    /// Command to spawn.
+    pub command: Vec<OsString>,
+}
+
+/// Parse `--vsock-port PORT [--llm-vsock-port PORT] -- <rest> [args...]` (the arguments after `egress-relay`).
+pub fn parse_args(args: &[OsString]) -> Result<RelayArgs, String> {
+    let mut vsock_port = None;
+    let mut llm_vsock_port = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].to_str().ok_or(USAGE)?;
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        match arg {
+            "--vsock-port" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(USAGE.to_string());
+                }
+                let p = args[i]
+                    .to_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&p| p != u32::MAX)
+                    .ok_or_else(|| format!("--vsock-port needs a port number below {}; {USAGE}", u32::MAX))?;
+                vsock_port = Some(p);
+            }
+            "--llm-vsock-port" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(USAGE.to_string());
+                }
+                let p = args[i]
+                    .to_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&p| p != u32::MAX)
+                    .ok_or_else(|| format!("--llm-vsock-port needs a port number below {}; {USAGE}", u32::MAX))?;
+                llm_vsock_port = Some(p);
+            }
+            _ => return Err(USAGE.to_string()),
+        }
+        i += 1;
+    }
+
+    let vsock_port = vsock_port.ok_or(USAGE)?;
+    let command = args[i..].to_vec();
+    if command.is_empty() {
         return Err(USAGE.to_string());
     }
-    let (port, rest) = rest.split_first().ok_or(USAGE)?;
-    // u32::MAX is VMADDR_PORT_ANY: it is not a port the host proxy can listen on.
-    let port = port
-        .to_str()
-        .and_then(|p| p.parse::<u32>().ok())
-        .filter(|&p| p != u32::MAX)
-        .ok_or_else(|| format!("--vsock-port needs a port number below {}; {USAGE}", u32::MAX))?;
-    match rest.split_first() {
-        Some((dashdash, job)) if dashdash == "--" && !job.is_empty() => Ok((port, job.to_vec())),
-        _ => Err(USAGE.to_string()),
-    }
+
+    Ok(RelayArgs {
+        vsock_port,
+        llm_vsock_port,
+        command,
+    })
 }
 
 /// The variables a client needs to use the relay. Both cases are set because curl
@@ -110,18 +160,40 @@ pub fn proxy_env(addr: SocketAddr) -> [(&'static str, String); 6] {
 /// failure, so the backend reports an infra fault, never a job exit code.
 #[cfg(target_os = "linux")]
 pub fn cli(args: &[OsString]) -> std::process::ExitCode {
-    let (port, rest) = parse_args(args).unwrap_or_else(|usage| crate::fail(&usage));
+    let parsed = parse_args(args).unwrap_or_else(|usage| crate::fail(&usage));
     // Bound here, before the runtime starts the child: no job process can run first.
     let std_listener = std::net::TcpListener::bind(PROXY_ADDR)
         .and_then(|l| l.set_nonblocking(true).map(|()| l))
         .unwrap_or_else(|e| crate::fail(&format!("binding {PROXY_ADDR} for the egress relay: {e}")));
+    let std_llm_listener = if parsed.llm_vsock_port.is_some() {
+        Some(
+            std::net::TcpListener::bind(LLM_PROXY_ADDR)
+                .and_then(|l| l.set_nonblocking(true).map(|()| l))
+                .unwrap_or_else(|e| crate::fail(&format!("binding {LLM_PROXY_ADDR} for the LLM relay: {e}"))),
+        )
+    } else {
+        None
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap_or_else(|e| crate::fail(&format!("starting the runtime: {e}")));
     let result = runtime.block_on(async {
         let listener = TcpListener::from_std(std_listener)?;
-        run(listener, Arc::new(VsockConnector { port }), &rest).await
+        let llm_listener = match std_llm_listener {
+            Some(l) => Some(TcpListener::from_std(l)?),
+            None => None,
+        };
+        run_with_llm(
+            listener,
+            Arc::new(VsockConnector {
+                port: parsed.vsock_port,
+            }),
+            llm_listener,
+            parsed.llm_vsock_port.map(|port| Arc::new(VsockConnector { port })),
+            &parsed.command,
+        )
+        .await
     });
     match result {
         Ok(status) => std::process::ExitCode::from(crate::exit_code(status)),
@@ -132,9 +204,10 @@ pub fn cli(args: &[OsString]) -> std::process::ExitCode {
 /// vsock exists only inside a Linux guest.
 #[cfg(not(target_os = "linux"))]
 pub fn cli(args: &[OsString]) -> std::process::ExitCode {
-    let (port, _rest) = parse_args(args).unwrap_or_else(|usage| crate::fail(&usage));
+    let parsed = parse_args(args).unwrap_or_else(|usage| crate::fail(&usage));
     crate::fail(&format!(
-        "--vsock-port {port}: vsock is only available inside a Linux guest"
+        "--vsock-port {}: vsock is only available inside a Linux guest",
+        parsed.vsock_port
     ))
 }
 
@@ -177,7 +250,23 @@ async fn relay_one<C: Connector>(mut client: TcpStream, connector: Arc<C>) {
 ///
 /// # Errors
 /// An I/O error starting or waiting for the child.
+#[allow(dead_code)]
 pub async fn run<C: Connector>(listener: TcpListener, connector: Arc<C>, rest: &[OsString]) -> io::Result<ExitStatus> {
+    run_with_llm::<C, C>(listener, connector, None, None, rest).await
+}
+
+/// Start `rest` as a child with the proxy variables, serve `listener` and optional
+/// `llm_listener` while it runs, and return child status.
+///
+/// # Errors
+/// An I/O error starting or waiting for the child.
+pub async fn run_with_llm<C1: Connector, C2: Connector>(
+    listener: TcpListener,
+    connector: Arc<C1>,
+    llm_listener: Option<TcpListener>,
+    llm_connector: Option<Arc<C2>>,
+    rest: &[OsString],
+) -> io::Result<ExitStatus> {
     let (program, args) = rest
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
@@ -188,8 +277,16 @@ pub async fn run<C: Connector>(listener: TcpListener, connector: Arc<C>, rest: &
     }
     let mut child = command.spawn()?;
     let server = tokio::spawn(serve(listener, connector));
+    let llm_server = if let (Some(llm_l), Some(llm_c)) = (llm_listener, llm_connector) {
+        Some(tokio::spawn(serve(llm_l, llm_c)))
+    } else {
+        None
+    };
     let status = child.wait().await;
     server.abort();
+    if let Some(s) = llm_server {
+        s.abort();
+    }
     status
 }
 
@@ -249,7 +346,28 @@ mod tests {
     fn the_args_parse_into_a_port_and_the_rest() {
         assert_eq!(
             parse_args(&args(&["--vsock-port", "5001", "--", "sh", "-c", "true"])),
-            Ok((5001, args(&["sh", "-c", "true"])))
+            Ok(RelayArgs {
+                vsock_port: 5001,
+                llm_vsock_port: None,
+                command: args(&["sh", "-c", "true"]),
+            })
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "--vsock-port",
+                "5001",
+                "--llm-vsock-port",
+                "5002",
+                "--",
+                "sh",
+                "-c",
+                "true"
+            ])),
+            Ok(RelayArgs {
+                vsock_port: 5001,
+                llm_vsock_port: Some(5002),
+                command: args(&["sh", "-c", "true"]),
+            })
         );
     }
 
@@ -430,6 +548,58 @@ mod tests {
             .context("the second client got no reply")??;
         assert_eq!(reply, b"served");
         relay.abort();
+        Ok(())
+    }
+
+    /// When both CONNECT and LLM relays are started, both listeners relay data concurrently.
+    #[tokio::test]
+    async fn both_connect_and_llm_listeners_relay_concurrently() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let connect_sock = dir.path().join("connect.sock");
+        let llm_sock = dir.path().join("llm.sock");
+
+        let connect_upstream = UnixListener::bind(&connect_sock)?;
+        tokio::spawn(async move {
+            let (mut s, _) = connect_upstream.accept().await.unwrap();
+            let mut buf = [0u8; 7];
+            let _ = s.read_exact(&mut buf).await;
+            let _ = s.write_all(b"connect-ok").await;
+        });
+
+        let llm_upstream = UnixListener::bind(&llm_sock)?;
+        tokio::spawn(async move {
+            let (mut s, _) = llm_upstream.accept().await.unwrap();
+            let mut buf = [0u8; 3];
+            let _ = s.read_exact(&mut buf).await;
+            let _ = s.write_all(b"llm-ok").await;
+        });
+
+        let connect_listener = loopback().await?;
+        let connect_addr = connect_listener.local_addr()?;
+        let llm_listener = loopback().await?;
+        let llm_addr = llm_listener.local_addr()?;
+
+        let relay_task = tokio::spawn(run_with_llm(
+            connect_listener,
+            Arc::new(UnixConnector(connect_sock)),
+            Some(llm_listener),
+            Some(Arc::new(UnixConnector(llm_sock))),
+            args(&["sleep", "30"]).leak(),
+        ));
+
+        let mut c_client = TcpStream::connect(connect_addr).await?;
+        c_client.write_all(b"connect").await?;
+        let mut c_reply = [0u8; 10];
+        c_client.read_exact(&mut c_reply).await?;
+        assert_eq!(&c_reply, b"connect-ok");
+
+        let mut l_client = TcpStream::connect(llm_addr).await?;
+        l_client.write_all(b"llm").await?;
+        let mut l_reply = [0u8; 6];
+        l_client.read_exact(&mut l_reply).await?;
+        assert_eq!(&l_reply, b"llm-ok");
+
+        relay_task.abort();
         Ok(())
     }
 }

@@ -18,9 +18,11 @@ use std::{
     time::Duration,
 };
 
+pub mod acp_bridge;
 pub mod bridge;
 pub mod dial;
 
+pub use acp_bridge::{AcpBridgeError, AcpHostBridge};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 /// An address to [`connect`] to or [`listen`] on, naming a tier.

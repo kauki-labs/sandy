@@ -11,6 +11,7 @@
 //! [`mesh`] holds the generic mesh-join setup and teardown sequencer (#671); it stays a public
 //! module because its names (`setup`, `teardown`) are only meaningful namespaced.
 
+pub mod acp;
 mod connections;
 mod console;
 mod lifecycle;
@@ -19,6 +20,7 @@ mod probe;
 mod process;
 mod vm;
 
+pub use acp::AcpEndpoint;
 pub use console::{ConsoleSink, ConsoleTaps, TAIL_BYTES, TAIL_LINES};
 pub use lifecycle::{GuardedBackend, RunGuard, RunGuards, guarded};
 pub use probe::{HostCheck, HttpServiceProbe, Registration};

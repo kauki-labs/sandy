@@ -7,10 +7,12 @@ mod allow;
 mod decide;
 mod filter;
 mod head;
+pub mod llm;
 mod verdict;
 
 pub use allow::{Policy, PolicyError};
 pub use decide::{ResolveError, Resolver, decide};
 pub use filter::filter_addrs;
 pub use head::{HeadRead, Host, MAX_HEAD, Target, parse_head, read_head};
+pub use llm::{LlmAuthHeader, LlmProxy, LlmProxyError, LlmRouteConfig, load_secret_file};
 pub use verdict::{Status, Verdict};
