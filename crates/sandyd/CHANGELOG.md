@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5](https://github.com/kauki-labs/sandy/compare/sandyd-v0.2.4...sandyd-v0.2.5) - 2026-12-10
+
+### Added
+
+- *(cred)* add BrokerCredentialProvider, GH_TOKEN export, and host LLM secret proxy wiring ([#935](https://github.com/kauki-labs/sandy/pull/935))
+
+### Other
+
+- *(kpi)* record dual-host baseline and teardown verification ([#933](https://github.com/kauki-labs/sandy/pull/933))
+
 ## [0.2.4](https://github.com/kauki-labs/sandy/compare/sandyd-v0.2.3...sandyd-v0.2.4) - 2026-11-16
 
 ### Added
