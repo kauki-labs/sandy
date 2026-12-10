@@ -468,7 +468,9 @@ impl QemuBackend {
             spec.command,
             spec.env,
             agent.map(|(program, _)| program),
-            egress.zip(proxy.as_ref()).map(|(e, p)| (e.relay_program, p.port())),
+            egress
+                .zip(proxy.as_ref())
+                .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
         );
         let console_spec = RunSpec {
             digests: false,

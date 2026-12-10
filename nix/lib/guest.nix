@@ -163,6 +163,9 @@ let
               [ -f "$f" ] && export "''${f##*/}=$(cat "$f")"
             done
           fi
+          if [ -n "''${GITHUB_TOKEN:-}" ] && [ -z "''${GH_TOKEN:-}" ]; then
+            export GH_TOKEN="$GITHUB_TOKEN"
+          fi
           case "''${CLAUDE_CODE_ENTRYPOINT:-}" in
             "" | *[[:space:]]* | [sS][dD][kK]-*) export CLAUDE_CODE_ENTRYPOINT="sandy" ;;
           esac

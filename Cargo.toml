@@ -34,6 +34,7 @@ sandy-fabric-local = { path = "impls/fabric-local", version = "0.1.1" }
 sandy-orchestrator = { path = "crates/sandy-orchestrator", version = "0.1.1" }
 sandy-host-executor = { path = "crates/sandy-host-executor", version = "0.1.1" }
 sandy-guest-template = { path = "crates/sandy-guest-template", version = "0.1.1" }
+sandy-egress-proxy = { path = "crates/sandy-egress-proxy", version = "0.1.1" }
 command-group = "5.0.1"
 futures-core = "0.3.34"
 futures-util = { version = "0.3.34", default-features = false, features = [
@@ -77,6 +78,7 @@ zeroize = "1.8"
 tokio-vsock = "0.7"
 vsock = "0.5"
 socket2 = "0.6"
+reqwest = { version = "0.13.5", default-features = false }
 # Mesh-transport TLS (docs/decisions/sandyd.md §20): rustls/tokio-rustls are
 # already transitive (via the credential provider's HTTP stack); rcgen is new,
 # used only to mint each node's self-signed identity cert for pinned-key mTLS.

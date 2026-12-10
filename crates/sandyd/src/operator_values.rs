@@ -8,7 +8,123 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use sandy_egress_proxy::{LlmAuthHeader, LlmRouteConfig};
 use zeroize::Zeroizing;
+
+/// The environment variable naming the operator secrets directory.
+pub const OPERATOR_SECRETS_DIR_ENV: &str = "SANDY_OPERATOR_SECRETS_DIR";
+
+/// A well-known LLM provider route mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WellKnownLlmRoute {
+    /// The secret name in `SecretStore` (e.g. `ANTHROPIC_API_KEY`).
+    pub secret_name: &'static str,
+    /// The URL prefix inside the microVM (e.g. `/anthropic`).
+    pub prefix: &'static str,
+    /// The static upstream URL (e.g. `https://api.anthropic.com`).
+    pub upstream: &'static str,
+    /// The authentication header type expected by the upstream.
+    pub auth_header: LlmAuthHeader,
+}
+
+/// The well-known LLM routes supported by `sandyd`.
+pub const WELL_KNOWN_LLM_ROUTES: &[WellKnownLlmRoute] = &[
+    WellKnownLlmRoute {
+        secret_name: "ANTHROPIC_API_KEY",
+        prefix: "/anthropic",
+        upstream: "https://api.anthropic.com",
+        auth_header: LlmAuthHeader::XApiKey,
+    },
+    WellKnownLlmRoute {
+        secret_name: "OPENAI_API_KEY",
+        prefix: "/openai",
+        upstream: "https://api.openai.com",
+        auth_header: LlmAuthHeader::AuthorizationBearer,
+    },
+    WellKnownLlmRoute {
+        secret_name: "GEMINI_API_KEY",
+        prefix: "/gemini",
+        upstream: "https://generativelanguage.googleapis.com",
+        auth_header: LlmAuthHeader::XGoogApiKey,
+    },
+    WellKnownLlmRoute {
+        secret_name: "OPENROUTER_API_KEY",
+        prefix: "/openrouter",
+        upstream: "https://openrouter.ai",
+        auth_header: LlmAuthHeader::AuthorizationBearer,
+    },
+];
+
+/// Builds host-side LLM route configurations for `sandy-egress-proxy` from the operator `SecretStore`
+/// (or store directory), strictly verifying that no LLM secret is staged to the guest secrets share (INV-1).
+///
+/// # Errors
+/// Fails closed (returns `Err`) if any LLM secret is scheduled to be staged into `staged_guest_secrets`,
+/// or if a secret file fails 0600 / ownership / symlink checks.
+pub fn build_llm_routes_from_secret_store(
+    store_dir: &Path,
+    staged_guest_secrets: &[String],
+) -> Result<Vec<LlmRouteConfig>, String> {
+    // INV-1 check: Fail closed if ANY LLM secret name is in staged_guest_secrets
+    for route in WELL_KNOWN_LLM_ROUTES {
+        if staged_guest_secrets
+            .iter()
+            .any(|s| s == route.secret_name || s.ends_with(route.secret_name))
+        {
+            return Err(format!(
+                "INV-1 violation: LLM secret {} must never be staged into guest secrets share",
+                route.secret_name
+            ));
+        }
+    }
+
+    if !store_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let store = SecretStore::open(store_dir).map_err(|e| e.to_string())?;
+    let mut routes = Vec::new();
+
+    for route in WELL_KNOWN_LLM_ROUTES {
+        let secret_path = store_dir.join(route.secret_name);
+        if secret_path.exists() {
+            // Validate through store (checks 0600, UID, non-symlink, etc.)
+            let _ = store.read(route.secret_name).map_err(|e| e.to_string())?;
+
+            routes.push(LlmRouteConfig {
+                prefix: route.prefix.to_string(),
+                upstream: route.upstream.to_string(),
+                auth_header: route.auth_header.clone(),
+                secret_file: secret_path,
+            });
+        }
+    }
+
+    Ok(routes)
+}
+
+/// Helper that reads `SANDY_OPERATOR_SECRETS_DIR` from the environment and builds LLM routes,
+/// verifying that no LLM secrets are staged into the guest (INV-1).
+pub fn build_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<Vec<LlmRouteConfig>, String> {
+    match std::env::var_os(OPERATOR_SECRETS_DIR_ENV) {
+        Some(dir) => build_llm_routes_from_secret_store(Path::new(&dir), staged_guest_secrets),
+        None => {
+            // Still enforce that no LLM secret is in staged_guest_secrets!
+            for route in WELL_KNOWN_LLM_ROUTES {
+                if staged_guest_secrets
+                    .iter()
+                    .any(|s| s == route.secret_name || s.ends_with(route.secret_name))
+                {
+                    return Err(format!(
+                        "INV-1 violation: LLM secret {} must never be staged into guest secrets share",
+                        route.secret_name
+                    ));
+                }
+            }
+            Ok(Vec::new())
+        }
+    }
+}
 
 /// The largest secret file the store reads.
 pub const MAX_SECRET_BYTES: u64 = 64 * 1024;

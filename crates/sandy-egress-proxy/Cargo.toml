@@ -33,10 +33,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 nix = { workspace = true, features = ["net"] }
-reqwest = { version = "0.13", default-features = false, features = [
-  "rustls",
-  "stream",
-] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 sandy-api.workspace = true
 serde = { workspace = true, features = ["derive"] }
