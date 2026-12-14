@@ -155,6 +155,8 @@ pub struct JobDetail {
     /// A bounded tail of the job's own stdout/stderr, empty until a run
     /// reports one back.
     pub console: String,
+    /// Host ACP Unix domain socket path exposed for this job, if opted in.
+    pub acp_socket: Option<String>,
 }
 
 /// The `jobs` table behind a single `rusqlite` connection.
@@ -293,6 +295,8 @@ impl JobStore {
         // The API client the broker submitted the job for (#888): NULL for a job submitted by any other caller, and for
         // a row from before this column existed. The store writes it into the receipt of every terminal envelope.
         ensure_column(&conn, "client_id", "ALTER TABLE jobs ADD COLUMN client_id TEXT")?;
+        // Host ACP Unix domain socket path (#ACP bridge): NULL for a job without ACP bridge opted in.
+        ensure_column(&conn, "acp_socket", "ALTER TABLE jobs ADD COLUMN acp_socket TEXT")?;
         Ok(Self {
             conn: Mutex::new(conn),
             max_rows: None,
@@ -583,7 +587,7 @@ impl JobStore {
         Ok(Transition::Applied)
     }
 
-    /// `job_id`'s status plus any terminal detail (exit code, console tail), or
+    /// `job_id`'s status plus any terminal detail (exit code, console tail, acp socket), or
     /// `None` if no such job exists.
     ///
     /// # Errors
@@ -592,21 +596,51 @@ impl JobStore {
     pub fn detail(&self, job_id: &str) -> Result<Option<JobDetail>, StoreError> {
         let conn = self.lock();
         match conn.query_row(
-            "SELECT status, exit_code, console FROM jobs WHERE job_id = ?1",
+            "SELECT status, exit_code, console, acp_socket FROM jobs WHERE job_id = ?1",
             [job_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<i32>>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             },
         ) {
-            Ok((raw_status, exit_code, console)) => Ok(Some(JobDetail {
+            Ok((raw_status, exit_code, console, acp_socket)) => Ok(Some(JobDetail {
                 status: parse_status(job_id, &raw_status)?,
                 exit_code,
                 console,
+                acp_socket,
             })),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Record the host ACP socket path allocated for `job_id`.
+    ///
+    /// # Errors
+    /// [`StoreError::Sqlite`] if the update fails.
+    pub fn set_acp_socket(&self, job_id: &str, socket: &str) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE jobs SET acp_socket = ?1, updated_at = ?2 WHERE job_id = ?3",
+            (socket, now_unix(), job_id),
+        )?;
+        Ok(())
+    }
+
+    /// Read the host ACP socket path for `job_id`, or `None` if no job exists or no socket was allocated.
+    ///
+    /// # Errors
+    /// [`StoreError::Sqlite`] if the query fails.
+    pub fn acp_socket(&self, job_id: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock();
+        match conn.query_row("SELECT acp_socket FROM jobs WHERE job_id = ?1", [job_id], |row| {
+            row.get::<_, Option<String>>(0)
+        }) {
+            Ok(socket) => Ok(socket),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -1101,6 +1135,7 @@ mod tests {
                 status: JobStatus::Succeeded,
                 exit_code: Some(0),
                 console: "hi\n".to_owned(),
+                acp_socket: None,
             })
         );
         Ok(())
@@ -1293,6 +1328,7 @@ mod tests {
                 status: JobStatus::Succeeded,
                 exit_code: Some(0),
                 console: "hi\n".to_owned(),
+                acp_socket: None,
             })
         );
         Ok(())

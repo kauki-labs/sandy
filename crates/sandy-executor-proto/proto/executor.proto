@@ -294,6 +294,10 @@ message Dispatch {
   // Hash each staged input before the boot and each collected output (`sandy run --digests`, #373) and report them in
   // `JobResult.digests`. False records nothing. The orchestrator sets it only for a host that declared `digests`.
   bool digests = 13;
+  // Opt into exposing an ACP host Unix socket bridge for VM jobs.
+  bool acp = 14;
+  // The host ACP socket path, if allocated by the orchestrator.
+  optional string acp_socket = 15;
 }
 
 // A job's egress allow-list: the only destinations the guest may reach.

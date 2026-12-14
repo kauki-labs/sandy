@@ -166,6 +166,12 @@ pub enum DispatchError {
     /// A rule of the dispatch's egress policy is not a destination: an empty host or a port outside 1..=65535.
     #[error("malformed egress policy: {0}")]
     EgressPolicyInvalid(String),
+    /// A process job has no VM vsock boundary for ACP bridge.
+    #[error("a process job has no VM vsock boundary for ACP bridge")]
+    AcpUnsupported,
+    /// An ACP socket parent directory is invalid: not owned by this user, mode not 0700, or a symlink.
+    #[error("ACP socket directory is invalid: {0}")]
+    AcpSocketDirInvalid(String),
 }
 
 /// The allow-list a dispatch's egress policy names (A1, #483): `None` for no policy, `Some` (an empty list included)
@@ -1555,6 +1561,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         // A plain reaper (no bus/mount isolation): the exact host state this
         // gate exists to refuse an untrusted job on.
@@ -1606,6 +1614,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -1650,6 +1660,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: data_token,
             egress: None,
+            acp: false,
+            acp_socket: None,
         })
     }
 
@@ -2023,6 +2035,77 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_process_dispatch_with_acp_is_refused_as_unsupported() -> anyhow::Result<()> {
+        let dispatch = Dispatch {
+            backend: sandy_executor_proto::SandboxKind::Process.into(),
+            acp: true,
+            ..process_dispatch_with_data_token(Vec::new(), "127.0.0.1:9000")?
+        };
+        let rt = tokio::runtime::Handle::current();
+        let containment = Box::new(sandy_test_support::FakeContainment::available());
+        let err = tokio::task::spawn_blocking(move || {
+            handle_dispatch(
+                &dispatch,
+                containment,
+                PathBuf::from("/nonexistent/sandy-agent"),
+                rt,
+                true,
+                sandy_api::backend::RunControl::with_timeout_secs(60),
+                test_mesh_tls_config(),
+            )
+        })
+        .await
+        .context("the blocking dispatch task")?
+        .expect_err("acp on process must be refused");
+        assert!(
+            matches!(err, HandleDispatchError::Dispatch(DispatchError::AcpUnsupported)),
+            "expected AcpUnsupported, got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_vm_dispatch_with_invalid_acp_socket_dir_fails_closed() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir()?;
+        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o755))?;
+        let invalid_sock = temp_dir.path().join("acp.sock");
+
+        let dispatch = Dispatch {
+            backend: sandy_executor_proto::SandboxKind::Vm.into(),
+            acp: true,
+            acp_socket: Some(invalid_sock.to_string_lossy().to_string()),
+            manifest_encoding: MANIFEST_ENCODING_FLAKE_V1.to_string(),
+            manifest: b"{}".to_vec(),
+            ..process_dispatch_with_data_token(Vec::new(), "127.0.0.1:9000")?
+        };
+        let rt = tokio::runtime::Handle::current();
+        let containment = Box::new(sandy_test_support::FakeContainment::available());
+        let err = tokio::task::spawn_blocking(move || {
+            handle_dispatch(
+                &dispatch,
+                containment,
+                PathBuf::from("/nonexistent/sandy-agent"),
+                rt,
+                true,
+                sandy_api::backend::RunControl::with_timeout_secs(60),
+                test_mesh_tls_config(),
+            )
+        })
+        .await
+        .context("the blocking dispatch task")?
+        .expect_err("invalid acp socket dir must be refused fail-closed");
+        assert!(
+            matches!(
+                err,
+                HandleDispatchError::Dispatch(DispatchError::AcpSocketDirInvalid(_))
+            ),
+            "expected AcpSocketDirInvalid, got {err:?}"
+        );
+        Ok(())
+    }
+
     /// A2b (#483): the report the executor sends is `sandy::proxy_receipt_result` in its wire shape, one row per way a
     /// proxy-mode run can end, so the daemon's receipt reads the same fact the direct path's does.
     #[test]
@@ -2098,6 +2181,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2144,6 +2229,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2202,6 +2289,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2244,6 +2333,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2288,6 +2379,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2344,6 +2437,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();

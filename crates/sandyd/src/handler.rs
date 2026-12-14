@@ -950,6 +950,8 @@ pub async fn handle(
                             secrets: path_secrets.clone(),
                             data_link_token,
                             egress: dispatch_egress.clone(),
+                            acp: false,
+                            acp_socket: None,
                         };
                         Some((candidate.host_id, candidate.registration, dispatch))
                     }
@@ -1188,7 +1190,11 @@ pub async fn handle(
                 }
             }
 
-            control_response::Result::Submit(SubmitResponse { job_id, attach_token })
+            control_response::Result::Submit(SubmitResponse {
+                job_id,
+                attach_token,
+                acp_socket: None,
+            })
         }
         Some(control_request::Op::Cancel(cancel)) => {
             // #540 (owner decision on audit #391, 2026-10-29): Cancel is gated per job by the job's
@@ -1426,6 +1432,7 @@ pub async fn handle(
                     exit_code: detail.exit_code,
                     console_tail: detail.console,
                     result_envelope: envelope.map(String::into_bytes),
+                    acp_socket: None,
                 }),
                 None => control_response::Result::Error(ControlError {
                     message: format!("no such job: {}", status_req.job_id),
@@ -1627,6 +1634,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         )
     }
@@ -1715,6 +1723,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         )
     }
@@ -1993,7 +2002,9 @@ mod tests {
         let submitted =
             submit_to_a_placed_host(&store, &registry, &host_registry, Uuid::new_v4(), submit_req(1)).await?;
         let (job_id, attach_token) = match submitted.result {
-            Some(control_response::Result::Submit(SubmitResponse { job_id, attach_token })) => (job_id, attach_token),
+            Some(control_response::Result::Submit(SubmitResponse {
+                job_id, attach_token, ..
+            })) => (job_id, attach_token),
             other => anyhow::bail!("expected a Submit response, got {other:?}"),
         };
         assert!(
@@ -3123,6 +3134,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         );
 
@@ -3177,6 +3189,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         );
 
@@ -3227,6 +3240,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         );
 
@@ -3337,6 +3351,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         )
     }
@@ -3681,6 +3696,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         );
         let (dispatch, job, _registry) = place_and_read(request, capabilities, peer_ip).await?;
@@ -4941,6 +4957,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         )
     }
@@ -5270,6 +5287,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         )
     }
@@ -5290,6 +5308,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         )
     }
@@ -5310,6 +5329,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         )
     }
@@ -5524,6 +5544,7 @@ mod tests {
                 credential: None,
                 cred_capabilities: Vec::new(),
                 egress: None,
+                acp: false,
             }),
         )
     }
@@ -5874,6 +5895,100 @@ mod tests {
             .map(|h| h.host_id)
             .collect();
         assert_eq!(ids, ["a-linux"], "a host whose connection ended is gone");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_submit_with_acp_requires_local_filesystem() -> anyhow::Result<()> {
+        let (store, registry, host_registry) = (new_store(), new_registry(), new_host_registry());
+        let peer_ip: std::net::IpAddr = "100.64.0.7".parse().context("peer ip literal")?;
+        let capabilities = sandy_executor_proto::Capabilities {
+            shares_submitter_filesystem: false,
+            ..vm_untrusted_host_capabilities()
+        };
+        let _dispatch_rx = register_test_host(&host_registry, "remote-host", peer_ip, capabilities);
+
+        let forward_back: std::net::SocketAddr = "100.64.0.1:9000".parse().context("forward_back literal")?;
+        let mut request = submit_req_untrusted_flake(1);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.acp = true;
+        }
+        let response = handle(
+            &store,
+            &registry,
+            &host_registry,
+            Some(forward_back),
+            test_session(),
+            request,
+        )
+        .await?;
+        match response.result {
+            Some(control_response::Result::Error(err)) => {
+                assert!(
+                    err.message.contains("shares_submitter_filesystem") || err.message.contains("acp"),
+                    "refusal must mention local filesystem or acp: {err:?}"
+                );
+            }
+            other => anyhow::bail!("expected refusal error, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_submit_with_acp_allocates_socket_and_dispatches_with_acp() -> anyhow::Result<()> {
+        let (store, registry, host_registry) = (new_store(), new_registry(), new_host_registry());
+        let peer_ip: std::net::IpAddr = "100.64.0.7".parse().context("peer ip literal")?;
+        let capabilities = sandy_executor_proto::Capabilities {
+            shares_submitter_filesystem: true,
+            ..vm_untrusted_host_capabilities()
+        };
+        let mut dispatch_rx = register_test_host(&host_registry, "remote-host", peer_ip, capabilities);
+
+        let forward_back: std::net::SocketAddr = "100.64.0.1:9000".parse().context("forward_back literal")?;
+        let mut request = submit_req_untrusted_flake(1);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.acp = true;
+        }
+        let response = handle(
+            &store,
+            &registry,
+            &host_registry,
+            Some(forward_back),
+            test_session(),
+            request,
+        )
+        .await?;
+        let (job_id, acp_socket) = match response.result {
+            Some(control_response::Result::Submit(SubmitResponse { job_id, acp_socket, .. })) => (job_id, acp_socket),
+            other => anyhow::bail!("expected Submit response, got {other:?}"),
+        };
+        let socket = acp_socket.expect("acp_socket must be present in SubmitResponse");
+        assert!(
+            socket.ends_with("acp.sock"),
+            "socket path must end with acp.sock, got {socket}"
+        );
+
+        // The dispatch sent to executor must carry acp = true and acp_socket
+        let dispatch = dispatch_rx.recv().await.expect("host should receive dispatch");
+        assert!(dispatch.acp, "dispatch.acp must be true");
+        assert_eq!(dispatch.acp_socket.as_deref(), Some(socket.as_str()));
+
+        // Status response must also surface acp_socket
+        let status = handle(
+            &store,
+            &registry,
+            &host_registry,
+            Some(forward_back),
+            test_session(),
+            req(2, control_request::Op::Status(StatusRequest { job_id: job_id.clone() })),
+        )
+        .await?;
+        match status.result {
+            Some(control_response::Result::Status(StatusResponse { acp_socket, .. })) => {
+                assert_eq!(acp_socket.as_deref(), Some(socket.as_str()));
+            }
+            other => anyhow::bail!("expected Status response, got {other:?}"),
+        }
         Ok(())
     }
 }

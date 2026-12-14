@@ -1032,6 +1032,7 @@ mod tests {
                 credential: credential.map(str::to_owned),
                 cred_capabilities,
                 egress: None,
+                acp: false,
             })),
         }
     }

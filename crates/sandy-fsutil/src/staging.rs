@@ -186,7 +186,7 @@ fn staging_err(action: &'static str, path: &Path, err: &rustix::io::Errno) -> Fs
 /// (`cred-` from [`crate::private_staging_dir`]'s credential staging, `verify-`
 /// from the trust-root verify probe): SIGKILL or a crash before that guard
 /// runs can leave one behind holding a live token (#195).
-pub const STALE_STAGING_PREFIXES: &[&str] = &["cred-", "verify-"];
+pub const STALE_STAGING_PREFIXES: &[&str] = &["cred-", "verify-", "acp-"];
 
 /// Remove every directory directly under `base` whose name starts with one of
 /// `prefixes` and whose mtime is at least `max_age` old (#195).

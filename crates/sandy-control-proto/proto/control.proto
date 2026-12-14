@@ -165,6 +165,8 @@ message SubmitRequest {
   // job and the receipt's `who.identity` becomes `broker:<client_id>`. Absent keeps today's behaviour. A valid id is not
   // empty, has at most 128 bytes and no control character; `sandyd` refuses any other value naming this field.
   optional string client_id = 12;
+  // Opt into exposing an ACP host Unix socket bridge for VM jobs.
+  bool acp = 13;
 }
 
 // A job's egress allow-list: the only destinations the guest may reach.
@@ -232,6 +234,8 @@ message SubmitResponse {
   // every other cap-shaped value here: never logged, travels only this one
   // field and the matching `AttachRequest.attach_token`.
   bytes attach_token = 2;
+  // Host ACP Unix domain socket path, present when the job opted into `acp`.
+  optional string acp_socket = 3;
 }
 
 message CancelRequest {
@@ -294,6 +298,8 @@ message StatusResponse {
   // RUNNING, and for a job recorded before the daemon stored envelopes. Bytes, not a second proto copy, so the serde
   // schema and its `result_schema_version` stay the one source of truth.
   optional bytes result_envelope = 5;
+  // Host ACP Unix domain socket path, present when the job opted into `acp`.
+  optional string acp_socket = 6;
 }
 
 message ListRequest {}
