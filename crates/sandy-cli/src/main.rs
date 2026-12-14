@@ -1370,21 +1370,26 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
             sandy_cli::attach::persist_attach_token(&r.job_id, &r.attach_token);
             match wait_bound {
                 // `--wait`: the job is the client's own, so an interrupt cancels it; only the final report prints.
-                Some(bound) => match interrupts {
-                    Some(interrupts) => {
-                        wait_and_report(
-                            stream,
-                            &socket,
-                            &r.job_id,
-                            Some(r.attach_token.clone()),
-                            bound,
-                            output,
-                            interrupts,
-                        )
-                        .await
+                Some(bound) => {
+                    if let Some(sock) = &r.acp_socket {
+                        eprintln!("sandy: acp socket: {sock}");
                     }
-                    None => ProcessExit::InfraFault.code(),
-                },
+                    match interrupts {
+                        Some(interrupts) => {
+                            wait_and_report(
+                                stream,
+                                &socket,
+                                &r.job_id,
+                                Some(r.attach_token.clone()),
+                                bound,
+                                output,
+                                interrupts,
+                            )
+                            .await
+                        }
+                        None => ProcessExit::InfraFault.code(),
+                    }
+                }
                 None => succeed_or(emit(&SubmittedJob::from(&r), output)),
             }
         }

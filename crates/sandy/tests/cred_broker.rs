@@ -170,10 +170,32 @@ impl FakeBroker {
                                         return;
                                     }
                                 };
-                                let mut buf = [0u8; 4096];
-                                let Ok(n) = tls_stream.read(&mut buf).await else { return };
-                                if n == 0 { return; }
-                                let request = String::from_utf8_lossy(&buf[..n]);
+                                let mut buf = Vec::new();
+                                let mut temp = [0u8; 1024];
+                                let (header_len, content_len) = loop {
+                                    let Ok(n) = tls_stream.read(&mut temp).await else { return };
+                                    if n == 0 { return; }
+                                    buf.extend_from_slice(&temp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                                        let mut cl = 0;
+                                        for line in headers_str.lines() {
+                                            if let Some((k, v)) = line.split_once(':')
+                                                && k.trim().eq_ignore_ascii_case("content-length")
+                                            {
+                                                cl = v.trim().parse::<usize>().unwrap_or(0);
+                                            }
+                                        }
+                                        break (pos + 4, cl);
+                                    }
+                                };
+                                while buf.len() < header_len + content_len {
+                                    let Ok(n) = tls_stream.read(&mut temp).await else { return };
+                                    if n == 0 { break; }
+                                    buf.extend_from_slice(&temp[..n]);
+                                }
+                                let request = String::from_utf8_lossy(&buf[..header_len]);
+                                let body_bytes = &buf[header_len..header_len + content_len];
 
                                 let status_to_return = *status_ov.lock().unwrap();
                                 if let Some(status) = status_to_return {
@@ -185,11 +207,8 @@ impl FakeBroker {
                                 if request.starts_with("POST /v1/leases") {
                                     let lease_id = "lease-test-123".to_string();
                                     created.lock().unwrap().push(lease_id.clone());
-                                    if let Some(pos) = request.find("\r\n\r\n") {
-                                        let body_str = &request[pos + 4..];
-                                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body_str) {
-                                            bodies.lock().unwrap().push(v);
-                                        }
+                                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+                                        bodies.lock().unwrap().push(v);
                                     }
                                     let body = serde_json::json!({
                                         "lease_id": lease_id,
@@ -484,19 +503,15 @@ fn test_broker_adversarial_failures_fail_closed() -> anyhow::Result<()> {
 
 #[test]
 fn test_broker_provider_optional_ca_none() -> anyhow::Result<()> {
+    let bundle = generate_certs()?;
     let dir = tempfile::tempdir()?;
     let cert_path = dir.path().join("client.crt");
     let key_path = dir.path().join("client.key");
-    write_file_with_mode(&cert_path, "dummy cert", 0o644)?;
-    write_file_with_mode(&key_path, "dummy key", 0o600)?;
+    write_file_with_mode(&cert_path, &bundle.client_cert_pem, 0o644)?;
+    write_file_with_mode(&key_path, &bundle.client_key_pem, 0o600)?;
 
-    let res = BrokerCredentialProvider::new("https://127.0.0.1:8443", "api.github.com", &cert_path, &key_path, None);
-    match res {
-        Err(CredError::Mint(ref msg)) if msg.contains("CA path is required") => {
-            panic!("should not fail requiring CA path: {msg}");
-        }
-        _ => {}
-    }
+    let _provider =
+        BrokerCredentialProvider::new("https://127.0.0.1:8443", "api.github.com", &cert_path, &key_path, None)?;
     Ok(())
 }
 

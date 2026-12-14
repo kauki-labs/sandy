@@ -109,8 +109,8 @@ fn submit_requires_local_dispatch(submit: &SubmitRequest) -> bool {
 
 /// The refusal for an ACP-enabled Submit with no local host to place on.
 fn acp_placement_refusal() -> String {
-    "no registered host declares shares_submitter_filesystem; this Submit enables the ACP host bridge, which requires \
-     the submitter's own filesystem"
+    "no registered host declares shares_submitter_filesystem and acp_bridge; this Submit enables the ACP host bridge, \
+     which requires the submitter's own filesystem and ACP bridge support"
         .to_owned()
 }
 
@@ -687,6 +687,18 @@ pub async fn handle(
                     })),
                 });
             }
+            if submit.acp && required_sandbox_kind != SandboxKind::Vm {
+                return Ok(ControlResponse {
+                    request_id: request.request_id,
+                    result: Some(control_response::Result::Error(ControlError {
+                        message: format!(
+                            "the ACP bridge needs a Vm-backed manifest encoding (e.g. flake/v1); manifest_encoding \
+                             {:?} resolves to SandboxKind::{required_sandbox_kind:?}, which does not support ACP",
+                            submit.manifest_encoding
+                        ),
+                    })),
+                });
+            }
             // A1 (#483): a malformed egress rule is refused before placement, with no side effect.
             if let Some(message) = egress_policy_refusal(&submit) {
                 return Ok(ControlResponse {
@@ -771,6 +783,7 @@ pub async fn handle(
                         path_needs,
                         egress_policy,
                         wants_digests,
+                        submit.acp,
                         rooted,
                     )
                     .is_some()
@@ -852,7 +865,6 @@ pub async fn handle(
             // job terminally instead of leaving it silently `Pending`.
             let store_for_dispatch_failure = Arc::clone(store);
             let store_for_archive = Arc::clone(store);
-            let store_for_acp = Arc::clone(store);
             let store = Arc::clone(store);
 
             // #327: a durable, re-presentable credential — independent of
@@ -910,6 +922,7 @@ pub async fn handle(
                     path_needs,
                     egress_policy,
                     wants_digests,
+                    submit.acp,
                     rooted,
                 )?;
                 // The data link exists only for a host that declared `transfer`
@@ -1090,8 +1103,15 @@ pub async fn handle(
                 }
             }
 
+            let acp_socket_for_insert = acp_socket.clone();
             let insert_outcome = tokio::task::spawn_blocking(move || {
-                store.insert_pending_for(&inserted_id, &manifest, &encoding, client_id_for_job.as_deref())
+                store.insert_pending_for(
+                    &inserted_id,
+                    &manifest,
+                    &encoding,
+                    client_id_for_job.as_deref(),
+                    acp_socket_for_insert.as_deref(),
+                )
             })
             .await??;
             // CF-M-2: a capacity refusal must leave no trace, same as every
@@ -1136,21 +1156,6 @@ pub async fn handle(
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, job_id, "the attach-token persistence task panicked");
-                    }
-                }
-            }
-
-            if let Some(ref sock_path) = acp_socket {
-                let token_job_id = job_id.clone();
-                let sock_str = sock_path.clone();
-                match tokio::task::spawn_blocking(move || store_for_acp.set_acp_socket(&token_job_id, &sock_str)).await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        tracing::warn!(error = %e, job_id, "could not persist the acp socket path for this job");
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, job_id, "the acp-socket persistence task panicked");
                     }
                 }
             }
@@ -1559,9 +1564,10 @@ pub async fn handle(
     })
 }
 
-/// The `cred-*` dirs of jobs that are still live (pending or running), by the credential records in `store` (#834).
+/// The `cred-*` and `acp-*` dirs of jobs that are still live (pending or running), by the credential records
+/// and active ACP sockets in `store` (#834, #941).
 /// Nothing refreshes such a dir's mtime, so the sweep asks the store instead.
-fn live_cred_dirs(store: &JobStore) -> Result<std::collections::HashSet<std::path::PathBuf>, StoreError> {
+fn live_staging_dirs(store: &JobStore) -> Result<std::collections::HashSet<std::path::PathBuf>, StoreError> {
     let mut live = std::collections::HashSet::new();
     for (job_id, record) in store.credential_records()? {
         if matches!(store.status(&job_id)?, Some(JobStatus::Pending | JobStatus::Running))
@@ -1570,12 +1576,17 @@ fn live_cred_dirs(store: &JobStore) -> Result<std::collections::HashSet<std::pat
             live.insert(dir.to_owned());
         }
     }
+    for socket_str in store.active_acp_sockets()? {
+        if let Some(dir) = std::path::Path::new(&socket_str).parent() {
+            live.insert(dir.to_owned());
+        }
+    }
     Ok(live)
 }
 
 /// [`sweep_stale_staging_dirs`] over `base`; the error text is why it swept nothing.
 fn sweep_stale_staging_dirs_in(store: &JobStore, base: &std::path::Path) -> Result<Vec<String>, String> {
-    let live = live_cred_dirs(store).map_err(|e| e.to_string())?;
+    let live = live_staging_dirs(store).map_err(|e| e.to_string())?;
     sandy_fsutil::sweep_stale_staging_dirs_except(
         base,
         sandy_fsutil::STALE_STAGING_PREFIXES,
@@ -3325,6 +3336,7 @@ mod tests {
             shares_submitter_filesystem: false,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         }
     }
 
@@ -4822,6 +4834,7 @@ mod tests {
             shares_submitter_filesystem: false,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         };
         let mut dispatch_rx = register_test_host(&host_registry, "remote-host", peer_ip, untrusted_only);
 
@@ -5032,6 +5045,7 @@ mod tests {
             shares_submitter_filesystem: false,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         }
     }
 
@@ -5404,6 +5418,7 @@ mod tests {
             shares_submitter_filesystem: false,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         }
     }
 
@@ -5999,6 +6014,7 @@ mod tests {
         let peer_ip: std::net::IpAddr = "100.64.0.7".parse().context("peer ip literal")?;
         let capabilities = sandy_executor_proto::Capabilities {
             shares_submitter_filesystem: true,
+            acp_bridge: true,
             ..vm_untrusted_host_capabilities()
         };
         let mut dispatch_rx = register_test_host(&host_registry, "remote-host", peer_ip, capabilities);
@@ -6048,6 +6064,128 @@ mod tests {
             }
             other => anyhow::bail!("expected Status response, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_submit_with_acp_refuses_process_jobs_before_allocating_or_inserting() -> anyhow::Result<()> {
+        let (store, registry, host_registry) = (new_store(), new_registry(), new_host_registry());
+        let peer_ip: std::net::IpAddr = "100.64.0.7".parse().context("peer ip literal")?;
+        let capabilities = sandy_executor_proto::Capabilities {
+            shares_submitter_filesystem: true,
+            acp_bridge: true,
+            ..vm_untrusted_host_capabilities()
+        };
+        let _dispatch_rx = register_test_host(&host_registry, "remote-host", peer_ip, capabilities);
+
+        let forward_back: std::net::SocketAddr = "100.64.0.1:9000".parse().context("forward_back literal")?;
+        let mut request = submit_req_argv(1, &["echo", "hi"]);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.acp = true;
+        }
+        let response = handle(
+            &store,
+            &registry,
+            &host_registry,
+            Some(forward_back),
+            test_session(),
+            request,
+        )
+        .await?;
+        match response.result {
+            Some(control_response::Result::Error(err)) => {
+                assert!(
+                    err.message.contains("flake/v1"),
+                    "refusal must mention flake/v1: {err:?}"
+                );
+            }
+            other => anyhow::bail!("expected refusal error, got {other:?}"),
+        }
+        let list = store.list()?;
+        assert!(list.is_empty(), "refused submit must not insert a row into store");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_submit_with_acp_refuses_when_host_lacks_acp_bridge() -> anyhow::Result<()> {
+        let (store, registry, host_registry) = (new_store(), new_registry(), new_host_registry());
+        let peer_ip: std::net::IpAddr = "100.64.0.7".parse().context("peer ip literal")?;
+        let capabilities = sandy_executor_proto::Capabilities {
+            shares_submitter_filesystem: true,
+            acp_bridge: false,
+            ..vm_untrusted_host_capabilities()
+        };
+        let _dispatch_rx = register_test_host(&host_registry, "remote-host", peer_ip, capabilities);
+
+        let forward_back: std::net::SocketAddr = "100.64.0.1:9000".parse().context("forward_back literal")?;
+        let mut request = submit_req_untrusted_flake(1);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.acp = true;
+        }
+        let response = handle(
+            &store,
+            &registry,
+            &host_registry,
+            Some(forward_back),
+            test_session(),
+            request,
+        )
+        .await?;
+        match response.result {
+            Some(control_response::Result::Error(err)) => {
+                assert!(
+                    err.message.contains("acp_bridge"),
+                    "refusal must mention acp_bridge: {err:?}"
+                );
+            }
+            other => anyhow::bail!("expected refusal error, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    fn stage_old_acp_dir(base: &std::path::Path, name: &str) -> anyhow::Result<std::path::PathBuf> {
+        let dir = base.join(format!("acp-{name}"));
+        std::fs::create_dir_all(&dir).context("create dir")?;
+        let sock = dir.join("acp.sock");
+        std::fs::write(&sock, b"").context("write sock")?;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(u64::from(sandy::MAX_TTL_SECS) + 600);
+        std::fs::File::open(&dir)
+            .context("open dir")?
+            .set_modified(old)
+            .context("backdate dir")?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn a_prune_sweep_spares_a_live_jobs_old_acp_dir_and_sweeps_it_once_terminal() -> anyhow::Result<()> {
+        let store = new_store();
+        let tmp = tempfile::TempDir::new().context("tempdir")?;
+        std::fs::set_permissions(tmp.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).context("chmod")?;
+        let base = sandy_fsutil::ensure_staging_base_in(tmp.path()).context("staging base")?;
+        let running_dir = stage_old_acp_dir(&base, "running")?;
+        let pending_dir = stage_old_acp_dir(&base, "pending")?;
+        let done_dir = stage_old_acp_dir(&base, "done")?;
+        let orphan = stage_old_acp_dir(&base, "no-such-job")?;
+
+        let running_sock = running_dir.join("acp.sock");
+        let pending_sock = pending_dir.join("acp.sock");
+        let done_sock = done_dir.join("acp.sock");
+
+        store.insert_pending_for("running", b"m", "flake/v1", None, Some(running_sock.to_str().unwrap()))?;
+        store.mark_running("running")?;
+
+        store.insert_pending_for("pending", b"m", "flake/v1", None, Some(pending_sock.to_str().unwrap()))?;
+
+        store.insert_pending_for("done", b"m", "flake/v1", None, Some(done_sock.to_str().unwrap()))?;
+        store.finish("done", JobStatus::Succeeded, Some(0), "")?;
+
+        let mut swept = sweep_stale_staging_dirs_in(&store, &base).map_err(anyhow::Error::msg)?;
+        swept.sort();
+        assert_eq!(swept, ["acp-done", "acp-no-such-job"], "swept dirs");
+        assert!(running_dir.exists(), "a running job's old acp dir must survive");
+        assert!(pending_dir.exists(), "a pending job's old acp dir must survive");
+        assert!(!done_dir.exists(), "a terminal job's old acp dir must be swept");
+        assert!(!orphan.exists(), "a dir no job record owns keeps the mtime rule");
         Ok(())
     }
 }

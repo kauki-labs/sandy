@@ -209,6 +209,10 @@ message Capabilities {
   // (a host with no `transfer`), carry a root only on a host that declared this. Declared by an executor that
   // implements it, never an operator flag.
   bool path_root = 9;
+  // Whether this host-executor supports bridging the host-side ACP Unix socket into the VM (#941).
+  // A host that predates this field decodes false, and an executor drops an unknown field silently, so the orchestrator
+  // places a job that requests ACP only on a host that declared this.
+  bool acp_bridge = 10;
 }
 
 // Declares this host's identity and what it can run.

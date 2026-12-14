@@ -284,6 +284,7 @@ fn trusted_process_capabilities() -> Capabilities {
         transfer: false,
         egress_proxy: false,
         path_root: false,
+        acp_bridge: false,
     }
 }
 

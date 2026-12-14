@@ -328,7 +328,7 @@ impl JobStore {
         manifest: &[u8],
         manifest_encoding: &str,
     ) -> Result<InsertOutcome, StoreError> {
-        self.insert_pending_for(job_id, manifest, manifest_encoding, None)
+        self.insert_pending_for(job_id, manifest, manifest_encoding, None, None)
     }
 
     /// [`JobStore::insert_pending`] for a job the broker submitted for an API client (#888): the client id is written
@@ -342,6 +342,7 @@ impl JobStore {
         manifest: &[u8],
         manifest_encoding: &str,
         client_id: Option<&str>,
+        acp_socket: Option<&str>,
     ) -> Result<InsertOutcome, StoreError> {
         let conn = self.lock();
         // CF-M-2: counted under the same lock the insert itself takes, so a
@@ -355,8 +356,9 @@ impl JobStore {
         }
         let now = now_unix();
         conn.execute(
-            "INSERT INTO jobs (job_id, status, manifest, manifest_encoding, created_at, updated_at, client_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            "INSERT INTO jobs (job_id, status, manifest, manifest_encoding, created_at, updated_at, client_id, \
+             acp_socket)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
             (
                 job_id,
                 status_name(JobStatus::Pending),
@@ -364,6 +366,7 @@ impl JobStore {
                 manifest_encoding,
                 now,
                 client_id,
+                acp_socket,
             ),
         )?;
         Ok(InsertOutcome::Inserted)
@@ -644,6 +647,22 @@ impl JobStore {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Host ACP socket paths of jobs that are currently active (Pending or Running).
+    pub fn active_acp_sockets(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT acp_socket FROM jobs WHERE acp_socket IS NOT NULL AND status IN (?1, ?2)")?;
+        let rows = stmt.query_map(
+            (status_name(JobStatus::Pending), status_name(JobStatus::Running)),
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut sockets = Vec::new();
+        for socket in rows {
+            sockets.push(socket?);
+        }
+        Ok(sockets)
     }
 
     /// The terminal result envelope the daemon recorded for `job_id` (A2 of #483), or `None` while the job is not

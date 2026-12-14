@@ -163,6 +163,7 @@ fn trusted_process_capabilities() -> Capabilities {
         transfer: false,
         egress_proxy: false,
         path_root: false,
+        acp_bridge: false,
     }
 }
 
@@ -193,6 +194,7 @@ async fn submit(
             credential: None,
             cred_capabilities: Vec::new(),
             egress: None,
+            acp: false,
         }),
     )
     .await

@@ -346,6 +346,7 @@ async fn build(
                     shares_submitter_filesystem: opts.path_host,
                     transfer: opts.path_host,
                     egress_proxy: false,
+                    acp_bridge: false,
                 },
             )
             .map_err(|e| anyhow::anyhow!("register the stand-in host: {e:?}"))?

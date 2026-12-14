@@ -711,7 +711,7 @@ mod tests {
     };
 
     #[test]
-    fn test_broker_config_from_get_defaults_and_options() {
+    fn broker_config_from_get_defaults_and_options() {
         let mut env = std::collections::HashMap::new();
         env.insert(
             "SANDY_CRED_BROKER_URL".to_string(),
@@ -730,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn test_trust_root_resolver_fails_closed_on_misconfigured_broker() {
+    fn trust_root_resolver_fails_closed_on_misconfigured_broker() {
         let mut env = std::collections::HashMap::new();
         env.insert(
             "SANDY_CRED_BROKER_URL".to_string(),
@@ -938,6 +938,7 @@ mod tests {
             shares_submitter_filesystem,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         }
     }
 

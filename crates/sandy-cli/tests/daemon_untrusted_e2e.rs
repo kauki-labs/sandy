@@ -200,6 +200,7 @@ async fn register_host(
                     shares_submitter_filesystem: false,
                     transfer: false,
                     egress_proxy: false,
+                    acp_bridge: false,
                 }),
             })),
         },

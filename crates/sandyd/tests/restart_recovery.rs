@@ -126,6 +126,7 @@ async fn start_with_host(dir: &Path) -> anyhow::Result<Daemon> {
                         shares_submitter_filesystem: false,
                         transfer: false,
                         egress_proxy: false,
+                        acp_bridge: false,
                     }),
                 })),
             },
