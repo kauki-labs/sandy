@@ -202,7 +202,7 @@ impl BrokerCredentialProvider {
         target: impl Into<String>,
         cert_path: &Path,
         key_path: &Path,
-        ca_path: &Path,
+        ca_path: Option<&Path>,
     ) -> Result<Self, CredError> {
         Self::with_call_deadline(broker_url, target, cert_path, key_path, ca_path, CALL_DEADLINE)
     }
@@ -216,9 +216,10 @@ impl BrokerCredentialProvider {
         target: impl Into<String>,
         cert_path: &Path,
         key_path: &Path,
-        ca_path: &Path,
+        ca_path: Option<&Path>,
         call_deadline: Duration,
     ) -> Result<Self, CredError> {
+        let ca_path = ca_path.ok_or_else(|| CredError::Mint("CA path is required in old impl".to_string()))?;
         let key_pem = read_client_key_0600(key_path)?;
         let cert_pem = std::fs::read(cert_path)
             .map_err(|e| CredError::Mint(format!("read client cert {}: {e}", cert_path.display())))?;
