@@ -107,6 +107,14 @@ impl VmRunner {
             Self::Vfkit(backend) => backend.run(spec),
         }
     }
+
+    fn with_acp_socket(self, socket: impl Into<PathBuf>) -> Self {
+        let socket = socket.into();
+        match self {
+            Self::Qemu(backend) => Self::Qemu(backend.with_acp_socket(socket)),
+            Self::Vfkit(backend) => Self::Vfkit(backend.with_acp_socket(socket)),
+        }
+    }
 }
 
 /// A dispatch that cannot be honored, refused before anything runs.
@@ -730,6 +738,74 @@ fn stage_data_link_inputs(
     Ok(Some(staged))
 }
 
+/// Cleans up the per-job ACP socket and directory when dropped.
+#[derive(Debug)]
+struct AcpCleanupGuard {
+    dir: Option<PathBuf>,
+    socket: Option<PathBuf>,
+}
+
+impl Drop for AcpCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref sock) = self.socket {
+            let _ = std::fs::remove_file(sock);
+        }
+        if let Some(ref dir) = self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Set up the ACP host socket bridge directory and path for a VM dispatch.
+fn setup_acp_socket(dispatch: &Dispatch) -> Result<(PathBuf, AcpCleanupGuard), DispatchError> {
+    if let Some(ref sock_str) = dispatch.acp_socket
+        && !sock_str.is_empty()
+    {
+        let sock_path = PathBuf::from(sock_str);
+        let parent = sock_path
+            .parent()
+            .ok_or_else(|| DispatchError::AcpSocketDirInvalid("socket path has no parent directory".to_string()))?;
+        sandy_fsutil::validate_private_dir(parent).map_err(DispatchError::AcpSocketDirInvalid)?;
+        tracing::info!(job_id = %dispatch.job_id, acp_socket = %sock_path.display(), "exposing ACP host bridge");
+        return Ok((
+            sock_path.clone(),
+            AcpCleanupGuard {
+                dir: Some(parent.to_path_buf()),
+                socket: Some(sock_path),
+            },
+        ));
+    }
+
+    let (sock_path, cleanup_dir) = if let Some(base) = std::env::var_os("SANDY_ACP_SOCKET_DIR") {
+        let base = PathBuf::from(base);
+        sandy_fsutil::validate_private_dir(&base).map_err(DispatchError::AcpSocketDirInvalid)?;
+        let job_dir = base.join(format!("acp-{}", dispatch.job_id));
+        std::fs::create_dir(&job_dir).map_err(|e| {
+            DispatchError::AcpSocketDirInvalid(format!("cannot create ACP directory {}: {e}", job_dir.display()))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&job_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        (job_dir.join("acp.sock"), job_dir)
+    } else {
+        let dir =
+            sandy_fsutil::private_staging_dir("acp").map_err(|e| DispatchError::AcpSocketDirInvalid(e.to_string()))?;
+        let p = dir.path().to_owned();
+        (p.join("acp.sock"), p)
+    };
+
+    tracing::info!(job_id = %dispatch.job_id, acp_socket = %sock_path.display(), "exposing ACP host bridge");
+    Ok((
+        sock_path.clone(),
+        AcpCleanupGuard {
+            dir: Some(cleanup_dir),
+            socket: Some(sock_path),
+        },
+    ))
+}
+
 /// Handle one [`Dispatch`]: decode its manifest, independently re-check the
 /// isolation class (defense in depth, #269 — never trust the orchestrator's
 /// placement decision alone), launch the sandbox (a trusted process, or
@@ -859,6 +935,9 @@ pub fn handle_dispatch(
             if dispatch.egress.is_some() {
                 return Err(DispatchError::EgressPolicyUnsupported.into());
             }
+            if dispatch.acp {
+                return Err(DispatchError::AcpUnsupported.into());
+            }
             let decoded = decode_argv_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
             let timeout_secs = clamp_timeout_secs(decoded.timeout_secs);
             set_deadline_from_timeout_secs(&control, timeout_secs);
@@ -911,6 +990,11 @@ pub fn handle_dispatch(
             // A policy runs the guest behind the backend's per-run egress proxy: no NIC, exactly these destinations.
             // Checked here with the other cheap refusals, before the slow flake resolution.
             let allow = allow_list_from_policy(dispatch.egress.as_ref())?;
+            let acp_setup = if dispatch.acp {
+                Some(setup_acp_socket(dispatch)?)
+            } else {
+                None
+            };
             let decoded = decode_flake_dispatch_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
             // Before flake resolution: an oversized or unencodable spec is refused at once, not after the
             // sequential dispatch loop spent up to FLAKE_RESOLVE_TIMEOUT_SECS on it (CodeRabbit on #632).
@@ -978,7 +1062,7 @@ pub fn handle_dispatch(
                     .map_err(|e| BackendError::Spawn(format!("host LLM proxy routes: {e}")))?;
                 Vec::new()
             };
-            let backend = VmRunner::new(
+            let mut backend = VmRunner::new(
                 hypervisor_for_os(std::env::consts::OS),
                 AgentLaunch {
                     program: agent_program,
@@ -986,6 +1070,9 @@ pub fn handle_dispatch(
                 },
                 llm_routes,
             );
+            if let Some((ref sock, _)) = acp_setup {
+                backend = backend.with_acp_socket(sock);
+            }
             let spec = RunSpec {
                 digests: dispatch.digests,
                 egress: allow.as_ref(),
@@ -2103,6 +2190,41 @@ mod tests {
             ),
             "expected AcpSocketDirInvalid, got {err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_refuses_symlink_parent_dir() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let target_dir = temp_dir.path().join("target");
+        std::fs::create_dir(&target_dir)?;
+        let link_dir = temp_dir.path().join("symlink_dir");
+        std::os::unix::fs::symlink(&target_dir, &link_dir)?;
+
+        let dispatch = Dispatch {
+            job_id: "test-symlink".to_string(),
+            acp: true,
+            acp_socket: Some(link_dir.join("acp.sock").display().to_string()),
+            ..Default::default()
+        };
+        let err = setup_acp_socket(&dispatch).expect_err("symlink parent dir must be refused");
+        assert!(matches!(err, DispatchError::AcpSocketDirInvalid(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_staging_cleans_up_on_drop() -> anyhow::Result<()> {
+        let dispatch = Dispatch {
+            job_id: "test-staging-cleanup".to_string(),
+            acp: true,
+            acp_socket: None,
+            ..Default::default()
+        };
+        let (sock_path, guard) = setup_acp_socket(&dispatch)?;
+        let parent = sock_path.parent().unwrap();
+        assert!(parent.exists(), "acp parent dir must exist");
+        drop(guard);
+        assert!(!parent.exists(), "acp parent dir must be removed on drop");
         Ok(())
     }
 

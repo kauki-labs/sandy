@@ -100,7 +100,18 @@ fn unplaced_refusal(request_id: u64, reason: &str, reconnect_hint: bool) -> Cont
 /// file on this machine, and no encrypted mesh transport carries it to a
 /// remote host yet (#495).
 fn submit_requires_local_dispatch(submit: &SubmitRequest) -> bool {
-    !submit.inputs.is_empty() || !submit.outputs.is_empty() || !submit.secrets.is_empty() || submit.credential.is_some()
+    !submit.inputs.is_empty()
+        || !submit.outputs.is_empty()
+        || !submit.secrets.is_empty()
+        || submit.credential.is_some()
+        || submit.acp
+}
+
+/// The refusal for an ACP-enabled Submit with no local host to place on.
+fn acp_placement_refusal() -> String {
+    "no registered host declares shares_submitter_filesystem; this Submit enables the ACP host bridge, which requires \
+     the submitter's own filesystem"
+        .to_owned()
 }
 
 /// The refusal for a credentialed Submit with no local host to place on (#481).
@@ -333,8 +344,12 @@ fn first_path_field_name(submit: &SubmitRequest) -> &'static str {
         "inputs"
     } else if !submit.outputs.is_empty() {
         "outputs"
-    } else {
+    } else if !submit.secrets.is_empty() {
         "secrets"
+    } else if submit.acp {
+        "acp"
+    } else {
+        "credential"
     }
 }
 
@@ -462,6 +477,9 @@ pub enum HandlerError {
     /// Encoding a cap for the wire faulted.
     #[error("cap encoding: {0}")]
     Cap(#[from] CapCodecError),
+    /// Setting up ACP socket faulted.
+    #[error("acp socket: {0}")]
+    Acp(String),
 }
 
 /// Decode `submit.submitter_caps` and, if the manifest requests anything
@@ -729,9 +747,9 @@ pub async fn handle(
                 secrets: submit.secrets.iter().any(|s| s.root.is_some()),
             };
             let dispatch_egress = to_dispatch_egress(submit.egress.as_ref());
-            // `secrets` and a `credential` are files on this machine and need a host that shares the filesystem;
-            // `inputs` and `outputs` alone can also go to a host that declared `transfer` (#482, #807).
-            let path_needs = if !submit.secrets.is_empty() || submit.credential.is_some() {
+            // `secrets`, a `credential`, and `acp` bridge are files/sockets on this machine and need a host that shares
+            // the filesystem; `inputs` and `outputs` alone can also go to a host that declared `transfer` (#482, #807).
+            let path_needs = if !submit.secrets.is_empty() || submit.credential.is_some() || submit.acp {
                 crate::host_registry::PathNeeds::SharedFilesystem
             } else if !submit.inputs.is_empty() || !submit.outputs.is_empty() {
                 crate::host_registry::PathNeeds::SharedFilesystemOrTransfer
@@ -764,6 +782,8 @@ pub async fn handle(
                     .to_owned()
             } else if credential_request.is_some() {
                 credential_placement_refusal()
+            } else if submit.acp {
+                acp_placement_refusal()
             } else if egress_policy {
                 egress_placement_refusal()
             } else if wants_digests {
@@ -804,6 +824,27 @@ pub async fn handle(
             let encoding = submit.manifest_encoding;
             let inserted_id = job_id.clone();
             let store_for_token = Arc::clone(store);
+            let acp_socket = if submit.acp {
+                let sock = if let Some(base) = std::env::var_os("SANDY_ACP_SOCKET_DIR") {
+                    let base = std::path::PathBuf::from(base);
+                    sandy_fsutil::validate_private_dir(&base).map_err(HandlerError::Acp)?;
+                    let job_dir = base.join(format!("acp-{job_id}"));
+                    std::fs::create_dir(&job_dir)
+                        .map_err(|e| HandlerError::Acp(format!("create {}: {e}", job_dir.display())))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&job_dir, std::fs::Permissions::from_mode(0o700));
+                    }
+                    job_dir.join("acp.sock")
+                } else {
+                    let dir = sandy_fsutil::private_staging_dir("acp").map_err(|e| HandlerError::Acp(e.to_string()))?;
+                    dir.path().join("acp.sock")
+                };
+                Some(sock.display().to_string())
+            } else {
+                None
+            };
             // Cloned before `store` itself is moved into the `insert_pending`
             // spawn_blocking below (#292's silent-Pending family): if the
             // placed dispatch can't actually be delivered, the failure branch
@@ -811,6 +852,7 @@ pub async fn handle(
             // job terminally instead of leaving it silently `Pending`.
             let store_for_dispatch_failure = Arc::clone(store);
             let store_for_archive = Arc::clone(store);
+            let store_for_acp = Arc::clone(store);
             let store = Arc::clone(store);
 
             // #327: a durable, re-presentable credential — independent of
@@ -950,8 +992,8 @@ pub async fn handle(
                             secrets: path_secrets.clone(),
                             data_link_token,
                             egress: dispatch_egress.clone(),
-                            acp: false,
-                            acp_socket: None,
+                            acp: submit.acp,
+                            acp_socket: acp_socket.clone(),
                         };
                         Some((candidate.host_id, candidate.registration, dispatch))
                     }
@@ -982,6 +1024,8 @@ pub async fn handle(
             // and no distinct status a caller could ever notice.
             let dispatch_plan_reason = if credential_request.is_some() {
                 credential_placement_refusal()
+            } else if submit.acp {
+                acp_placement_refusal()
             } else if egress_policy {
                 egress_placement_refusal()
             } else if wants_digests {
@@ -1096,6 +1140,21 @@ pub async fn handle(
                 }
             }
 
+            if let Some(ref sock_path) = acp_socket {
+                let token_job_id = job_id.clone();
+                let sock_str = sock_path.clone();
+                match tokio::task::spawn_blocking(move || store_for_acp.set_acp_socket(&token_job_id, &sock_str)).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, job_id, "could not persist the acp socket path for this job");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, job_id, "the acp-socket persistence task panicked");
+                    }
+                }
+            }
+
             // #340 item 4: persist the agent's eventual archived transcript
             // into the durable job store, independent of whether anyone ever
             // attaches to see it live (see `dispatch::persist_archive_when_posted`'s
@@ -1193,7 +1252,7 @@ pub async fn handle(
             control_response::Result::Submit(SubmitResponse {
                 job_id,
                 attach_token,
-                acp_socket: None,
+                acp_socket,
             })
         }
         Some(control_request::Op::Cancel(cancel)) => {
@@ -1432,7 +1491,7 @@ pub async fn handle(
                     exit_code: detail.exit_code,
                     console_tail: detail.console,
                     result_envelope: envelope.map(String::into_bytes),
-                    acp_socket: None,
+                    acp_socket: detail.acp_socket,
                 }),
                 None => control_response::Result::Error(ControlError {
                     message: format!("no such job: {}", status_req.job_id),

@@ -298,6 +298,7 @@ mod tests {
         let response = SubmitResponse {
             job_id: "job-a".to_owned(),
             attach_token: token.clone(),
+            acp_socket: None,
         };
         let rendered = format!("{response:?}");
 
@@ -484,6 +485,7 @@ mod tests {
             &SubmitResponse {
                 job_id: "not-a-control-request".to_owned(),
                 attach_token: Vec::new(),
+                acp_socket: None,
             },
         )
         .await?;

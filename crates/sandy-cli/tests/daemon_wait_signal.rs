@@ -55,6 +55,7 @@ async fn handle(
                     control_response::Result::Submit(SubmitResponse {
                         job_id: "job-1".to_owned(),
                         attach_token: TOKEN.to_vec(),
+                        acp_socket: None,
                     })
                 }
                 Some(control_request::Op::Cancel(cancel)) => {
@@ -74,6 +75,7 @@ async fn handle(
                         exit_code: None,
                         console_tail: String::new(),
                         result_envelope: None,
+                        acp_socket: None,
                     })
                 }
             };

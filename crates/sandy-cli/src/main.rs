@@ -122,6 +122,9 @@ enum Command {
         /// `read-pr` | `write-pr` (repeatable; default `read-code`).
         #[arg(long = "cred-capability")]
         cred_capability: Vec<String>,
+        /// Opt into the ACP (Agent Client Protocol) host Unix socket bridge.
+        #[arg(long)]
+        acp: bool,
         /// The trailing `-- CMD ARGS...` guest command.
         #[arg(last = true)]
         command: Vec<String>,
@@ -332,6 +335,9 @@ enum DaemonOp {
         /// otherwise.
         #[arg(long)]
         digests: bool,
+        /// Opt into the ACP (Agent Client Protocol) host Unix socket bridge.
+        #[arg(long)]
+        acp: bool,
         /// Block until the job ends, print its status with the result envelope and exit by band (`0` succeeded, `1`
         /// failed or cancelled, `3` an infrastructure fault), as `sandy run` does. Ctrl-C (or SIGTERM) cancels the
         /// job.
@@ -1263,6 +1269,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
             credential,
             cred_capability,
             digests,
+            acp,
             ..
         } => {
             // clap's `required_unless_present = "flake"`/`conflicts_with`
@@ -1307,6 +1314,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
                 credential,
                 cred_capabilities: cred_capability,
                 egress: submit_egress,
+                acp,
             })
         }
         DaemonOp::Cancel { job_id } => {
@@ -1594,6 +1602,7 @@ fn dispatch(command: Command, output: OutputFormat) -> i32 {
             digests,
             credential,
             cred_capability,
+            acp,
             command,
         } => dispatch_daemon(
             DaemonOp::Submit {
@@ -1619,6 +1628,7 @@ fn dispatch(command: Command, output: OutputFormat) -> i32 {
                 cred_capability,
                 allow,
                 digests,
+                acp,
                 wait: true,
                 wait_timeout: run_wait_bound(timeout),
             },
@@ -1718,6 +1728,34 @@ mod tests {
         };
         assert!(parse(&["--digests"])?);
         assert!(!parse(&[])?);
+        Ok(())
+    }
+
+    #[test]
+    fn acp_flag_parses_on_submit_and_run() -> anyhow::Result<()> {
+        let submit_acp = match Cli::try_parse_from([
+            "sandy",
+            "daemon",
+            "submit",
+            "github:acme/guest",
+            "--isolation-class",
+            "trusted",
+            "--acp",
+        ])?
+        .command
+        {
+            Command::Daemon {
+                op: DaemonOp::Submit { acp, .. },
+            } => acp,
+            _ => anyhow::bail!("not a daemon submit"),
+        };
+        assert!(submit_acp);
+
+        let run_acp = match Cli::try_parse_from(["sandy", "run", "github:acme/guest", "--acp"])?.command {
+            Command::Run { acp, .. } => acp,
+            _ => anyhow::bail!("not a run"),
+        };
+        assert!(run_acp);
         Ok(())
     }
 
