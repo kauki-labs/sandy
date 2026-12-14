@@ -758,6 +758,13 @@ impl Drop for AcpCleanupGuard {
 
 /// Set up the ACP host socket bridge directory and path for a VM dispatch.
 fn setup_acp_socket(dispatch: &Dispatch) -> Result<(PathBuf, AcpCleanupGuard), DispatchError> {
+    setup_acp_socket_in(dispatch, std::env::var_os("SANDY_ACP_SOCKET_DIR").map(PathBuf::from))
+}
+
+fn setup_acp_socket_in(
+    dispatch: &Dispatch,
+    acp_socket_dir: Option<PathBuf>,
+) -> Result<(PathBuf, AcpCleanupGuard), DispatchError> {
     if let Some(ref sock_str) = dispatch.acp_socket
         && !sock_str.is_empty()
     {
@@ -770,14 +777,24 @@ fn setup_acp_socket(dispatch: &Dispatch) -> Result<(PathBuf, AcpCleanupGuard), D
         return Ok((
             sock_path.clone(),
             AcpCleanupGuard {
-                dir: Some(parent.to_path_buf()),
+                dir: None,
                 socket: Some(sock_path),
             },
         ));
     }
 
-    let (sock_path, cleanup_dir) = if let Some(base) = std::env::var_os("SANDY_ACP_SOCKET_DIR") {
-        let base = PathBuf::from(base);
+    let (sock_path, cleanup_dir) = if let Some(base) = acp_socket_dir {
+        if dispatch.job_id.is_empty()
+            || !dispatch
+                .job_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(DispatchError::AcpSocketDirInvalid(format!(
+                "invalid job id for ACP socket dir: {:?}",
+                dispatch.job_id
+            )));
+        }
         sandy_fsutil::validate_private_dir(&base).map_err(DispatchError::AcpSocketDirInvalid)?;
         let job_dir = base.join(format!("acp-{}", dispatch.job_id));
         std::fs::create_dir(&job_dir).map_err(|e| {
@@ -2225,6 +2242,83 @@ mod tests {
         assert!(parent.exists(), "acp parent dir must exist");
         drop(guard);
         assert!(!parent.exists(), "acp parent dir must be removed on drop");
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_caller_provided_preserves_parent_dir_on_drop() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let sock_path = temp_dir.path().join("acp.sock");
+        std::fs::write(&sock_path, b"test-socket")?;
+        assert!(sock_path.exists());
+
+        let dispatch = Dispatch {
+            job_id: "test-caller-dir".to_string(),
+            acp: true,
+            acp_socket: Some(sock_path.display().to_string()),
+            ..Default::default()
+        };
+        let (resolved_sock, guard) = setup_acp_socket(&dispatch)?;
+        assert_eq!(resolved_sock, sock_path);
+        drop(guard);
+        assert!(!sock_path.exists(), "socket file must be unlinked on drop");
+        assert!(
+            temp_dir.path().exists(),
+            "caller parent dir must NOT be removed on drop"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_refuses_invalid_or_traversal_job_id() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let base = Some(temp_dir.path().to_path_buf());
+
+        for bad_id in [
+            "",
+            "../traversal",
+            "foo/bar",
+            "foo..bar",
+            "job with spaces",
+            "job@bad!",
+            "job;evil",
+        ] {
+            let dispatch = Dispatch {
+                job_id: bad_id.to_string(),
+                acp: true,
+                acp_socket: None,
+                ..Default::default()
+            };
+            let err = setup_acp_socket_in(&dispatch, base.clone())
+                .expect_err(&format!("expected failure for bad job_id: {bad_id}"));
+            assert!(
+                matches!(err, DispatchError::AcpSocketDirInvalid(_)),
+                "expected AcpSocketDirInvalid for {bad_id}, got {err:?}"
+            );
+        }
+
+        let valid_dispatch = Dispatch {
+            job_id: "valid_job-123".to_string(),
+            acp: true,
+            acp_socket: None,
+            ..Default::default()
+        };
+        let (sock, guard) = setup_acp_socket_in(&valid_dispatch, base)?;
+        let job_dir = sock.parent().unwrap();
+        assert!(job_dir.exists(), "job dir should be created");
+        drop(guard);
+        assert!(!job_dir.exists(), "job dir should be removed on drop");
+
         Ok(())
     }
 
