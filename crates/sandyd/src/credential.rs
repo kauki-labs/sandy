@@ -100,18 +100,26 @@ impl BrokerConfig {
             .ok_or_else(|| "SANDY_CRED_BROKER_URL is set but SANDY_CRED_CERT is missing".to_string())?;
         let key_path = get("SANDY_CRED_KEY")
             .ok_or_else(|| "SANDY_CRED_BROKER_URL is set but SANDY_CRED_KEY is missing".to_string())?;
-        let ca_path = get("SANDY_CRED_CA")
-            .ok_or_else(|| "SANDY_CRED_BROKER_URL is set but SANDY_CRED_CA is missing".to_string())?;
-        let target = get("SANDY_CRED_TARGET").unwrap_or_else(|| "github".to_string());
+        let ca_path = get("SANDY_CRED_CA").map(PathBuf::from);
+        let target = get("SANDY_CRED_TARGET").unwrap_or_else(|| "api.github.com".to_string());
+        let targets = get("SANDY_CRED_REPOS")
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let name = get("SANDY_CRED_NAME");
 
         Ok(Some(Self {
             url,
             cert_path: PathBuf::from(cert_path),
             key_path: PathBuf::from(key_path),
-            ca_path: Some(PathBuf::from(ca_path)),
+            ca_path,
             target,
-            targets: Vec::new(),
-            name: None,
+            targets,
+            name,
         }))
     }
 }
@@ -147,7 +155,7 @@ impl CredentialResolver for BrokerResolver {
             caps.push(sandy::Capability::ReadCode);
         }
         let scope = Scope {
-            targets: vec![],
+            targets: self.config.targets.iter().map(|t| sandy::Target(t.clone())).collect(),
             capabilities: caps,
         };
         Ok((provider, scope))
@@ -179,12 +187,20 @@ impl TrustRootResolver {
         capabilities: &[String],
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<(SharedProvider, Scope), String> {
-        if let Ok(Some(broker_cfg)) = BrokerConfig::from_get(&get) {
-            if name == "broker" || name == broker_cfg.target {
-                return BrokerResolver::new(broker_cfg).resolve(name, capabilities);
+        match BrokerConfig::from_get(&get) {
+            Ok(Some(broker_cfg)) => {
+                let matches_name =
+                    name == "broker" || name == broker_cfg.target || broker_cfg.name.as_deref() == Some(name);
+                if matches_name {
+                    return BrokerResolver::new(broker_cfg).resolve(name, capabilities);
+                }
             }
-        } else if name == "broker" {
-            return Err("broker credentials requested but SANDY_CRED_BROKER_URL is not set".to_string());
+            Err(e) => return Err(e),
+            Ok(None) => {
+                if name == "broker" {
+                    return Err("broker credentials requested but SANDY_CRED_BROKER_URL is not set".to_string());
+                }
+            }
         }
 
         let dir = sandy::trust_roots_dir().map_err(|e| format!("trust-roots dir: {e}"))?;
@@ -194,12 +210,20 @@ impl TrustRootResolver {
 
     /// Resolve provider with custom environment getter.
     pub fn provider_with_get(name: &str, get: impl Fn(&str) -> Option<String>) -> Result<SharedProvider, String> {
-        if let Ok(Some(broker_cfg)) = BrokerConfig::from_get(&get) {
-            if name == "broker" || name == broker_cfg.target {
-                return BrokerResolver::new(broker_cfg).provider(name);
+        match BrokerConfig::from_get(&get) {
+            Ok(Some(broker_cfg)) => {
+                let matches_name =
+                    name == "broker" || name == broker_cfg.target || broker_cfg.name.as_deref() == Some(name);
+                if matches_name {
+                    return BrokerResolver::new(broker_cfg).provider(name);
+                }
             }
-        } else if name == "broker" {
-            return Err("broker credentials requested but SANDY_CRED_BROKER_URL is not set".to_string());
+            Err(e) => return Err(e),
+            Ok(None) => {
+                if name == "broker" {
+                    return Err("broker credentials requested but SANDY_CRED_BROKER_URL is not set".to_string());
+                }
+            }
         }
 
         let dir = sandy::trust_roots_dir().map_err(|e| format!("trust-roots dir: {e}"))?;
