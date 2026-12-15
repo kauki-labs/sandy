@@ -264,6 +264,23 @@ fn parse_capability(s: &str) -> Result<sandy::Capability, DispatchError> {
     }
 }
 
+fn repo_matches_ceiling(req: &str, allowed: &str) -> bool {
+    let req_bare = bare_repo(req);
+    let allowed_bare = bare_repo(allowed);
+
+    if !req_bare.eq_ignore_ascii_case(&allowed_bare) {
+        return false;
+    }
+
+    let req_org = req.rsplit_once('/').map(|(org, _)| org);
+    let allowed_org = allowed.rsplit_once('/').map(|(org, _)| org);
+
+    match (req_org, allowed_org) {
+        (Some(ro), Some(ao)) => ro.eq_ignore_ascii_case(ao),
+        _ => true,
+    }
+}
+
 /// Validate that every requested repo in `spec.repos` is permitted by `allowed_repos` (INV-5 ceiling check).
 fn check_credential_ceiling(
     spec: &sandy_executor_proto::CredentialSpec,
@@ -272,11 +289,9 @@ fn check_credential_ceiling(
     if allowed_repos.is_empty() || spec.repos.is_empty() {
         return Ok(());
     }
-    let allowed_bare: Vec<String> = allowed_repos.iter().map(|r| bare_repo(r)).collect();
     let mut disallowed = Vec::new();
     for req in &spec.repos {
-        let req_bare = bare_repo(req);
-        if !allowed_bare.contains(&req_bare) {
+        if !allowed_repos.iter().any(|allowed| repo_matches_ceiling(req, allowed)) {
             disallowed.push(req.clone());
         }
     }
@@ -1380,6 +1395,25 @@ mod tests {
         assert!(check(&["sandy"]).is_ok());
         assert!(check(&["kauki.xyz/infra"]).is_ok());
         assert!(check(&["other"]).is_err());
+        assert!(check(&["evil-org/sandy"]).is_err());
+    }
+
+    #[test]
+    fn credential_ceiling_rejects_mismatched_org_with_same_repo_name() {
+        let spec = sandy_executor_proto::CredentialSpec {
+            target: "github".to_owned(),
+            capabilities: vec!["read-code".to_owned()],
+            repos: vec!["evil-org/sandy".to_owned()],
+        };
+        let allowed = vec!["kauki-labs/sandy".to_owned()];
+        let err = check_credential_ceiling(&spec, &allowed).expect_err("mismatched org must be rejected");
+        match err {
+            DispatchError::CredentialCeilingExceeded { requested, allowed } => {
+                assert_eq!(requested, vec!["evil-org/sandy".to_owned()]);
+                assert_eq!(allowed, vec!["kauki-labs/sandy".to_owned()]);
+            }
+            other => panic!("expected CredentialCeilingExceeded, got {other:?}"),
+        }
     }
 
     #[test]
