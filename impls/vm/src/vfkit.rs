@@ -39,6 +39,7 @@ use uuid::Uuid;
 use crate::{
     acp::AcpBridgeGuard,
     agent::{agent_outcome, spawn_connector},
+    comms::{COMMS_VSOCK_PORT, CommsRelayGuard},
     console::{Markers, PtyTransport, run_console},
     egress_proxy::{EGRESS_VSOCK_PORT, EgressLaunch, LLM_VSOCK_PORT, ProxyHandle, console_command},
     orphans::{BoxRecorder, SweepReport, unrecorded, wipe_staging},
@@ -81,6 +82,8 @@ pub struct StagedArgs {
     /// ACP bridge mode: the host unix socket vfkit exposes guest `acp-bridge` ([`ACP_VSOCK_PORT`], 5003) at,
     /// for the host `AcpHostBridge` to dial.
     pub acp_vsock: Option<PathBuf>,
+    /// Comms relay mode: the host unix socket vfkit dials when the guest connects to host vsock [`COMMS_VSOCK_PORT`].
+    pub comms_vsock: Option<PathBuf>,
 }
 
 impl StagedArgs {
@@ -94,6 +97,7 @@ impl StagedArgs {
             llm_socket: None,
             service_vsock: None,
             acp_vsock: None,
+            comms_vsock: None,
         }
     }
 }
@@ -234,6 +238,16 @@ pub fn vfkit_args(topology: &Topology, spec: &RunSpec, staged: &StagedArgs) -> R
         ));
     }
 
+    // Comms relay mode: `listen` makes vfkit connect to the relay's unix socket for each guest
+    // connection to `COMMS_VSOCK_PORT` (5004).
+    if let Some(socket) = &staged.comms_vsock {
+        args.push("--device".to_string());
+        args.push(format!(
+            "virtio-vsock,port={COMMS_VSOCK_PORT},socketURL={},listen",
+            socket.display()
+        ));
+    }
+
     Ok(args)
 }
 
@@ -264,6 +278,10 @@ pub struct VfkitBackend {
     acp_socket: Option<PathBuf>,
     /// Set by an ACP-mode backend's one run so a second run cannot clobber the live socket.
     acp_used: AtomicBool,
+    /// When set, exposes the guest's comms-mcp client (reaching host vsock :5004) to this host Unix socket path.
+    comms_socket: Option<PathBuf>,
+    /// Set by a comms-relay-mode backend's one run so a second run cannot clobber the live socket.
+    comms_used: AtomicBool,
 }
 
 impl VfkitBackend {
@@ -290,6 +308,8 @@ impl VfkitBackend {
             llm_routes: Vec::new(),
             acp_socket: None,
             acp_used: AtomicBool::new(false),
+            comms_socket: None,
+            comms_used: AtomicBool::new(false),
         }
     }
 
@@ -338,6 +358,16 @@ impl VfkitBackend {
         self.acp_socket = Some(socket.into());
         self
     }
+
+    /// Expose the guest's comms-mcp client (dialing host vsock port [`COMMS_VSOCK_PORT`]) to the host
+    /// Unix socket `socket`.
+    ///
+    /// The socket's parent directory must be `0700` owned by the current user.
+    #[must_use]
+    pub fn with_comms_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.comms_socket = Some(socket.into());
+        self
+    }
 }
 
 impl VfkitBackend {
@@ -368,6 +398,7 @@ impl VfkitBackend {
         egress: Option<&EgressLaunch<'_>>,
         service: Option<&Path>,
         acp: Option<&AgentRun>,
+        comms_socket: Option<&Path>,
     ) -> Result<Outcome, BackendError> {
         // The shares (secret/input/output, their read-only flags, the #49 secret_dir
         // rule) are staged by `plan_shares` in `run`; here they only become argv. The
@@ -386,6 +417,8 @@ impl VfkitBackend {
         staged.llm_socket = egress.and_then(EgressLaunch::llm_socket).map(Path::to_path_buf);
         // ACP bridge mode: vfkit exposes guest `acp-bridge` on port 5003 as a host unix socket.
         staged.acp_vsock = acp.map(|a| a.socket.clone());
+        // Comms relay mode: vfkit dials this host unix socket for guest connections to vsock 5004.
+        staged.comms_vsock = comms_socket.map(Path::to_path_buf);
         let args = vfkit_args(topology, spec, &staged)?;
 
         // The proxy belongs to this attempt and starts before vfkit. `ProxyHandle` kills on
@@ -401,6 +434,14 @@ impl VfkitBackend {
             (Some(host_sock), Some(acp_run)) => Some(AcpBridgeGuard::start(
                 host_sock.clone(),
                 UnixDialer::new(&acp_run.socket),
+            )?),
+            _ => None,
+        };
+        // Bind the host comms relay listener before vfkit spawns. Dropped right after the console ends.
+        let comms_relay = match (&self.comms_socket, comms_socket) {
+            (Some(target_sock), Some(staged_sock)) => Some(CommsRelayGuard::start_unix(
+                target_sock.clone(),
+                staged_sock.to_path_buf(),
             )?),
             _ => None,
         };
@@ -465,8 +506,9 @@ impl VfkitBackend {
         let markers = Markers::for_run(BOOT_READY_MARKER, run_id);
         let outcome = run_console(&mut transport, &console_spec, &markers);
 
-        // The guest is done: stop connecting, drop the ACP bridge, check the proxy BEFORE killing it
+        // The guest is done: stop connecting, drop comms relay and ACP bridge, check the proxy BEFORE killing it
         // (our own kill is never a death), then tear the proxy and vfkit down and deregister.
+        drop(comms_relay);
         drop(acp_bridge);
         stop.store(true, Ordering::SeqCst);
         let verdict = connector.map(|(verdict, thread)| (verdict, thread.join().unwrap_or(false)));
@@ -603,6 +645,11 @@ fn acp_vsock_socket(base: &Path, run_id: Uuid) -> Result<PathBuf, BackendError> 
     run_socket(base, run_id, "ac", "acp bridge")
 }
 
+/// The run's vfkit comms vsock socket in the private staging base.
+fn comms_vsock_socket(base: &Path, run_id: Uuid) -> Result<PathBuf, BackendError> {
+    run_socket(base, run_id, "cm", "comms relay")
+}
+
 impl VirtualizationBackend for VfkitBackend {
     fn run(&self, spec: &RunSpec) -> Result<Outcome, BackendError> {
         self.run_with(spec, None)
@@ -638,6 +685,11 @@ impl VfkitBackend {
         if self.acp_socket.is_some() && self.acp_used.swap(true, Ordering::SeqCst) {
             return Err(BackendError::Spawn(
                 "this ACP-mode backend already ran its one job; build one per sandbox run".to_string(),
+            ));
+        }
+        if self.comms_socket.is_some() && self.comms_used.swap(true, Ordering::SeqCst) {
+            return Err(BackendError::Spawn(
+                "this comms-relay backend already ran its one job; build one per sandbox run".to_string(),
             ));
         }
         if !self.llm_routes.is_empty() && spec.egress.is_none() {
@@ -679,6 +731,10 @@ impl VfkitBackend {
                 })?,
                 socket: acp_vsock_socket(&base, run_id)?,
             }),
+            None => None,
+        };
+        let comms_staged_socket = match &self.comms_socket {
+            Some(_) => Some(comms_vsock_socket(&base, run_id)?),
             None => None,
         };
         // Proxy mode: the relay runs the image's own `sandy-agent`, so the topology must name it.
@@ -748,6 +804,7 @@ impl VfkitBackend {
                 egress.as_ref(),
                 service_prepared.as_deref(),
                 acp.as_ref(),
+                comms_staged_socket.as_deref(),
             )
         });
 
@@ -766,6 +823,7 @@ impl VfkitBackend {
             .map(|agent| agent.socket.as_path())
             .into_iter()
             .chain(acp.as_ref().map(|a| a.socket.as_path()))
+            .chain(comms_staged_socket.as_deref())
             .chain(egress.as_ref().and_then(EgressLaunch::unix_socket))
             .chain(egress.as_ref().and_then(EgressLaunch::llm_socket))
             .chain(service_prepared.as_deref());
@@ -1156,6 +1214,36 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn vfkit_args_should_emit_comms_vsock_device_on_port_5004() -> anyhow::Result<()> {
+        let topology = parse_topology(AARCH64_FIXTURE).context("parse aarch64 fixture")?;
+        let command = ["claude-agent-acp".to_string()];
+        let grants = grants();
+        let staged = StagedArgs {
+            comms_vsock: Some(PathBuf::from("/tmp/sandy/cm-0123456789ab.sock")),
+            ..StagedArgs::default()
+        };
+        let args = vfkit_args(&topology, &spec_for("demo", &command, &grants), &staged)?;
+        let devices: Vec<&String> = args
+            .iter()
+            .filter(|a| a.starts_with("virtio-vsock,port=5004"))
+            .collect();
+        assert_eq!(
+            devices,
+            ["virtio-vsock,port=5004,socketURL=/tmp/sandy/cm-0123456789ab.sock,listen"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vfkit_backend_with_comms_socket_sets_path_and_preserves_inv6() {
+        let backend = VfkitBackend::new("/usr/local/bin/vfkit");
+        assert!(backend.comms_socket.is_none());
+        let socket_path = PathBuf::from("/tmp/caller/comms.sock");
+        let backend = backend.with_comms_socket(&socket_path);
+        assert_eq!(backend.comms_socket, Some(socket_path));
     }
 
     #[test]

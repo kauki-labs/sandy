@@ -118,6 +118,14 @@ impl VmRunner {
             Self::Vfkit(backend) => Self::Vfkit(backend.with_acp_socket(socket)),
         }
     }
+
+    fn with_comms_socket(self, socket: impl Into<PathBuf>) -> Self {
+        let socket = socket.into();
+        match self {
+            Self::Qemu(backend) => Self::Qemu(backend.with_comms_socket(socket)),
+            Self::Vfkit(backend) => Self::Vfkit(backend.with_comms_socket(socket)),
+        }
+    }
 }
 
 /// A dispatch that cannot be honored, refused before anything runs.
@@ -183,6 +191,12 @@ pub enum DispatchError {
     /// An ACP socket parent directory is invalid: not owned by this user, mode not 0700, or a symlink.
     #[error("ACP socket directory is invalid: {0}")]
     AcpSocketDirInvalid(String),
+    /// A process job has no VM vsock boundary for comms relay.
+    #[error("a process job has no VM vsock boundary for comms relay")]
+    CommsUnsupported,
+    /// A comms socket parent directory is invalid: not owned by this user, mode not 0700, or a symlink.
+    #[error("comms socket directory is invalid: {0}")]
+    CommsSocketDirInvalid(String),
     /// A credential was requested in `dispatch.credential_spec`, but this executor
     /// has no valid credential broker configured (`SANDY_CRED_BROKER_URL` / companion vars).
     #[error("credential broker is not available on this host: {0}")]
@@ -982,6 +996,27 @@ fn setup_acp_socket_in(
     ))
 }
 
+fn validate_comms_socket(dispatch: &Dispatch) -> Result<Option<PathBuf>, DispatchError> {
+    let Some(ref sock_str) = dispatch.comms_socket else {
+        return Ok(None);
+    };
+    if sock_str.is_empty() {
+        return Ok(None);
+    }
+    let sock_path = PathBuf::from(sock_str);
+    if !sock_path.is_absolute() {
+        return Err(DispatchError::CommsSocketDirInvalid(
+            "comms socket path must be absolute".to_string(),
+        ));
+    }
+    let parent = sock_path
+        .parent()
+        .ok_or_else(|| DispatchError::CommsSocketDirInvalid("socket path has no parent directory".to_string()))?;
+    sandy_fsutil::validate_private_dir(parent).map_err(DispatchError::CommsSocketDirInvalid)?;
+    tracing::info!(job_id = %dispatch.job_id, comms_socket = %sock_path.display(), "exposing comms relay");
+    Ok(Some(sock_path))
+}
+
 /// Handle one [`Dispatch`]: decode its manifest, independently re-check the
 /// isolation class (defense in depth, #269 — never trust the orchestrator's
 /// placement decision alone), launch the sandbox (a trusted process, or
@@ -1123,6 +1158,9 @@ pub fn handle_dispatch(
             if dispatch.acp {
                 return Err(DispatchError::AcpUnsupported.into());
             }
+            if dispatch.comms_socket.is_some() {
+                return Err(DispatchError::CommsUnsupported.into());
+            }
             let decoded = decode_argv_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
             let timeout_secs = clamp_timeout_secs(decoded.timeout_secs);
             set_deadline_from_timeout_secs(&control, timeout_secs);
@@ -1183,6 +1221,7 @@ pub fn handle_dispatch(
             } else {
                 None
             };
+            let comms_socket = validate_comms_socket(dispatch)?;
             let decoded = decode_flake_dispatch_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
             // Before flake resolution: an oversized or unencodable spec is refused at once, not after the
             // sequential dispatch loop spent up to FLAKE_RESOLVE_TIMEOUT_SECS on it (CodeRabbit on #632).
@@ -1260,6 +1299,9 @@ pub fn handle_dispatch(
             );
             if let Some((ref sock, _)) = acp_setup {
                 backend = backend.with_acp_socket(sock);
+            }
+            if let Some(ref sock) = comms_socket {
+                backend = backend.with_comms_socket(sock);
             }
             let spec = RunSpec {
                 digests: dispatch.digests,
@@ -1940,6 +1982,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         };
         // A plain reaper (no bus/mount isolation): the exact host state this
@@ -1994,6 +2037,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2041,6 +2085,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         })
     }
@@ -2511,6 +2556,7 @@ mod tests {
             job_id: "test-staging-cleanup".to_string(),
             acp: true,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
             ..Default::default()
         };
@@ -2589,6 +2635,7 @@ mod tests {
             job_id: "valid_job-123".to_string(),
             acp: true,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
             ..Default::default()
         };
@@ -2607,6 +2654,7 @@ mod tests {
             job_id: "test-relative-base".to_string(),
             acp: true,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
             ..Default::default()
         };
@@ -2615,6 +2663,101 @@ mod tests {
         assert!(matches!(err, DispatchError::AcpSocketDirInvalid(_)));
         assert!(err.to_string().contains("absolute path"));
         Ok(())
+    }
+
+    #[test]
+    fn validate_comms_socket_accepts_valid_private_dir() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let sock_path = temp_dir.path().join("comms.sock");
+        let dispatch = Dispatch {
+            job_id: "test-comms-valid".to_string(),
+            comms_socket: Some(sock_path.display().to_string()),
+            ..Default::default()
+        };
+        let validated = validate_comms_socket(&dispatch)?;
+        assert_eq!(validated, Some(sock_path));
+        assert!(temp_dir.path().exists(), "caller parent dir must remain intact");
+        Ok(())
+    }
+
+    #[test]
+    fn validate_comms_socket_none_or_empty_is_ok_none() -> anyhow::Result<()> {
+        let dispatch_none = Dispatch {
+            job_id: "test-comms-none".to_string(),
+            comms_socket: None,
+            ..Default::default()
+        };
+        assert_eq!(validate_comms_socket(&dispatch_none)?, None);
+
+        let dispatch_empty = Dispatch {
+            job_id: "test-comms-empty".to_string(),
+            comms_socket: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(validate_comms_socket(&dispatch_empty)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_comms_socket_refuses_symlink_parent_dir_without_deleting() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let target_dir = temp_dir.path().join("target");
+        std::fs::create_dir(&target_dir)?;
+        let link_dir = temp_dir.path().join("symlink_dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, &link_dir)?;
+
+        let sock_path = link_dir.join("comms.sock");
+        let dispatch = Dispatch {
+            job_id: "test-comms-symlink".to_string(),
+            comms_socket: Some(sock_path.display().to_string()),
+            ..Default::default()
+        };
+        let err = validate_comms_socket(&dispatch).expect_err("symlink parent dir must be refused");
+        assert!(matches!(err, DispatchError::CommsSocketDirInvalid(_)));
+        assert!(target_dir.exists(), "target directory must NOT be deleted");
+        assert!(link_dir.exists(), "symlink must NOT be deleted");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_comms_socket_refuses_loose_permissions_without_deleting() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir()?;
+        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o755))?;
+
+        let sock_path = temp_dir.path().join("comms.sock");
+        let dispatch = Dispatch {
+            job_id: "test-comms-loose-perm".to_string(),
+            comms_socket: Some(sock_path.display().to_string()),
+            ..Default::default()
+        };
+        let err = validate_comms_socket(&dispatch).expect_err("loose permissions parent dir must be refused");
+        assert!(matches!(err, DispatchError::CommsSocketDirInvalid(_)));
+        assert!(temp_dir.path().exists(), "caller directory must NOT be deleted");
+        Ok(())
+    }
+
+    #[test]
+    fn validate_comms_socket_refuses_relative_path() {
+        let dispatch = Dispatch {
+            job_id: "test-comms-relative-path".to_string(),
+            comms_socket: Some("relative/path/comms.sock".to_string()),
+            ..Default::default()
+        };
+        let err = validate_comms_socket(&dispatch).expect_err("relative path must be refused");
+        assert!(matches!(err, DispatchError::CommsSocketDirInvalid(msg) if msg.contains("absolute")));
     }
 
     /// A2b (#483): the report the executor sends is `sandy::proxy_receipt_result` in its wire shape, one row per way a
@@ -2694,6 +2837,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2743,6 +2887,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2804,6 +2949,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2849,6 +2995,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2896,6 +3043,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2955,6 +3103,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3013,6 +3162,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: Some(sandy_executor_proto::CredentialSpec {
                 target: "api.github.com".to_string(),
                 capabilities: vec!["read-code".to_string()],
@@ -3061,6 +3211,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: Some(sandy_executor_proto::CredentialSpec {
                 target: "api.github.com".to_string(),
                 capabilities: vec!["admin-delete-all".to_string()],

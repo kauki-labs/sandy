@@ -58,4 +58,15 @@ in
   ]
   ++ harnesses
   ++ extraPackages;
+
+  systemd.services.sandy-comms-relay = {
+    description = "sandy comms-mcp guest-to-host vsock relay";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "network.target" ];
+    serviceConfig = {
+      ExecStart = "${pkgs.sandy-agent}/bin/sandy-agent comms-relay --listen 127.0.0.1:5004 --vsock-port 5004";
+      Restart = "always";
+      RestartSec = "1s";
+    };
+  };
 }

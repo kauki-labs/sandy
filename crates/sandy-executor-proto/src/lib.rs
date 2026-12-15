@@ -103,6 +103,7 @@ impl std::fmt::Debug for Dispatch {
                 &format_args!("<{} secret name(s), paths redacted>", self.secrets.len()),
             )
             .field("credential_spec", &self.credential_spec)
+            .field("comms_socket", &self.comms_socket)
             .finish()
     }
 }
@@ -263,6 +264,7 @@ mod tests {
             acp: false,
             acp_socket: None,
             credential_spec: None,
+            comms_socket: None,
         };
         let rendered = format!("{dispatch:?}");
 
@@ -384,6 +386,7 @@ mod tests {
                     acp: false,
                     acp_socket: None,
                     credential_spec: None,
+                    comms_socket: None,
                 })),
             },
         )
@@ -393,6 +396,41 @@ mod tests {
         let second: OrchestratorMessage = read_frame(&mut read_side).await?.context("frame 2")?;
         assert!(matches!(first.op, Some(orchestrator_message::Op::Registered(_))));
         assert!(matches!(second.op, Some(orchestrator_message::Op::Dispatch(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_carrying_comms_socket_round_trips_through_the_frame_codec() -> anyhow::Result<()> {
+        let (mut write_side, mut read_side) = tokio::io::duplex(4096);
+        let msg = OrchestratorMessage {
+            op: Some(orchestrator_message::Op::Dispatch(Dispatch {
+                digests: false,
+                job_id: "job-comms".to_owned(),
+                manifest: b"m".to_vec(),
+                manifest_encoding: "test/v1".to_owned(),
+                backend: SandboxKind::Vm.into(),
+                link_token: vec![0u8; 32],
+                forward_back: "100.64.0.1:9000".to_owned(),
+                required_isolation_class: IsolationClass::Trusted.into(),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                secrets: Vec::new(),
+                data_link_token: Vec::new(),
+                egress: None,
+                acp: false,
+                acp_socket: None,
+                credential_spec: None,
+                comms_socket: Some("/run/sandy/comms/cm-123.sock".to_owned()),
+            })),
+        };
+        write_frame(&mut write_side, &msg).await?;
+        let decoded: OrchestratorMessage = read_frame(&mut read_side).await?.context("read frame")?;
+        match decoded.op {
+            Some(orchestrator_message::Op::Dispatch(d)) => {
+                assert_eq!(d.comms_socket.as_deref(), Some("/run/sandy/comms/cm-123.sock"));
+            }
+            other => panic!("expected Dispatch, got {other:?}"),
+        }
         Ok(())
     }
 

@@ -1125,6 +1125,7 @@ pub async fn handle(
                             egress: dispatch_egress.clone(),
                             acp: submit.acp,
                             acp_socket: None,
+                            comms_socket: None,
                             credential_spec,
                         };
                         Some((candidate.host_id, candidate.registration, dispatch, is_broker_mint))

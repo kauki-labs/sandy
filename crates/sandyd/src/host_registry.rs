@@ -836,6 +836,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            comms_socket: None,
             credential_spec: None,
         }
     }
