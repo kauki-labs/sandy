@@ -83,6 +83,29 @@ impl OwnedDir {
         })
     }
 
+    /// Check that this directory has mode `0700` (no group or other permissions).
+    pub fn check_mode_0700(&self) -> Result<(), FsError> {
+        let meta = self
+            .handle
+            .metadata()
+            .map_err(|e| FsError::io("stat dir", &self.path, e))?;
+        let mode = meta.mode() & 0o777;
+        if mode != 0o700 {
+            return Err(FsError::Unsafe {
+                path: self.path.clone(),
+                reason: format!("{} has mode {mode:#o}, expected 0700", self.path.display()),
+            });
+        }
+        Ok(())
+    }
+
+    /// Open `path` with `O_NOFOLLOW` and verify it is owned by the current user and has mode `0700`.
+    pub fn open_private_0700(path: &Path) -> Result<Self, FsError> {
+        let dir = Self::open(path)?;
+        dir.check_mode_0700()?;
+        Ok(dir)
+    }
+
     /// Open `path` as a staging directory, creating it first if it is missing.
     ///
     /// A directory this creates is `0700`, whatever the umask; missing parents are

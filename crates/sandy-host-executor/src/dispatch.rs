@@ -772,7 +772,8 @@ fn setup_acp_socket_in(
         let parent = sock_path
             .parent()
             .ok_or_else(|| DispatchError::AcpSocketDirInvalid("socket path has no parent directory".to_string()))?;
-        sandy_fsutil::validate_private_dir(parent).map_err(DispatchError::AcpSocketDirInvalid)?;
+        let _ = sandy_fsutil::OwnedDir::open_private_0700(parent)
+            .map_err(|e| DispatchError::AcpSocketDirInvalid(e.to_string()))?;
         tracing::info!(job_id = %dispatch.job_id, acp_socket = %sock_path.display(), "exposing ACP host bridge");
         return Ok((
             sock_path.clone(),
@@ -784,6 +785,14 @@ fn setup_acp_socket_in(
     }
 
     let (sock_path, cleanup_dir) = if let Some(base) = acp_socket_dir {
+        if !base.is_absolute() {
+            return Err(DispatchError::AcpSocketDirInvalid(format!(
+                "SANDY_ACP_SOCKET_DIR must be an absolute path: {}",
+                base.display()
+            )));
+        }
+        let base = std::fs::canonicalize(&base)
+            .map_err(|e| DispatchError::AcpSocketDirInvalid(format!("canonicalize {}: {e}", base.display())))?;
         if dispatch.job_id.is_empty()
             || !dispatch
                 .job_id
@@ -795,17 +804,13 @@ fn setup_acp_socket_in(
                 dispatch.job_id
             )));
         }
-        sandy_fsutil::validate_private_dir(&base).map_err(DispatchError::AcpSocketDirInvalid)?;
-        let job_dir = base.join(format!("acp-{}", dispatch.job_id));
-        std::fs::create_dir(&job_dir).map_err(|e| {
-            DispatchError::AcpSocketDirInvalid(format!("cannot create ACP directory {}: {e}", job_dir.display()))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&job_dir, std::fs::Permissions::from_mode(0o700));
-        }
-        (job_dir.join("acp.sock"), job_dir)
+        let base_dir = sandy_fsutil::OwnedDir::open_private_0700(&base)
+            .map_err(|e| DispatchError::AcpSocketDirInvalid(e.to_string()))?;
+        let job_dir = base_dir
+            .create_private_dir(&format!("acp-{}", dispatch.job_id))
+            .map_err(|e| DispatchError::AcpSocketDirInvalid(e.to_string()))?;
+        let p = job_dir.path().to_owned();
+        (p.join("acp.sock"), p)
     } else {
         let dir =
             sandy_fsutil::private_staging_dir("acp").map_err(|e| DispatchError::AcpSocketDirInvalid(e.to_string()))?;
@@ -2319,6 +2324,21 @@ mod tests {
         drop(guard);
         assert!(!job_dir.exists(), "job dir should be removed on drop");
 
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_refuses_relative_base() -> anyhow::Result<()> {
+        let dispatch = Dispatch {
+            job_id: "test-relative-base".to_string(),
+            acp: true,
+            acp_socket: None,
+            ..Default::default()
+        };
+        let err = setup_acp_socket_in(&dispatch, Some(PathBuf::from("relative/path")))
+            .expect_err("relative base must be refused");
+        assert!(matches!(err, DispatchError::AcpSocketDirInvalid(_)));
+        assert!(err.to_string().contains("absolute path"));
         Ok(())
     }
 

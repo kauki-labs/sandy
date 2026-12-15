@@ -482,6 +482,65 @@ pub enum HandlerError {
     Acp(String),
 }
 
+/// Drop-guard for an allocated ACP socket directory during Submit.
+/// If Submit fails, drops, or is refused (e.g. CapExceeded), the directory is cleaned up.
+/// Only defused when the job is durably committed to the store.
+struct AcpDirGuard {
+    dir: Option<std::path::PathBuf>,
+}
+
+impl AcpDirGuard {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn defuse(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for AcpDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn allocate_acp_socket(job_id: &str) -> Result<(std::path::PathBuf, std::path::PathBuf), HandlerError> {
+    allocate_acp_socket_in(
+        job_id,
+        std::env::var_os("SANDY_ACP_SOCKET_DIR").map(std::path::PathBuf::from),
+    )
+}
+
+fn allocate_acp_socket_in(
+    job_id: &str,
+    custom_base: Option<std::path::PathBuf>,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), HandlerError> {
+    if let Some(base) = custom_base {
+        if !base.is_absolute() {
+            return Err(HandlerError::Acp(format!(
+                "SANDY_ACP_SOCKET_DIR must be an absolute path: {}",
+                base.display()
+            )));
+        }
+        let base = std::fs::canonicalize(&base)
+            .map_err(|e| HandlerError::Acp(format!("canonicalize {}: {e}", base.display())))?;
+        let base_dir =
+            sandy_fsutil::OwnedDir::open_private_0700(&base).map_err(|e| HandlerError::Acp(e.to_string()))?;
+        let job_dir = base_dir
+            .create_private_dir(&format!("acp-{job_id}"))
+            .map_err(|e| HandlerError::Acp(e.to_string()))?;
+        let p = job_dir.path().to_owned();
+        Ok((p.join("acp.sock"), p))
+    } else {
+        let dir = sandy_fsutil::private_staging_dir("acp").map_err(|e| HandlerError::Acp(e.to_string()))?;
+        let p = dir.path().to_owned();
+        Ok((p.join("acp.sock"), p))
+    }
+}
+
 /// Decode `submit.submitter_caps` and, if the manifest requests anything
 /// beyond the job's own dedicated channel, bound it against what the
 /// submitter holds (decision C-at-Submit, #226). Returns the caps to attach
@@ -837,27 +896,6 @@ pub async fn handle(
             let encoding = submit.manifest_encoding;
             let inserted_id = job_id.clone();
             let store_for_token = Arc::clone(store);
-            let acp_socket = if submit.acp {
-                let sock = if let Some(base) = std::env::var_os("SANDY_ACP_SOCKET_DIR") {
-                    let base = std::path::PathBuf::from(base);
-                    sandy_fsutil::validate_private_dir(&base).map_err(HandlerError::Acp)?;
-                    let job_dir = base.join(format!("acp-{job_id}"));
-                    std::fs::create_dir(&job_dir)
-                        .map_err(|e| HandlerError::Acp(format!("create {}: {e}", job_dir.display())))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(&job_dir, std::fs::Permissions::from_mode(0o700));
-                    }
-                    job_dir.join("acp.sock")
-                } else {
-                    let dir = sandy_fsutil::private_staging_dir("acp").map_err(|e| HandlerError::Acp(e.to_string()))?;
-                    dir.path().join("acp.sock")
-                };
-                Some(sock.display().to_string())
-            } else {
-                None
-            };
             // Cloned before `store` itself is moved into the `insert_pending`
             // spawn_blocking below (#292's silent-Pending family): if the
             // placed dispatch can't actually be delivered, the failure branch
@@ -1006,7 +1044,7 @@ pub async fn handle(
                             data_link_token,
                             egress: dispatch_egress.clone(),
                             acp: submit.acp,
-                            acp_socket: acp_socket.clone(),
+                            acp_socket: None,
                         };
                         Some((candidate.host_id, candidate.registration, dispatch))
                     }
@@ -1103,6 +1141,17 @@ pub async fn handle(
                 }
             }
 
+            let (acp_socket, acp_guard) = if submit.acp {
+                let (sock, dir) = allocate_acp_socket(&job_id)?;
+                let sock_str = sock.display().to_string();
+                if let Some((_, _, ref mut dispatch)) = dispatch_plan {
+                    dispatch.acp_socket = Some(sock_str.clone());
+                }
+                (Some(sock_str), Some(AcpDirGuard::new(dir)))
+            } else {
+                (None, None)
+            };
+
             let acp_socket_for_insert = acp_socket.clone();
             let insert_outcome = tokio::task::spawn_blocking(move || {
                 store.insert_pending_for(
@@ -1128,6 +1177,9 @@ pub async fn handle(
                         ),
                     })),
                 });
+            }
+            if let Some(mut guard) = acp_guard {
+                guard.defuse();
             }
             // The job now exists: it owns the credential until a terminal path
             // releases it.
@@ -1601,13 +1653,28 @@ fn sweep_stale_staging_dirs_in(store: &JobStore, base: &std::path::Path) -> Resu
 /// dir no job record owns keeps the mtime rule. Best effort: a failure is logged and sweeps nothing, and a store that
 /// cannot say which jobs are live sweeps nothing (fail closed).
 fn sweep_stale_staging_dirs(store: &JobStore) -> Vec<String> {
-    let swept = sandy_fsutil::ensure_sandy_staging_base()
+    sweep_stale_staging_dirs_with_base(
+        store,
+        std::env::var_os("SANDY_ACP_SOCKET_DIR").map(std::path::PathBuf::from),
+    )
+}
+
+fn sweep_stale_staging_dirs_with_base(store: &JobStore, custom_base: Option<std::path::PathBuf>) -> Vec<String> {
+    let mut swept = sandy_fsutil::ensure_sandy_staging_base()
         .map_err(|e| e.to_string())
-        .and_then(|base| sweep_stale_staging_dirs_in(store, &base));
-    swept.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "prune: could not sweep stale credential staging dirs");
-        Vec::new()
-    })
+        .and_then(|base| sweep_stale_staging_dirs_in(store, &base))
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "prune: could not sweep stale credential staging dirs");
+            Vec::new()
+        });
+    if let Some(base) = custom_base
+        && base.is_absolute()
+        && let Ok(canon) = std::fs::canonicalize(&base)
+        && let Ok(mut custom_swept) = sweep_stale_staging_dirs_in(store, &canon)
+    {
+        swept.append(&mut custom_swept);
+    }
+    swept
 }
 
 /// Whether `cap`'s expiry has passed. `Attach` must never hand back a cap the
@@ -6186,6 +6253,66 @@ mod tests {
         assert!(pending_dir.exists(), "a pending job's old acp dir must survive");
         assert!(!done_dir.exists(), "a terminal job's old acp dir must be swept");
         assert!(!orphan.exists(), "a dir no job record owns keeps the mtime rule");
+        Ok(())
+    }
+
+    #[test]
+    fn allocate_acp_socket_refuses_relative_base_path() {
+        let err = allocate_acp_socket_in("test-job", Some(std::path::PathBuf::from("relative/path")))
+            .expect_err("relative base must be refused");
+        match err {
+            HandlerError::Acp(msg) => {
+                assert!(
+                    msg.contains("SANDY_ACP_SOCKET_DIR must be an absolute path"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected HandlerError::Acp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acp_dir_guard_cleans_up_on_drop_and_defuses() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir1 = tmp.path().join("guard-test-drop");
+        std::fs::create_dir(&dir1)?;
+        assert!(dir1.exists());
+        {
+            let _guard = AcpDirGuard::new(dir1.clone());
+        }
+        assert!(!dir1.exists(), "dropped guard must remove directory");
+
+        let dir2 = tmp.path().join("guard-test-defuse");
+        std::fs::create_dir(&dir2)?;
+        assert!(dir2.exists());
+        {
+            let mut guard = AcpDirGuard::new(dir2.clone());
+            guard.defuse();
+        }
+        assert!(dir2.exists(), "defused guard must preserve directory");
+        Ok(())
+    }
+
+    #[test]
+    fn a_prune_sweep_sweeps_custom_acp_socket_dir() -> anyhow::Result<()> {
+        let store = new_store();
+        let tmp = tempfile::TempDir::new().context("tempdir")?;
+        std::fs::set_permissions(tmp.path(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).context("chmod")?;
+        let custom_base = tmp.path().join("custom_acp");
+        std::fs::create_dir(&custom_base).context("create custom_base")?;
+        std::fs::set_permissions(&custom_base, std::os::unix::fs::PermissionsExt::from_mode(0o700)).context("chmod")?;
+
+        let old_dir = stage_old_acp_dir(&custom_base, "old-terminal")?;
+        let sock = old_dir.join("acp.sock");
+        store.insert_pending_for("old-terminal", b"m", "flake/v1", None, Some(sock.to_str().unwrap()))?;
+        store.finish("old-terminal", JobStatus::Succeeded, Some(0), "")?;
+
+        let swept = sweep_stale_staging_dirs_with_base(&store, Some(custom_base.clone()));
+        assert!(
+            swept.contains(&"acp-old-terminal".to_string()),
+            "must sweep old dir: {swept:?}"
+        );
+        assert!(!old_dir.exists(), "swept dir must be deleted");
         Ok(())
     }
 }
