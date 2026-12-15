@@ -2,30 +2,50 @@
 {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $digest) -}}
 {{- fail "image.digest must match ^sha256:[0-9a-f]{64}$" -}}
 {{- end -}}
+{{- if not .Values.sandyd.meshAllowlist -}}
+{{- fail "sandyd.meshAllowlist is required and must not be empty (INV-7)" -}}
+{{- end -}}
 {{- $isLoopback := or (hasPrefix "127." .Values.broker.listen) (hasPrefix "localhost:" .Values.broker.listen) (hasPrefix "[::1]" .Values.broker.listen) (hasPrefix "::1" .Values.broker.listen) -}}
 {{- if not $isLoopback -}}
   {{- if not (and .Values.broker.tls .Values.broker.tls.enabled) -}}
     {{- fail "broker.tls.enabled must be true for non-loopback broker.listen (INV-7)" -}}
   {{- end -}}
-  {{- $hasPins := false -}}
-  {{- if kindIs "slice" .Values.broker.clients -}}
-    {{- range .Values.broker.clients -}}
-      {{- if and (kindIs "map" .) .certs -}}
-        {{- $hasPins = true -}}
+  {{- if .Values.broker.clientsJson -}}
+    {{- if contains "token_sha256" .Values.broker.clientsJson -}}
+      {{- fail "non-loopback broker clientsJson must not contain bearer tokens (token_sha256) (INV-7)" -}}
+    {{- end -}}
+    {{- if not (and (contains "certs" .Values.broker.clientsJson) (contains "sha256" .Values.broker.clientsJson)) -}}
+      {{- fail "non-loopback broker clientsJson requires certs with pinned fingerprints (INV-7)" -}}
+    {{- end -}}
+  {{- else if .Values.broker.clients -}}
+    {{- $hasPins := false -}}
+    {{- if kindIs "slice" .Values.broker.clients -}}
+      {{- range .Values.broker.clients -}}
+        {{- if and (kindIs "map" .) .token_sha256 -}}
+          {{- fail (printf "non-loopback broker client '%s' must not contain bearer token (token_sha256) (INV-7)" .id) -}}
+        {{- end -}}
+        {{- if and (kindIs "map" .) .certs -}}
+          {{- $hasPins = true -}}
+        {{- else -}}
+          {{- fail (printf "non-loopback broker client '%s' requires certs with pinned fingerprints (INV-7)" .id) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- else if kindIs "map" .Values.broker.clients -}}
+      {{- range $k, $v := .Values.broker.clients -}}
+        {{- if and (kindIs "map" $v) $v.token_sha256 -}}
+          {{- fail (printf "non-loopback broker client '%s' must not contain bearer token (token_sha256) (INV-7)" $k) -}}
+        {{- end -}}
+        {{- if and (kindIs "map" $v) $v.certs -}}
+          {{- $hasPins = true -}}
+        {{- else -}}
+          {{- fail (printf "non-loopback broker client '%s' requires certs with pinned fingerprints (INV-7)" $k) -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
-  {{- else if and (kindIs "map" .Values.broker.clients) .Values.broker.clients -}}
-    {{- range $k, $v := .Values.broker.clients -}}
-      {{- if and (kindIs "map" $v) $v.certs -}}
-        {{- $hasPins = true -}}
-      {{- end -}}
+    {{- if not $hasPins -}}
+      {{- fail "broker mTLS client certificate pins (broker.clients[].certs) are required for non-loopback broker (INV-7)" -}}
     {{- end -}}
-  {{- else if .Values.broker.clientsJson -}}
-    {{- if contains "sha256" .Values.broker.clientsJson -}}
-      {{- $hasPins = true -}}
-    {{- end -}}
-  {{- end -}}
-  {{- if not $hasPins -}}
+  {{- else -}}
     {{- fail "broker mTLS client certificate pins (broker.clients[].certs) are required for non-loopback broker (INV-7)" -}}
   {{- end -}}
 {{- end -}}
@@ -62,6 +82,10 @@ spec:
           image: "{{ .Values.image.repository }}@{{ $digest }}"
           command: ["sandyd"]
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: SANDY_SOCK
               value: "/run/sandyd/sandyd.sock"
             - name: SANDYD_BROKER_SOCK
@@ -69,9 +93,9 @@ spec:
             - name: SANDY_DB
               value: "/var/lib/sandyd/sandyd.db"
             - name: SANDY_MESH_LISTEN
-              value: "0.0.0.0:{{ .Values.sandyd.meshPort | default 7443 }}"
+              value: "$(POD_IP):{{ .Values.sandyd.meshPort | default 7443 }}"
             - name: SANDY_MESH_AGENT_LINK_LISTEN
-              value: "0.0.0.0:{{ .Values.sandyd.agentLinkPort | default 7444 }}"
+              value: "$(POD_IP):{{ .Values.sandyd.agentLinkPort | default 7444 }}"
             - name: SANDY_MESH_ALLOWLIST
               value: {{ .Values.sandyd.meshAllowlist | quote }}
             - name: SANDY_MESH_TLS_IDENTITY_DIR
