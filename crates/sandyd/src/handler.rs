@@ -189,7 +189,11 @@ fn submit_caps_refusal(submit: &SubmitRequest) -> Option<String> {
 /// that is not a single file name, a credential on a daemon with no credential
 /// support, or a `secrets` entry already using the name the minted token is
 /// staged under.
-fn credential_request_refusal(submit: &SubmitRequest, registry: &JobRegistry) -> Option<String> {
+fn credential_request_refusal(
+    submit: &SubmitRequest,
+    registry: &JobRegistry,
+    host_registry: &HostRegistry,
+) -> Option<String> {
     let Some(name) = &submit.credential else {
         return (!submit.cred_capabilities.is_empty()).then(|| {
             "cred_capabilities names capabilities but the Submit names no credential to mint them for".to_owned()
@@ -199,7 +203,7 @@ fn credential_request_refusal(submit: &SubmitRequest, registry: &JobRegistry) ->
     if let Err(e) = sandy::validate_trust_root_name(name) {
         return Some(format!("credential {name:?} is refused: {e}"));
     }
-    if registry.credentials().is_none() {
+    if registry.credentials().is_none() && !host_registry.any_broker_credential_mint() {
         return Some(format!(
             "this daemon has no credential support configured; the Submit naming credential {name:?} is refused"
         ));
@@ -725,7 +729,7 @@ pub async fn handle(
             }
             // #481: a credential request this daemon cannot honor is refused
             // before placement and before any mint.
-            if let Some(message) = credential_request_refusal(&submit, registry) {
+            if let Some(message) = credential_request_refusal(&submit, registry, host_registry) {
                 return Ok(ControlResponse {
                     request_id: request.request_id,
                     result: Some(control_response::Result::Error(ControlError { message })),
@@ -818,8 +822,17 @@ pub async fn handle(
                 secrets: submit.secrets.iter().any(|s| s.root.is_some()),
             };
             let dispatch_egress = to_dispatch_egress(submit.egress.as_ref());
-            // `secrets`, a `credential`, and `acp` bridge are files/sockets on this machine and need a host that shares
-            // the filesystem; `inputs` and `outputs` alone can also go to a host that declared `transfer` (#482, #807).
+            // Path needs excluding the credential itself (used when a host mints via broker_credential_mint):
+            let other_path_needs = if !submit.secrets.is_empty() || submit.acp {
+                crate::host_registry::PathNeeds::SharedFilesystem
+            } else if !submit.inputs.is_empty() || !submit.outputs.is_empty() {
+                crate::host_registry::PathNeeds::SharedFilesystemOrTransfer
+            } else {
+                crate::host_registry::PathNeeds::Anywhere
+            };
+            // `secrets`, a `credential` (on legacy single-host paths), and `acp` bridge are files/sockets on this
+            // machine and need a host that shares the filesystem; `inputs` and `outputs` alone can also go to a host
+            // that declared `transfer` (#482, #807).
             let path_needs = if !submit.secrets.is_empty() || submit.credential.is_some() || submit.acp {
                 crate::host_registry::PathNeeds::SharedFilesystem
             } else if !submit.inputs.is_empty() || !submit.outputs.is_empty() {
@@ -834,6 +847,33 @@ pub async fn handle(
             let (path_inputs, path_outputs, path_secrets) = to_dispatch_path_fields(&submit);
             let placeable = if forward_back_addr.is_none() {
                 false
+            } else if credential_request.is_some() {
+                // If a host declares broker_credential_mint, it can mint directly without requiring
+                // shares_submitter_filesystem (INV-5). Otherwise fall back to legacy shares_submitter_filesystem path
+                // if daemon has credentials configured (INV-6).
+                host_registry
+                    .pick_host_broker_mint(
+                        required_isolation_class.into(),
+                        required_sandbox_kind.into(),
+                        other_path_needs,
+                        egress_policy,
+                        wants_digests,
+                        submit.acp,
+                        rooted,
+                    )
+                    .is_some()
+                    || (registry.credentials().is_some()
+                        && host_registry
+                            .pick_host_egress(
+                                required_isolation_class.into(),
+                                required_sandbox_kind.into(),
+                                path_needs,
+                                egress_policy,
+                                wants_digests,
+                                submit.acp,
+                                rooted,
+                            )
+                            .is_some())
             } else {
                 host_registry
                     .pick_host_egress(
@@ -954,15 +994,43 @@ pub async fn handle(
             // `send_dispatch` call happens after, once the job is durably
             // recorded.
             let dispatch_plan = forward_back_addr.and_then(|forward_back| {
-                let candidate = host_registry.pick_host_egress(
-                    required_isolation_class.into(),
-                    required_sandbox_kind.into(),
-                    path_needs,
-                    egress_policy,
-                    wants_digests,
-                    submit.acp,
-                    rooted,
-                )?;
+                let (candidate, is_broker_mint) = if credential_request.is_some() {
+                    if let Some(cand) = host_registry.pick_host_broker_mint(
+                        required_isolation_class.into(),
+                        required_sandbox_kind.into(),
+                        other_path_needs,
+                        egress_policy,
+                        wants_digests,
+                        submit.acp,
+                        rooted,
+                    ) {
+                        (cand, true)
+                    } else if registry.credentials().is_some() {
+                        let cand = host_registry.pick_host_egress(
+                            required_isolation_class.into(),
+                            required_sandbox_kind.into(),
+                            path_needs,
+                            egress_policy,
+                            wants_digests,
+                            submit.acp,
+                            rooted,
+                        )?;
+                        (cand, false)
+                    } else {
+                        return None;
+                    }
+                } else {
+                    let cand = host_registry.pick_host_egress(
+                        required_isolation_class.into(),
+                        required_sandbox_kind.into(),
+                        path_needs,
+                        egress_policy,
+                        wants_digests,
+                        submit.acp,
+                        rooted,
+                    )?;
+                    (cand, false)
+                };
                 // The data link exists only for a host that declared `transfer`
                 // and a job that names inputs or outputs (#482 decision 22): an
                 // executor that dials on a non-empty token would otherwise
@@ -1015,6 +1083,18 @@ pub async fn handle(
                                 })
                                 .collect(),
                         });
+                        let credential_spec = if is_broker_mint {
+                            submit
+                                .credential
+                                .as_ref()
+                                .map(|target| sandy_executor_proto::CredentialSpec {
+                                    target: target.clone(),
+                                    capabilities: submit.cred_capabilities.clone(),
+                                    repos: Vec::new(),
+                                })
+                        } else {
+                            None
+                        };
                         let dispatch = Dispatch {
                             digests: wants_digests,
                             job_id: job_id.clone(),
@@ -1045,8 +1125,9 @@ pub async fn handle(
                             egress: dispatch_egress.clone(),
                             acp: submit.acp,
                             acp_socket: None,
+                            credential_spec,
                         };
-                        Some((candidate.host_id, candidate.registration, dispatch))
+                        Some((candidate.host_id, candidate.registration, dispatch, is_broker_mint))
                     }
                     Err(e) => {
                         // The OS RNG is unavailable — vanishingly rare.
@@ -1108,8 +1189,11 @@ pub async fn handle(
             // token. The bracket revokes on drop, so any early return below
             // before `adopt` still cannot leak the token.
             let mut dispatch_plan = dispatch_plan;
+            let is_broker_mint = dispatch_plan
+                .as_ref()
+                .is_some_and(|(_, _, _, broker_mint)| *broker_mint);
             let job_credential = match (&credential_request, registry.credentials()) {
-                (Some((name, capabilities)), Some(credentials)) => {
+                (Some((name, capabilities)), Some(credentials)) if !is_broker_mint => {
                     let (credentials, name_for_mint, capabilities) =
                         (Arc::clone(credentials), name.clone(), capabilities.clone());
                     match tokio::task::spawn_blocking(move || credentials.mint(&name_for_mint, &capabilities)).await? {
@@ -1130,7 +1214,7 @@ pub async fn handle(
                 }
                 _ => None,
             };
-            if let (Some(bracket), Some((_, _, dispatch))) = (&job_credential, dispatch_plan.as_mut()) {
+            if let (Some(bracket), Some((_, _, dispatch, _))) = (&job_credential, dispatch_plan.as_mut()) {
                 // The path only: the token stays in the file (decision 37).
                 if let sandy::SecretSource::File(path) = bracket.secret_ref().source {
                     dispatch.secrets.push(sandy_executor_proto::SecretRef {
@@ -1144,7 +1228,7 @@ pub async fn handle(
             let (acp_socket, acp_guard) = if submit.acp {
                 let (sock, dir) = allocate_acp_socket(&job_id)?;
                 let sock_str = sock.display().to_string();
-                if let Some((_, _, ref mut dispatch)) = dispatch_plan {
+                if let Some((_, _, ref mut dispatch, _)) = dispatch_plan {
                     dispatch.acp_socket = Some(sock_str.clone());
                 }
                 (Some(sock_str), Some(AcpDirGuard::new(dir)))
@@ -1185,7 +1269,7 @@ pub async fn handle(
             // releases it.
             // Whether this job's archive needs redacting is decided now, not when the
             // archive arrives: it can arrive after a terminal path released the credential.
-            let credentialed = job_credential.is_some();
+            let credentialed = job_credential.is_some() || (is_broker_mint && credential_request.is_some());
             if let (Some(bracket), Some(credentials), Some((trust_root, _))) =
                 (job_credential, registry.credentials(), &credential_request)
             {
@@ -1230,7 +1314,7 @@ pub async fn handle(
 
             registry.insert(job_id.clone(), job_channel);
 
-            if let Some((host_id, registration, dispatch)) = dispatch_plan {
+            if let Some((host_id, registration, dispatch, _)) = dispatch_plan {
                 // Best-effort: the job is already durably submitted above,
                 // so a failed dispatch (e.g. the host disconnected between
                 // being picked and this send — a narrow TOCTOU) leaves it
@@ -3404,6 +3488,7 @@ mod tests {
             transfer: false,
             egress_proxy: false,
             acp_bridge: false,
+            broker_credential_mint: false,
         }
     }
 
@@ -4902,6 +4987,7 @@ mod tests {
             transfer: false,
             egress_proxy: false,
             acp_bridge: false,
+            broker_credential_mint: false,
         };
         let mut dispatch_rx = register_test_host(&host_registry, "remote-host", peer_ip, untrusted_only);
 
@@ -5113,6 +5199,7 @@ mod tests {
             transfer: false,
             egress_proxy: false,
             acp_bridge: false,
+            broker_credential_mint: false,
         }
     }
 
@@ -5486,6 +5573,7 @@ mod tests {
             transfer: false,
             egress_proxy: false,
             acp_bridge: false,
+            broker_credential_mint: false,
         }
     }
 

@@ -347,6 +347,7 @@ async fn build(
                     transfer: opts.path_host,
                     egress_proxy: false,
                     acp_bridge: false,
+                    broker_credential_mint: false,
                 },
             )
             .map_err(|e| anyhow::anyhow!("register the stand-in host: {e:?}"))?

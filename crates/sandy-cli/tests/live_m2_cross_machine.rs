@@ -285,6 +285,7 @@ fn trusted_process_capabilities() -> Capabilities {
         egress_proxy: false,
         path_root: false,
         acp_bridge: false,
+        broker_credential_mint: false,
     }
 }
 

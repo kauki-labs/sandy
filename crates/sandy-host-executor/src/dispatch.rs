@@ -29,9 +29,12 @@
 //! [`check_isolation_class`]'s re-probe — never trust the orchestrator's
 //! placement decision, or this host's own earlier `Register`, alone).
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
-use sandy::admits_untrusted;
+use sandy::{
+    BrokerConfig, BrokerCredentialProvider, CredentialBracket, DirFingerprint, StagingTarget, admits_untrusted,
+    bare_repo,
+};
 use sandy_api::{
     agent::{AgentLaunch, OnLink},
     backend::{
@@ -180,6 +183,24 @@ pub enum DispatchError {
     /// An ACP socket parent directory is invalid: not owned by this user, mode not 0700, or a symlink.
     #[error("ACP socket directory is invalid: {0}")]
     AcpSocketDirInvalid(String),
+    /// A credential was requested in `dispatch.credential_spec`, but this executor
+    /// has no valid credential broker configured (`SANDY_CRED_BROKER_URL` / companion vars).
+    #[error("credential broker is not available on this host: {0}")]
+    CredentialBrokerUnavailable(String),
+    /// A requested capability in `credential_spec.capabilities` is not recognized.
+    #[error("invalid credential capability {0:?}")]
+    CredentialCapabilityInvalid(String),
+    /// The requested repos exceeded the executor's configured repo ceiling (`SANDY_CRED_REPOS`).
+    #[error("requested repos {requested:?} exceed host ceiling {allowed:?}")]
+    CredentialCeilingExceeded {
+        /// Repositories that were requested but not in allowlist.
+        requested: Vec<String>,
+        /// Repositories allowed by the host ceiling.
+        allowed: Vec<String>,
+    },
+    /// Minting or staging the credential via the credential broker failed.
+    #[error("minting credential: {0}")]
+    CredentialMint(String),
 }
 
 /// The allow-list a dispatch's egress policy names (A1, #483): `None` for no policy, `Some` (an empty list included)
@@ -230,6 +251,139 @@ fn allow_list_from_policy(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(sandy_api::egress::AllowList { rules }))
+}
+
+/// Parse a string capability (`read-code`, `write-code`, `read-pr`, `write-pr`) into [`sandy::Capability`].
+fn parse_capability(s: &str) -> Result<sandy::Capability, DispatchError> {
+    match s {
+        "read-code" => Ok(sandy::Capability::ReadCode),
+        "write-code" => Ok(sandy::Capability::WriteCode),
+        "read-pr" => Ok(sandy::Capability::ReadPr),
+        "write-pr" => Ok(sandy::Capability::WritePr),
+        other => Err(DispatchError::CredentialCapabilityInvalid(other.to_string())),
+    }
+}
+
+fn repo_matches_ceiling(req: &str, allowed: &str) -> bool {
+    let req_bare = bare_repo(req);
+    let allowed_bare = bare_repo(allowed);
+
+    if !req_bare.eq_ignore_ascii_case(&allowed_bare) {
+        return false;
+    }
+
+    let req_org = req.rsplit_once('/').map(|(org, _)| org);
+    let allowed_org = allowed.rsplit_once('/').map(|(org, _)| org);
+
+    match (req_org, allowed_org) {
+        (Some(ro), Some(ao)) => ro.eq_ignore_ascii_case(ao),
+        _ => true,
+    }
+}
+
+/// Validate that every requested repo in `spec.repos` is permitted by `allowed_repos` (INV-5 ceiling check).
+fn check_credential_ceiling(
+    spec: &sandy_executor_proto::CredentialSpec,
+    allowed_repos: &[String],
+) -> Result<(), DispatchError> {
+    if allowed_repos.is_empty() || spec.repos.is_empty() {
+        return Ok(());
+    }
+    let mut disallowed = Vec::new();
+    for req in &spec.repos {
+        if !allowed_repos.iter().any(|allowed| repo_matches_ceiling(req, allowed)) {
+            disallowed.push(req.clone());
+        }
+    }
+    if !disallowed.is_empty() {
+        return Err(DispatchError::CredentialCeilingExceeded {
+            requested: disallowed,
+            allowed: allowed_repos.to_vec(),
+        });
+    }
+    Ok(())
+}
+
+/// Mint a scoped credential using the executor host's own SPIFFE cert and stage it into a private 0700 dir.
+pub fn mint_executor_credential_from(
+    spec: &sandy_executor_proto::CredentialSpec,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<CredentialBracket, DispatchError> {
+    let capabilities = if spec.capabilities.is_empty() {
+        vec![sandy::Capability::ReadCode]
+    } else {
+        spec.capabilities
+            .iter()
+            .map(|c| parse_capability(c))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let config = BrokerConfig::from_get(get)
+        .map_err(DispatchError::CredentialBrokerUnavailable)?
+        .ok_or_else(|| {
+            DispatchError::CredentialBrokerUnavailable(
+                "no credential broker configured on this host (SANDY_CRED_BROKER_URL unset)".to_string(),
+            )
+        })?;
+
+    check_credential_ceiling(spec, &config.targets)?;
+
+    let effective_repos = if spec.repos.is_empty() {
+        config.targets.clone()
+    } else {
+        spec.repos.clone()
+    };
+
+    let scope = sandy::Scope {
+        targets: effective_repos.into_iter().map(sandy::Target).collect(),
+        capabilities,
+    };
+
+    let provider: Arc<dyn sandy::CredentialProvider + Send + Sync> = Arc::new(
+        BrokerCredentialProvider::new(
+            &config.url,
+            if spec.target.is_empty() {
+                &config.target
+            } else {
+                &spec.target
+            },
+            &config.cert_path,
+            &config.key_path,
+            config.ca_path.as_deref(),
+        )
+        .map_err(|e| DispatchError::CredentialBrokerUnavailable(e.to_string()))?,
+    );
+
+    let staging_dir = sandy_fsutil::private_staging_dir("cred")
+        .map_err(|e| DispatchError::CredentialMint(format!("create private staging dir: {e}")))?;
+    let (dev, ino) = staging_dir
+        .dev_ino()
+        .map_err(|e| DispatchError::CredentialMint(format!("fingerprint staging dir: {e}")))?;
+    let staging_path = staging_dir.path().to_path_buf();
+    drop(staging_dir);
+
+    let target = StagingTarget {
+        dir: staging_path.clone(),
+        fingerprint: DirFingerprint { dev, ino },
+        secret_name: "GITHUB_TOKEN".to_string(),
+        remove_dir_on_revoke: true,
+    };
+
+    let bracket =
+        CredentialBracket::mint_and_stage(provider, &scope, target, sandy::MAX_TTL_SECS, Duration::from_secs(10))
+            .map_err(|e| {
+                let _ = std::fs::remove_dir(&staging_path);
+                DispatchError::CredentialMint(e.to_string())
+            })?;
+
+    Ok(bracket)
+}
+
+/// Mint a scoped credential using environment variables (`SANDY_CRED_*`).
+pub fn mint_executor_credential(
+    spec: &sandy_executor_proto::CredentialSpec,
+) -> Result<CredentialBracket, DispatchError> {
+    mint_executor_credential_from(spec, |k| std::env::var(k).ok())
 }
 
 /// Whether `err`'s anyhow chain carries an [`std::io::Error`] of kind
@@ -934,6 +1088,12 @@ pub fn handle_dispatch(
         );
     });
 
+    let credential_bracket = if let Some(spec) = dispatch.credential_spec.as_ref() {
+        Some(mint_executor_credential(spec)?)
+    } else {
+        None
+    };
+
     // Path fields (#496, sandyd.md decision 21): the orchestrator only ever
     // forwards these non-empty when it placed this job on a host that
     // declared `shares_submitter_filesystem` — this host IS that host, so
@@ -943,7 +1103,10 @@ pub fn handle_dispatch(
     // precisely when a secret was actually forwarded, never unconditionally.
     let path_inputs = to_run_inputs(&dispatch.inputs);
     let path_outputs = to_run_outputs(&dispatch.outputs);
-    let path_secrets = to_run_secrets(&dispatch.secrets);
+    let mut path_secrets = to_run_secrets(&dispatch.secrets);
+    if let Some(bracket) = &credential_bracket {
+        path_secrets.push(bracket.secret_ref());
+    }
     let grants = Grants {
         secrets: !path_secrets.is_empty(),
         agent: true,
@@ -999,6 +1162,9 @@ pub fn handle_dispatch(
                 control: &control,
             };
             let outcome = backend.run(&spec)?;
+            if let Some(bracket) = &credential_bracket {
+                let _ = bracket.revoke();
+            }
             Ok(dispatched(outcome, staged, staging, &data_link_rt, &control, None))
         }
         // Defense in depth (#332, mirroring `check_isolation_class`'s own
@@ -1116,6 +1282,9 @@ pub fn handle_dispatch(
             // template) must outlive `backend.run`'s own read of `template`
             // — held in scope here, across the call, not dropped before it.
             let run = backend.run(&spec);
+            if let Some(bracket) = &credential_bracket {
+                let _ = bracket.revoke();
+            }
             // A run that carried a policy reports what became of its boundary, read from the same facts the direct
             // path's receipt reads (A2b of #483). A run that failed to start returns the error and no report.
             let egress = allow.is_some().then(|| egress_report(&run));
@@ -1168,6 +1337,105 @@ mod tests {
         assert!(!failed.timed_out);
         assert_ne!(failed.transport_error, cancelled.transport_error);
         Ok(())
+    }
+
+    #[test]
+    fn broker_unavailable_fails_closed_when_credential_spec_present() {
+        let env: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        let spec = sandy_executor_proto::CredentialSpec {
+            target: "github".to_owned(),
+            capabilities: vec!["read-code".to_owned()],
+            repos: vec!["kauki-labs/sandy".to_owned()],
+        };
+        let err = mint_executor_credential_from(&spec, |k| env.get(k).cloned())
+            .expect_err("must fail when broker is unconfigured");
+        match err {
+            DispatchError::CredentialBrokerUnavailable(_) => {}
+            other => panic!("expected CredentialBrokerUnavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn credential_ceiling_exceeded_rejected_before_broker_call() {
+        let env = std::collections::BTreeMap::from([
+            ("SANDY_CRED_BROKER_URL".to_owned(), "https://127.0.0.1:8443".to_owned()),
+            ("SANDY_CRED_CERT".to_owned(), "/tmp/cert.pem".to_owned()),
+            ("SANDY_CRED_KEY".to_owned(), "/tmp/key.pem".to_owned()),
+            (
+                "SANDY_CRED_REPOS".to_owned(),
+                "kauki-labs/sandy,kauki.xyz/infra".to_owned(),
+            ),
+        ]);
+        let spec = sandy_executor_proto::CredentialSpec {
+            target: "github".to_owned(),
+            capabilities: vec!["read-code".to_owned()],
+            repos: vec!["kauki-labs/sandy".to_owned(), "evil-org/secret-repo".to_owned()],
+        };
+        let err = mint_executor_credential_from(&spec, |k| env.get(k).cloned()).expect_err("must fail ceiling check");
+        match err {
+            DispatchError::CredentialCeilingExceeded { requested, allowed: _ } => {
+                assert_eq!(requested, vec!["evil-org/secret-repo".to_owned()]);
+            }
+            other => panic!("expected CredentialCeilingExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn credential_ceiling_permits_allowlisted_and_bare_names() {
+        let allowlist = vec!["kauki-labs/sandy".to_owned(), "infra".to_owned()];
+        let check = |repos: &[&str]| {
+            let spec = sandy_executor_proto::CredentialSpec {
+                target: "github".to_owned(),
+                capabilities: vec!["read-code".to_owned()],
+                repos: repos.iter().map(|s| (*s).to_owned()).collect(),
+            };
+            check_credential_ceiling(&spec, &allowlist)
+        };
+        assert!(check(&["kauki-labs/sandy", "infra"]).is_ok());
+        assert!(check(&["sandy"]).is_ok());
+        assert!(check(&["kauki.xyz/infra"]).is_ok());
+        assert!(check(&["other"]).is_err());
+        assert!(check(&["evil-org/sandy"]).is_err());
+    }
+
+    #[test]
+    fn credential_ceiling_rejects_mismatched_org_with_same_repo_name() {
+        let spec = sandy_executor_proto::CredentialSpec {
+            target: "github".to_owned(),
+            capabilities: vec!["read-code".to_owned()],
+            repos: vec!["evil-org/sandy".to_owned()],
+        };
+        let allowed = vec!["kauki-labs/sandy".to_owned()];
+        let err = check_credential_ceiling(&spec, &allowed).expect_err("mismatched org must be rejected");
+        match err {
+            DispatchError::CredentialCeilingExceeded { requested, allowed } => {
+                assert_eq!(requested, vec!["evil-org/sandy".to_owned()]);
+                assert_eq!(allowed, vec!["kauki-labs/sandy".to_owned()]);
+            }
+            other => panic!("expected CredentialCeilingExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_credential_capability_rejected_fail_closed() {
+        let env = std::collections::BTreeMap::from([
+            ("SANDY_CRED_BROKER_URL".to_owned(), "https://127.0.0.1:8443".to_owned()),
+            ("SANDY_CRED_CERT".to_owned(), "/tmp/cert.pem".to_owned()),
+            ("SANDY_CRED_KEY".to_owned(), "/tmp/key.pem".to_owned()),
+        ]);
+        let spec = sandy_executor_proto::CredentialSpec {
+            target: "github".to_owned(),
+            capabilities: vec!["admin-all-orgs".to_owned()],
+            repos: vec!["kauki-labs/sandy".to_owned()],
+        };
+        let err =
+            mint_executor_credential_from(&spec, |k| env.get(k).cloned()).expect_err("must reject invalid capability");
+        match err {
+            DispatchError::CredentialCapabilityInvalid(cap) => {
+                assert_eq!(cap, "admin-all-orgs");
+            }
+            other => panic!("expected CredentialCapabilityInvalid, got {other:?}"),
+        }
     }
     use anyhow::Context;
 
@@ -1672,6 +1940,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         // A plain reaper (no bus/mount isolation): the exact host state this
         // gate exists to refuse an untrusted job on.
@@ -1725,6 +1994,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -1771,6 +2041,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         })
     }
 
@@ -2240,6 +2511,7 @@ mod tests {
             job_id: "test-staging-cleanup".to_string(),
             acp: true,
             acp_socket: None,
+            credential_spec: None,
             ..Default::default()
         };
         let (sock_path, guard) = setup_acp_socket(&dispatch)?;
@@ -2302,6 +2574,7 @@ mod tests {
                 job_id: bad_id.to_string(),
                 acp: true,
                 acp_socket: None,
+                credential_spec: None,
                 ..Default::default()
             };
             let err = setup_acp_socket_in(&dispatch, base.clone())
@@ -2316,6 +2589,7 @@ mod tests {
             job_id: "valid_job-123".to_string(),
             acp: true,
             acp_socket: None,
+            credential_spec: None,
             ..Default::default()
         };
         let (sock, guard) = setup_acp_socket_in(&valid_dispatch, base)?;
@@ -2333,6 +2607,7 @@ mod tests {
             job_id: "test-relative-base".to_string(),
             acp: true,
             acp_socket: None,
+            credential_spec: None,
             ..Default::default()
         };
         let err = setup_acp_socket_in(&dispatch, Some(PathBuf::from("relative/path")))
@@ -2419,6 +2694,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2467,6 +2743,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2527,6 +2804,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2571,6 +2849,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2617,6 +2896,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2675,6 +2955,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2711,6 +2992,102 @@ mod tests {
                 "the presented token's raw bytes leaked into the error: {rendered}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handle_dispatch_refuses_when_credential_spec_present_but_broker_unavailable() -> anyhow::Result<()> {
+        let dispatch = sandy_executor_proto::Dispatch {
+            digests: false,
+            job_id: "job-1".to_string(),
+            manifest: serde_json::to_vec(&["echo"]).context("encoding manifest")?,
+            manifest_encoding: MANIFEST_ENCODING_ARGV_V1.to_string(),
+            backend: sandy_executor_proto::SandboxKind::Process.into(),
+            link_token: vec![0u8; REMOTE_LINK_TOKEN_LEN],
+            forward_back: "127.0.0.1:9000".to_string(),
+            required_isolation_class: IsolationClass::Trusted.into(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            secrets: Vec::new(),
+            data_link_token: Vec::new(),
+            egress: None,
+            acp: false,
+            acp_socket: None,
+            credential_spec: Some(sandy_executor_proto::CredentialSpec {
+                target: "api.github.com".to_string(),
+                capabilities: vec!["read-code".to_string()],
+                repos: Vec::new(),
+            }),
+        };
+        let containment = Box::new(sandy_test_support::FakeContainment::available());
+        let rt = tokio::runtime::Handle::current();
+
+        let err = handle_dispatch(
+            &dispatch,
+            containment,
+            PathBuf::from("/nonexistent/sandy-agent"),
+            rt,
+            false,
+            sandy_api::backend::RunControl::with_timeout_secs(60),
+            test_mesh_tls_config(),
+        )
+        .expect_err("handle_dispatch must fail closed when broker is not configured");
+
+        assert!(
+            matches!(
+                err,
+                HandleDispatchError::Dispatch(DispatchError::CredentialBrokerUnavailable(_))
+            ),
+            "expected CredentialBrokerUnavailable, got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handle_dispatch_refuses_invalid_credential_capability() -> anyhow::Result<()> {
+        let dispatch = sandy_executor_proto::Dispatch {
+            digests: false,
+            job_id: "job-1".to_string(),
+            manifest: serde_json::to_vec(&["echo"]).context("encoding manifest")?,
+            manifest_encoding: MANIFEST_ENCODING_ARGV_V1.to_string(),
+            backend: sandy_executor_proto::SandboxKind::Process.into(),
+            link_token: vec![0u8; REMOTE_LINK_TOKEN_LEN],
+            forward_back: "127.0.0.1:9000".to_string(),
+            required_isolation_class: IsolationClass::Trusted.into(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            secrets: Vec::new(),
+            data_link_token: Vec::new(),
+            egress: None,
+            acp: false,
+            acp_socket: None,
+            credential_spec: Some(sandy_executor_proto::CredentialSpec {
+                target: "api.github.com".to_string(),
+                capabilities: vec!["admin-delete-all".to_string()],
+                repos: Vec::new(),
+            }),
+        };
+        let containment = Box::new(sandy_test_support::FakeContainment::available());
+        let rt = tokio::runtime::Handle::current();
+
+        let err = handle_dispatch(
+            &dispatch,
+            containment,
+            PathBuf::from("/nonexistent/sandy-agent"),
+            rt,
+            false,
+            sandy_api::backend::RunControl::with_timeout_secs(60),
+            test_mesh_tls_config(),
+        )
+        .expect_err("handle_dispatch must fail closed on invalid capability");
+
+        assert!(
+            matches!(
+                err,
+                HandleDispatchError::Dispatch(DispatchError::CredentialCapabilityInvalid(_))
+            ),
+            "expected CredentialCapabilityInvalid, got {err:?}"
+        );
         Ok(())
     }
 }

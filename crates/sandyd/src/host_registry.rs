@@ -547,6 +547,69 @@ impl HostRegistry {
             })
     }
 
+    /// Whether at least one currently registered host declares `broker_credential_mint`.
+    #[must_use]
+    pub fn any_broker_credential_mint(&self) -> bool {
+        let hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        hosts.values().any(|h| h.capabilities.broker_credential_mint)
+    }
+
+    /// Pick a registered host that declares `broker_credential_mint` and satisfies the isolation, sandbox,
+    /// and other path constraints (without requiring `shares_submitter_filesystem` for the credential itself).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_host_broker_mint(
+        &self,
+        required_isolation_class: i32,
+        required_sandbox_kind: i32,
+        needs: PathNeeds,
+        require_egress_proxy: bool,
+        require_digests: bool,
+        require_acp: bool,
+        rooted: RootedPaths,
+    ) -> Option<PlacementCandidate> {
+        if required_isolation_class == i32::from(IsolationClass::Unspecified) {
+            return None;
+        }
+        if required_sandbox_kind == i32::from(SandboxKind::Unspecified) {
+            return None;
+        }
+        let hosts = self.hosts.lock().unwrap_or_else(PoisonError::into_inner);
+        hosts
+            .iter()
+            .find(|(_, host)| {
+                host.capabilities.broker_credential_mint
+                    && host
+                        .capabilities
+                        .supported_isolation_classes
+                        .contains(&required_isolation_class)
+                    && host
+                        .capabilities
+                        .supported_sandbox_kinds
+                        .contains(&required_sandbox_kind)
+                    && (!require_egress_proxy || host.capabilities.egress_proxy)
+                    && (!require_digests || host.capabilities.digests)
+                    && (!require_acp || host.capabilities.acp_bridge)
+                    && match needs {
+                        PathNeeds::Anywhere => true,
+                        PathNeeds::SharedFilesystem => {
+                            host.capabilities.shares_submitter_filesystem && honours_roots(&host.capabilities, rooted)
+                        }
+                        PathNeeds::SharedFilesystemOrTransfer => {
+                            host.capabilities.transfer
+                                || (host.capabilities.shares_submitter_filesystem
+                                    && honours_roots(&host.capabilities, rooted))
+                        }
+                    }
+            })
+            .map(|(host_id, host)| PlacementCandidate {
+                host_id: host_id.clone(),
+                registration: host.registration,
+                peer_ip: host.peer_ip,
+                capabilities: host.capabilities.clone(),
+            })
+    }
+
     /// Queue `dispatch` for delivery to `host_id`'s connection task, after
     /// checking the fail-closed isolation-class gate (#269): `host_id` must
     /// have declared `dispatch.required_isolation_class` among its
@@ -727,6 +790,7 @@ mod tests {
             transfer: false,
             egress_proxy: false,
             acp_bridge: false,
+            broker_credential_mint: false,
         }
     }
 
@@ -742,6 +806,7 @@ mod tests {
             transfer: false,
             egress_proxy: false,
             acp_bridge: false,
+            broker_credential_mint: false,
         }
     }
 
@@ -771,6 +836,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         }
     }
 
