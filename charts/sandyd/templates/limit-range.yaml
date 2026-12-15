@@ -1,0 +1,31 @@
+{{- if .Values.limitRange.enabled }}
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: {{ .Values.limitRange.name | default "default-limits" }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sandyd.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  limits:
+    {{- toYaml .Values.limitRange.limits | nindent 4 }}
+{{- end }}
+{{- if and .Values.limitRange.enabled .Values.resourceQuota.enabled }}
+---
+{{- end }}
+{{- if .Values.resourceQuota.enabled }}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ .Values.resourceQuota.name | default "namespace-quota" }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sandyd.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  hard:
+    {{- toYaml .Values.resourceQuota.hard | nindent 4 }}
+{{- end }}

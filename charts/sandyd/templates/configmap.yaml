@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sandyd.fullname" . }}-broker-clients
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sandyd.labels" . | nindent 4 }}
+data:
+  clients.json: |
+    {{- if .Values.broker.clientsJson }}
+    {{- .Values.broker.clientsJson | nindent 4 }}
+    {{- else if .Values.broker.clients }}
+    {{- toJson .Values.broker.clients | nindent 4 }}
+    {{- else }}
+    []
+    {{- end }}

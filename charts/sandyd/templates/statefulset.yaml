@@ -1,0 +1,185 @@
+{{- $digest := required "image.digest (sha256:...) is required" .Values.image.digest -}}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $digest) -}}
+{{- fail "image.digest must match ^sha256:[0-9a-f]{64}$" -}}
+{{- end -}}
+{{- if not .Values.sandyd.meshAllowlist -}}
+{{- fail "sandyd.meshAllowlist is required and must not be empty (INV-7)" -}}
+{{- end -}}
+{{- $isLoopback := or (hasPrefix "127." .Values.broker.listen) (hasPrefix "localhost:" .Values.broker.listen) (hasPrefix "[::1]" .Values.broker.listen) (hasPrefix "::1" .Values.broker.listen) -}}
+{{- if not $isLoopback -}}
+  {{- if not (and .Values.broker.tls .Values.broker.tls.enabled) -}}
+    {{- fail "broker.tls.enabled must be true for non-loopback broker.listen (INV-7)" -}}
+  {{- end -}}
+  {{- if .Values.broker.clientsJson -}}
+    {{- if contains "token_sha256" .Values.broker.clientsJson -}}
+      {{- fail "non-loopback broker clientsJson must not contain bearer tokens (token_sha256) (INV-7)" -}}
+    {{- end -}}
+    {{- if not (and (contains "certs" .Values.broker.clientsJson) (contains "sha256" .Values.broker.clientsJson)) -}}
+      {{- fail "non-loopback broker clientsJson requires certs with pinned fingerprints (INV-7)" -}}
+    {{- end -}}
+  {{- else if .Values.broker.clients -}}
+    {{- $hasPins := false -}}
+    {{- if kindIs "slice" .Values.broker.clients -}}
+      {{- range .Values.broker.clients -}}
+        {{- if and (kindIs "map" .) .token_sha256 -}}
+          {{- fail (printf "non-loopback broker client '%s' must not contain bearer token (token_sha256) (INV-7)" .id) -}}
+        {{- end -}}
+        {{- if and (kindIs "map" .) .certs -}}
+          {{- $hasPins = true -}}
+        {{- else -}}
+          {{- fail (printf "non-loopback broker client '%s' requires certs with pinned fingerprints (INV-7)" .id) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- else if kindIs "map" .Values.broker.clients -}}
+      {{- range $k, $v := .Values.broker.clients -}}
+        {{- if and (kindIs "map" $v) $v.token_sha256 -}}
+          {{- fail (printf "non-loopback broker client '%s' must not contain bearer token (token_sha256) (INV-7)" $k) -}}
+        {{- end -}}
+        {{- if and (kindIs "map" $v) $v.certs -}}
+          {{- $hasPins = true -}}
+        {{- else -}}
+          {{- fail (printf "non-loopback broker client '%s' requires certs with pinned fingerprints (INV-7)" $k) -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if not $hasPins -}}
+      {{- fail "broker mTLS client certificate pins (broker.clients[].certs) are required for non-loopback broker (INV-7)" -}}
+    {{- end -}}
+  {{- else -}}
+    {{- fail "broker mTLS client certificate pins (broker.clients[].certs) are required for non-loopback broker (INV-7)" -}}
+  {{- end -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "sandyd.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sandyd.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "sandyd.fullname" . }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "sandyd.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "sandyd.selectorLabels" . | nindent 8 }}
+    spec:
+      enableServiceLinks: false
+      serviceAccountName: {{ include "sandyd.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandyd
+          image: "{{ .Values.image.repository }}@{{ $digest }}"
+          command: ["sandyd"]
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: SANDY_SOCK
+              value: "/run/sandyd/sandyd.sock"
+            - name: SANDYD_BROKER_SOCK
+              value: "/run/sandyd/broker.sock"
+            - name: SANDY_DB
+              value: "/var/lib/sandyd/sandyd.db"
+            - name: SANDY_MESH_LISTEN
+              value: "$(POD_IP):{{ .Values.sandyd.meshPort | default 7443 }}"
+            - name: SANDY_MESH_AGENT_LINK_LISTEN
+              value: "$(POD_IP):{{ .Values.sandyd.agentLinkPort | default 7444 }}"
+            - name: SANDY_MESH_ALLOWLIST
+              value: {{ .Values.sandyd.meshAllowlist | quote }}
+            - name: SANDY_MESH_TLS_IDENTITY_DIR
+              value: "/var/lib/sandyd/mesh-tls"
+            - name: TMPDIR
+              value: "/tmp"
+          ports:
+            - name: mesh
+              containerPort: {{ .Values.sandyd.meshPort | default 7443 }}
+            - name: agent-link
+              containerPort: {{ .Values.sandyd.agentLinkPort | default 7444 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.sandyd.resources | nindent 12 }}
+          volumeMounts:
+            - name: run-sandyd
+              mountPath: /run/sandyd
+            - name: data
+              mountPath: /var/lib/sandyd
+            - name: tmp
+              mountPath: /tmp
+        - name: sandy-broker
+          image: "{{ .Values.image.repository }}@{{ $digest }}"
+          command: ["sandy-broker"]
+          args:
+            - "--control-socket=/run/sandyd/broker.sock"
+            - "--state-dir=/var/lib/sandyd/broker-state"
+            - "--bind={{ .Values.broker.listen }}"
+            - "--clients-file=/etc/sandy-broker/clients.json"
+            {{- if and .Values.broker.tls .Values.broker.tls.enabled }}
+            - "--tls-identity-dir={{ .Values.broker.tls.identityDir | default "/var/lib/sandyd/broker-tls" }}"
+            {{- end }}
+          {{- if .Values.broker.outputRetentionSecs }}
+          env:
+            - name: SANDY_BROKER_OUTPUT_RETENTION_SECS
+              value: {{ .Values.broker.outputRetentionSecs | quote }}
+            - name: TMPDIR
+              value: "/tmp"
+          {{- else }}
+          env:
+            - name: TMPDIR
+              value: "/tmp"
+          {{- end }}
+          ports:
+            - name: broker-https
+              containerPort: {{ .Values.broker.port | default 8443 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.broker.resources | nindent 12 }}
+          volumeMounts:
+            - name: run-sandyd
+              mountPath: /run/sandyd
+            - name: data
+              mountPath: /var/lib/sandyd
+            - name: broker-config
+              mountPath: /etc/sandy-broker
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: run-sandyd
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: broker-config
+          configMap:
+            name: {{ include "sandyd.fullname" . }}-broker-clients
+            defaultMode: 0400
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: {{ .Values.persistence.storageClass | default "zfs-local" | quote }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | default "2Gi" | quote }}
