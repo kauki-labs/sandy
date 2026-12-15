@@ -1,0 +1,6 @@
+apiVersion: v2
+name: sandyd
+description: Helm chart for sandyd control plane and sandy-broker API sidecar
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

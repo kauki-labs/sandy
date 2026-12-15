@@ -1,0 +1,67 @@
+# Default values for sandyd.
+image:
+  repository: registry.apps.int.kauki.xyz/sandyd
+  # digest must be an immutable @sha256:... reference. Mutable tags are forbidden (INV-4).
+  digest: ""
+service:
+  loadBalancerIP: "192.168.1.248"
+sandyd:
+  meshPort: 7443
+  agentLinkPort: 7444
+  # SANDY_MESH_ALLOWLIST: comma-separated hex fingerprints of authorized mesh host-executors
+  meshAllowlist: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+broker:
+  listen: "0.0.0.0:8443"
+  port: 8443
+  outputRetentionSecs: 3600
+  tls:
+    enabled: true
+    identityDir: "/var/lib/sandyd/broker-tls"
+  # List of allowed clients with pinned certificate fingerprints (INV-7)
+  clients:
+    - id: "xmpp-agent"
+      certs:
+        - sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      max_isolation_class: "microvm"
+      roots: []
+  # Alternatively, provide raw clients JSON string:
+  # clientsJson: ""
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+persistence:
+  storageClass: "zfs-local"
+  size: "2Gi"
+limitRange:
+  enabled: true
+  name: default-limits
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 25m
+        memory: 32Mi
+      default:
+        memory: 128Mi
+      max:
+        memory: 512Mi
+resourceQuota:
+  enabled: true
+  name: namespace-quota
+  hard:
+    requests.memory: 512Mi
+    limits.memory: 1Gi
+    pods: "3"
+serviceAccount:
+  create: true
+  name: "sandyd"
+nameOverride: ""
+fullnameOverride: "sandyd"
