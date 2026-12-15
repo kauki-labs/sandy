@@ -221,6 +221,7 @@ fn spawn_mesh_daemon(tmp: &std::path::Path, register_host: bool) -> anyhow::Resu
                         transfer: false,
                         egress_proxy: false,
                         acp_bridge: false,
+                        broker_credential_mint: false,
                     }),
                 })),
             },

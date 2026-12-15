@@ -1110,6 +1110,7 @@ mod tests {
             transfer: false,
             egress_proxy: false,
             acp_bridge: false,
+            broker_credential_mint: false,
         }
     }
 
@@ -1169,6 +1170,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         registry.send_dispatch("remote-host", dispatch.clone()).await?;
 
@@ -1670,6 +1672,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         }
     }
 

@@ -201,6 +201,7 @@ async fn register_host(
                     transfer: false,
                     egress_proxy: false,
                     acp_bridge: false,
+                    broker_credential_mint: false,
                 }),
             })),
         },

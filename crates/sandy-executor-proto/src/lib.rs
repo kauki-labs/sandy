@@ -36,8 +36,8 @@ pub mod v1 {
 /// direct `prost` dependency just for that bound.
 pub use prost::Message;
 pub use v1::{
-    Arch, AttachStateChanged, Cancel, Capabilities, ContentDigests, DataLinkMessage, Dispatch, EgressPolicy,
-    EgressReport, EgressRule, EgressState, FileDigest, HostExecutorMessage, Input, InputChunk, InputEnd,
+    Arch, AttachStateChanged, Cancel, Capabilities, ContentDigests, CredentialSpec, DataLinkMessage, Dispatch,
+    EgressPolicy, EgressReport, EgressRule, EgressState, FileDigest, HostExecutorMessage, Input, InputChunk, InputEnd,
     IsolationClass, JobResult, OrchestratorMessage, Output, OutputChunk, OutputEnd, Register, RegisterRefused,
     Registered, RunDigests, SandboxKind, SecretRef, SkipReason, SkippedEntry, TransferError, data_link_message,
     host_executor_message, orchestrator_message,
@@ -102,6 +102,7 @@ impl std::fmt::Debug for Dispatch {
                 "secrets",
                 &format_args!("<{} secret name(s), paths redacted>", self.secrets.len()),
             )
+            .field("credential_spec", &self.credential_spec)
             .finish()
     }
 }
@@ -261,6 +262,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            credential_spec: None,
         };
         let rendered = format!("{dispatch:?}");
 
@@ -301,6 +303,7 @@ mod tests {
                     transfer: false,
                     egress_proxy: false,
                     acp_bridge: false,
+                    broker_credential_mint: false,
                 }),
             })),
         };
@@ -380,6 +383,7 @@ mod tests {
                     egress: None,
                     acp: false,
                     acp_socket: None,
+                    credential_spec: None,
                 })),
             },
         )
@@ -536,6 +540,78 @@ mod tests {
             .await?
             .context("expected a frame, got a clean close")?;
         assert_eq!(decoded, message);
+        Ok(())
+    }
+
+    #[test]
+    fn a_capabilities_message_without_broker_credential_mint_decodes_as_no_mint() -> anyhow::Result<()> {
+        assert!(!Capabilities::default().broker_credential_mint);
+        let old_wire = Capabilities {
+            shares_submitter_filesystem: true,
+            ..Capabilities::default()
+        }
+        .encode_to_vec();
+        let decoded = Capabilities::decode(old_wire.as_slice()).context("decode")?;
+        assert!(!decoded.broker_credential_mint);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_register_declaring_broker_credential_mint_round_trips_through_the_frame_codec() -> anyhow::Result<()> {
+        let (mut write_side, mut read_side) = tokio::io::duplex(4096);
+        let message = HostExecutorMessage {
+            op: Some(host_executor_message::Op::Register(Register {
+                host_id: "remote-host".to_owned(),
+                capabilities: Some(Capabilities {
+                    broker_credential_mint: true,
+                    ..Capabilities::default()
+                }),
+            })),
+        };
+        write_frame(&mut write_side, &message).await?;
+        let decoded: HostExecutorMessage = read_frame(&mut read_side)
+            .await?
+            .context("expected a frame, got a clean close")?;
+        assert_eq!(decoded, message);
+        let Some(host_executor_message::Op::Register(reg)) = decoded.op else {
+            anyhow::bail!("not a register op");
+        };
+        assert!(reg.capabilities.context("capabilities")?.broker_credential_mint);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_carrying_credential_spec_round_trips_through_the_frame_codec() -> anyhow::Result<()> {
+        let (mut write_side, mut read_side) = tokio::io::duplex(4096);
+        let message = OrchestratorMessage {
+            op: Some(orchestrator_message::Op::Dispatch(Dispatch {
+                job_id: "job-cred-1".to_owned(),
+                manifest: b"[\"git\",\"clone\"]".to_vec(),
+                manifest_encoding: "argv/v1".to_owned(),
+                backend: SandboxKind::Process.into(),
+                link_token: vec![1u8; 32],
+                forward_back: "127.0.0.1:9000".to_owned(),
+                required_isolation_class: IsolationClass::Trusted.into(),
+                credential_spec: Some(CredentialSpec {
+                    target: "api.github.com".to_owned(),
+                    capabilities: vec!["read-code".to_owned(), "write-code".to_owned()],
+                    repos: vec!["sandy".to_owned()],
+                }),
+                ..Dispatch::default()
+            })),
+        };
+        write_frame(&mut write_side, &message).await?;
+        let decoded: OrchestratorMessage = read_frame(&mut read_side)
+            .await?
+            .context("expected a frame, got a clean close")?;
+        assert_eq!(decoded, message);
+        let Some(orchestrator_message::Op::Dispatch(dispatch)) = decoded.op else {
+            anyhow::bail!("not a dispatch op");
+        };
+        let spec = dispatch.credential_spec.context("credential_spec")?;
+        assert_eq!(spec.target, "api.github.com");
+        assert_eq!(spec.capabilities, vec!["read-code", "write-code"]);
+        assert_eq!(spec.repos, vec!["sandy"]);
         Ok(())
     }
 

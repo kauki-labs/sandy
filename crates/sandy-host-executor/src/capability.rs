@@ -49,6 +49,9 @@ pub enum DetectError {
         /// The value found.
         value: String,
     },
+    /// Broker credential mint configuration error (INV-5 fail-closed).
+    #[error("broker credential mint configuration error: {0}")]
+    BrokerConfig(String),
 }
 
 /// Detect this host's architecture from the running process's own build
@@ -152,6 +155,7 @@ fn to_wire_capabilities(
     shares_submitter_filesystem: bool,
     egress_proxy: bool,
     transfer: bool,
+    broker_credential_mint: bool,
 ) -> sandy_executor_proto::Capabilities {
     let process_kind = match capabilities.kind {
         SandboxKind::Process => sandy_executor_proto::SandboxKind::Process,
@@ -186,6 +190,7 @@ fn to_wire_capabilities(
         // Declared only with VM capability: a process job has no egress boundary to apply a policy with.
         egress_proxy: vm_available && egress_proxy,
         acp_bridge: true,
+        broker_credential_mint,
     }
 }
 
@@ -219,6 +224,18 @@ fn removed_knobs_from(lookup: impl Fn(&str) -> Option<String>) -> Vec<&'static s
         .collect()
 }
 
+/// Detect whether this host can mint credentials through an upstream broker (INV-5).
+/// Returns `Ok(true)` if `SANDY_CRED_BROKER_URL` and all companion variables are valid,
+/// `Ok(false)` if `SANDY_CRED_BROKER_URL` is unset or empty,
+/// and `Err(DetectError::BrokerConfig)` if `SANDY_CRED_BROKER_URL` is set but companions are missing.
+fn detect_broker_credential_mint_from(get: impl Fn(&str) -> Option<String>) -> Result<bool, DetectError> {
+    match sandy::BrokerConfig::from_get(get) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(err) => Err(DetectError::BrokerConfig(err)),
+    }
+}
+
 /// Detect this host's real capabilities in the wire shape `Register` carries
 /// — the real entry point for registration, as [`detect_capabilities`] is
 /// for the domain type it wraps. Additionally probes VM capability (#332,
@@ -236,6 +253,7 @@ pub fn detect_register_capabilities() -> Result<sandy_executor_proto::Capabiliti
     let shares_submitter_fs = env_flag(SHARES_SUBMITTER_FS_FLAG)?;
     let egress_proxy = env_flag(EGRESS_PROXY_FLAG)?;
     let transfer = env_flag(TRANSFER_FLAG)?;
+    let broker_credential_mint = detect_broker_credential_mint_from(|k| std::env::var(k).ok())?;
     let arch = detect_arch()?;
     let status = SystemdRunContainment::detect().status();
     let vm_available = detect_vm_capability();
@@ -252,6 +270,7 @@ pub fn detect_register_capabilities() -> Result<sandy_executor_proto::Capabiliti
         shares_submitter_fs,
         egress_proxy,
         transfer,
+        broker_credential_mint,
     ))
 }
 
@@ -546,7 +565,7 @@ mod tests {
             arch: Arch::X86_64,
             attestation: None,
         };
-        let wire = to_wire_capabilities(capabilities, &status, false, false, false, false);
+        let wire = to_wire_capabilities(capabilities, &status, false, false, false, false, false);
         assert_eq!(
             wire.supported_isolation_classes,
             vec![i32::from(IsolationClass::Trusted)]
@@ -558,6 +577,7 @@ mod tests {
         assert_eq!(wire.arch, i32::from(sandy_executor_proto::Arch::X8664));
         assert!(!wire.attestation);
         assert!(!wire.shares_submitter_filesystem);
+        assert!(!wire.broker_credential_mint);
     }
 
     /// Positive (#332, #381): `vm_available = true` ADDS `Vm` to the declared
@@ -574,7 +594,7 @@ mod tests {
             arch: Arch::X86_64,
             attestation: None,
         };
-        let wire = to_wire_capabilities(capabilities, &status, true, false, false, false);
+        let wire = to_wire_capabilities(capabilities, &status, true, false, false, false, false);
         assert_eq!(
             wire.supported_sandbox_kinds,
             vec![
@@ -598,7 +618,7 @@ mod tests {
             arch: Arch::X86_64,
             attestation: None,
         };
-        let wire = to_wire_capabilities(capabilities, &status, false, true, false, false);
+        let wire = to_wire_capabilities(capabilities, &status, false, true, false, false, false);
         assert!(wire.shares_submitter_filesystem);
     }
 
@@ -651,7 +671,7 @@ mod tests {
             isolates_untrusted: false,
         };
         for asked in [false, true] {
-            let wire = to_wire_capabilities(capabilities(), &status, false, false, false, asked);
+            let wire = to_wire_capabilities(capabilities(), &status, false, false, false, asked, false);
             assert_eq!(wire.transfer, asked, "asked={asked}");
         }
     }
@@ -669,7 +689,7 @@ mod tests {
             attestation: None,
         };
         for vm in [false, true] {
-            let wire = to_wire_capabilities(capabilities(), &status, vm, false, false, false);
+            let wire = to_wire_capabilities(capabilities(), &status, vm, false, false, false, false);
             assert!(wire.digests, "vm={vm}: digests not declared");
         }
     }
@@ -687,7 +707,7 @@ mod tests {
             attestation: None,
         };
         for vm in [false, true] {
-            let wire = to_wire_capabilities(capabilities(), &status, vm, false, false, false);
+            let wire = to_wire_capabilities(capabilities(), &status, vm, false, false, false, false);
             assert!(wire.path_root, "vm={vm}: path_root not declared");
         }
     }
@@ -710,7 +730,7 @@ mod tests {
             (false, true, false),
             (false, false, false),
         ] {
-            let wire = to_wire_capabilities(capabilities(), &status, vm, false, flag, false);
+            let wire = to_wire_capabilities(capabilities(), &status, vm, false, flag, false, false);
             assert_eq!(wire.egress_proxy, want, "vm={vm} flag={flag}");
         }
     }
@@ -823,7 +843,7 @@ mod tests {
     fn a_host_with_no_process_containment_declares_vm_only_when_a_vm_can_run() -> anyhow::Result<()> {
         let capabilities = capabilities_for_host(Arch::Aarch64, &unsupported(), true, Hypervisor::Vfkit)?;
         assert_eq!(capabilities.kind, SandboxKind::Vm);
-        let wire = to_wire_capabilities(capabilities, &unsupported(), true, false, false, false);
+        let wire = to_wire_capabilities(capabilities, &unsupported(), true, false, false, false, false);
         assert_eq!(
             wire.supported_sandbox_kinds,
             vec![i32::from(sandy_executor_proto::SandboxKind::Vm)],
@@ -838,6 +858,71 @@ mod tests {
             .expect_err("neither backend can run");
         assert!(matches!(err, DetectError::ContainmentUnavailable(_)), "{err:?}");
         Ok(())
+    }
+
+    /// Block 3 (INV-5): `to_wire_capabilities` declares `broker_credential_mint` when asked.
+    #[test]
+    fn to_wire_capabilities_declares_broker_credential_mint_when_asked() {
+        let status = ContainmentStatus::Available {
+            isolates_untrusted: false,
+        };
+        let capabilities = || Capabilities {
+            kind: SandboxKind::Process,
+            arch: Arch::X86_64,
+            attestation: None,
+        };
+        for asked in [false, true] {
+            let wire = to_wire_capabilities(capabilities(), &status, false, false, false, false, asked);
+            assert_eq!(wire.broker_credential_mint, asked, "asked={asked}");
+        }
+    }
+
+    /// Block 3: detecting broker credential mint succeeds when all companion variables are present.
+    #[test]
+    fn detecting_broker_credential_mint_succeeds_when_valid_config_present() {
+        let env = |k: &str| match k {
+            "SANDY_CRED_BROKER_URL" => Some("https://127.0.0.1:8443".to_string()),
+            "SANDY_CRED_CERT" => Some("/path/to/cert.pem".to_string()),
+            "SANDY_CRED_KEY" => Some("/path/to/key.pem".to_string()),
+            _ => None,
+        };
+        assert_eq!(detect_broker_credential_mint_from(env), Ok(true));
+    }
+
+    /// Block 3: detecting broker credential mint returns false when URL is unset or empty.
+    #[test]
+    fn detecting_broker_credential_mint_returns_false_when_url_unset_or_empty() {
+        assert_eq!(detect_broker_credential_mint_from(|_| None), Ok(false));
+        assert_eq!(
+            detect_broker_credential_mint_from(|k| (k == "SANDY_CRED_BROKER_URL").then(|| "   ".to_string())),
+            Ok(false)
+        );
+    }
+
+    /// Block 3 (INV-5): fail-closed startup when SANDY_CRED_BROKER_URL is set but companion vars are missing.
+    #[test]
+    fn detecting_broker_credential_mint_fails_closed_when_companions_missing() {
+        let missing_key = |k: &str| match k {
+            "SANDY_CRED_BROKER_URL" => Some("https://127.0.0.1:8443".to_string()),
+            "SANDY_CRED_CERT" => Some("/path/to/cert.pem".to_string()),
+            _ => None,
+        };
+        let err = detect_broker_credential_mint_from(missing_key).expect_err("must fail closed without key");
+        assert!(
+            matches!(err, DetectError::BrokerConfig(ref msg) if msg.contains("SANDY_CRED_KEY")),
+            "unexpected error: {err:?}"
+        );
+
+        let missing_cert = |k: &str| match k {
+            "SANDY_CRED_BROKER_URL" => Some("https://127.0.0.1:8443".to_string()),
+            "SANDY_CRED_KEY" => Some("/path/to/key.pem".to_string()),
+            _ => None,
+        };
+        let err = detect_broker_credential_mint_from(missing_cert).expect_err("must fail closed without cert");
+        assert!(
+            matches!(err, DetectError::BrokerConfig(ref msg) if msg.contains("SANDY_CRED_CERT")),
+            "unexpected error: {err:?}"
+        );
     }
 
     /// A Linux host (qemu) with no process containment still refuses to start, even with a working VM: reaping gates a

@@ -56,73 +56,7 @@ pub trait CredentialResolver: Send + Sync {
     fn provider(&self, name: &str) -> Result<SharedProvider, String>;
 }
 
-/// Configuration for the Mode B broker credential provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrokerConfig {
-    /// Base URL of the credential broker (e.g. `https://127.0.0.1:8443`).
-    pub url: String,
-    /// Path to the mTLS client certificate PEM.
-    pub cert_path: PathBuf,
-    /// Path to the mTLS client private key PEM (must be 0600 owned by current user).
-    pub key_path: PathBuf,
-    /// Path to the CA certificate PEM.
-    pub ca_path: Option<PathBuf>,
-    /// Target credential name in the broker (defaults to "api.github.com").
-    pub target: String,
-    /// Target repositories allowed/defaulted for scoping.
-    pub targets: Vec<String>,
-    /// Configured credential trust-root name.
-    pub name: Option<String>,
-}
-
-impl BrokerConfig {
-    /// Read broker configuration from environment variables:
-    /// - `SANDY_CRED_BROKER_URL`
-    /// - `SANDY_CRED_CERT`
-    /// - `SANDY_CRED_KEY`
-    /// - `SANDY_CRED_CA`
-    /// - `SANDY_CRED_TARGET` (optional, defaults to "api.github.com")
-    /// - `SANDY_CRED_REPOS` (optional comma-separated default target repositories)
-    /// - `SANDY_CRED_NAME` (optional name for the broker trust root)
-    ///
-    /// Returns `Ok(None)` if `SANDY_CRED_BROKER_URL` is unset.
-    /// Returns `Err` if `SANDY_CRED_BROKER_URL` is set but any companion var is missing.
-    pub fn from_env() -> Result<Option<Self>, String> {
-        Self::from_get(|k| std::env::var(k).ok())
-    }
-
-    /// Read broker configuration using a custom environment getter.
-    pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
-        let Some(url) = get("SANDY_CRED_BROKER_URL") else {
-            return Ok(None);
-        };
-        let cert_path = get("SANDY_CRED_CERT")
-            .ok_or_else(|| "SANDY_CRED_BROKER_URL is set but SANDY_CRED_CERT is missing".to_string())?;
-        let key_path = get("SANDY_CRED_KEY")
-            .ok_or_else(|| "SANDY_CRED_BROKER_URL is set but SANDY_CRED_KEY is missing".to_string())?;
-        let ca_path = get("SANDY_CRED_CA").map(PathBuf::from);
-        let target = get("SANDY_CRED_TARGET").unwrap_or_else(|| "api.github.com".to_string());
-        let targets = get("SANDY_CRED_REPOS")
-            .map(|s| {
-                s.split(',')
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let name = get("SANDY_CRED_NAME");
-
-        Ok(Some(Self {
-            url,
-            cert_path: PathBuf::from(cert_path),
-            key_path: PathBuf::from(key_path),
-            ca_path,
-            target,
-            targets,
-            name,
-        }))
-    }
-}
+pub use sandy::BrokerConfig;
 
 /// A credential resolver backed by [`sandy::BrokerCredentialProvider`].
 pub struct BrokerResolver {
@@ -939,6 +873,7 @@ mod tests {
             transfer: false,
             egress_proxy: false,
             acp_bridge: false,
+            broker_credential_mint: false,
         }
     }
 
@@ -2231,6 +2166,124 @@ mod tests {
         match submit(&d, submit_req(None, vec!["write-code".to_owned()])).await? {
             control_response::Result::Error(e) => assert!(e.message.contains("cred_capabilities"), "{}", e.message),
             other => anyhow::bail!("cred_capabilities alone must be refused, got {other:?}"),
+        }
+        assert!(d.provider.mints().is_empty());
+        Ok(())
+    }
+
+    fn broker_mint_capabilities() -> Capabilities {
+        Capabilities {
+            path_root: false,
+            digests: false,
+            supported_sandbox_kinds: vec![SandboxKind::Process.into()],
+            arch: sandy_executor_proto::Arch::X8664.into(),
+            attestation: false,
+            supported_isolation_classes: vec![IsolationClass::Trusted.into()],
+            shares_submitter_filesystem: false,
+            transfer: false,
+            egress_proxy: false,
+            acp_bridge: false,
+            broker_credential_mint: true,
+        }
+    }
+
+    fn register_host_with_caps<P>(
+        d: &Daemon<P>,
+        caps: Capabilities,
+    ) -> anyhow::Result<tokio::sync::mpsc::Receiver<Dispatch>> {
+        let allowlist = ExecutorAllowlist::new([(peer_ip()?, test_fp()?)]);
+        let registration = d
+            .hosts
+            .register(&allowlist, peer_ip()?, test_fp()?, "host-1".to_owned(), caps)
+            .map_err(|e| anyhow::anyhow!("register a test host: {e}"))?;
+        Ok(registration.dispatch_rx)
+    }
+
+    /// Remote sandyd dispatches credentialed job to executor with broker_credential_mint=true,
+    /// populating credential_spec on the wire while zero tokens touch sandyd (INV-5).
+    #[tokio::test]
+    async fn remote_daemon_dispatches_credential_spec_to_broker_mint_executor_with_zero_tokens_in_wire()
+    -> anyhow::Result<()> {
+        let d = daemon(FakeProvider::returning(TOKEN))?;
+        let mut dispatch_rx = register_host_with_caps(&d, broker_mint_capabilities())?;
+
+        let res = submit(&d, submit_req(Some("api.github.com"), vec!["read-code".to_owned()])).await?;
+        assert!(
+            matches!(res, control_response::Result::Submit(_)),
+            "expected Submit success, got {res:?}"
+        );
+
+        let dispatch = dispatch_rx
+            .recv()
+            .await
+            .context("expected a Dispatch pushed to the host")?;
+
+        let spec = dispatch
+            .credential_spec
+            .as_ref()
+            .context("dispatch must carry credential_spec")?;
+        assert_eq!(spec.target, "api.github.com");
+        assert_eq!(spec.capabilities, vec!["read-code".to_string()]);
+        assert!(spec.repos.is_empty());
+
+        assert!(
+            !dispatch.secrets.iter().any(|s| s.name == CREDENTIAL_SECRET_NAME),
+            "no GITHUB_TOKEN secret in dispatch when executor mints"
+        );
+        assert!(
+            d.provider.mints().is_empty(),
+            "daemon's local provider must not be called"
+        );
+        let staging_is_empty = !d.staging.exists() || std::fs::read_dir(&d.staging)?.next().is_none();
+        assert!(staging_is_empty, "daemon must not stage any credential dir");
+        Ok(())
+    }
+
+    /// Legacy single-host with shares_submitter_filesystem=true and broker_credential_mint=false
+    /// keeps local JobCredentials staging path unchanged (INV-6).
+    #[tokio::test]
+    async fn legacy_single_host_with_shared_fs_and_no_broker_mint_preserves_daemon_staging() -> anyhow::Result<()> {
+        let d = daemon(FakeProvider::returning(TOKEN))?;
+        let mut dispatch_rx = register_host(&d, true)?;
+
+        let res = submit(&d, submit_req(Some("gh-test"), vec!["read-code".to_owned()])).await?;
+        assert!(
+            matches!(res, control_response::Result::Submit(_)),
+            "expected Submit success, got {res:?}"
+        );
+
+        let dispatch = dispatch_rx
+            .recv()
+            .await
+            .context("expected a Dispatch pushed to the host")?;
+
+        assert!(
+            dispatch.credential_spec.is_none(),
+            "credential_spec must be None on legacy path"
+        );
+        let token_path = staged_token_path(&dispatch)?;
+        assert!(token_path.exists());
+        assert_eq!(d.provider.mints().len(), 1);
+        Ok(())
+    }
+
+    /// Pre-upgrade executor lacking both broker_credential_mint and shares_submitter_filesystem
+    /// causes band-2 placement refusal clean error before store insert.
+    #[tokio::test]
+    async fn credentialed_job_refused_cleanly_when_no_registered_host_supports_credentials() -> anyhow::Result<()> {
+        let d = daemon(FakeProvider::returning(TOKEN))?;
+        let _dispatch_rx = register_host(&d, false)?;
+
+        let res = submit(&d, submit_req(Some("api.github.com"), vec!["read-code".to_owned()])).await?;
+        match res {
+            control_response::Result::Error(e) => {
+                assert!(
+                    e.message.contains("shares_submitter_filesystem"),
+                    "unexpected error message: {}",
+                    e.message
+                );
+            }
+            other => anyhow::bail!("expected refusal error, got {other:?}"),
         }
         assert!(d.provider.mints().is_empty());
         Ok(())

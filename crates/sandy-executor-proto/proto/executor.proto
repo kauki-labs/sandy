@@ -213,6 +213,10 @@ message Capabilities {
   // A host that predates this field decodes false, and an executor drops an unknown field silently, so the orchestrator
   // places a job that requests ACP only on a host that declared this.
   bool acp_bridge = 10;
+  // Whether this host-executor can mint scoped credentials directly from an upstream credential broker (#481, epic #205 M2).
+  // When declared, the orchestrator dispatches credential requests as a scoped `CredentialSpec` without requiring
+  // `shares_submitter_filesystem` and without carrying any token bytes across the management link (INV-5, INV-6).
+  bool broker_credential_mint = 11;
 }
 
 // Declares this host's identity and what it can run.
@@ -302,6 +306,17 @@ message Dispatch {
   bool acp = 14;
   // The host ACP socket path, if allocated by the orchestrator.
   optional string acp_socket = 15;
+  // Scoped credential specification for executors declaring broker_credential_mint (#481, epic #205 M2).
+  // Never carries any secret or token bytes on the wire (INV-5, INV-7).
+  optional CredentialSpec credential_spec = 16;
+}
+
+// A scoped credential specification for a dispatch (INV-5).
+// Never carries any secret or token bytes on the wire.
+message CredentialSpec {
+  string target = 1;
+  repeated string capabilities = 2;
+  repeated string repos = 3;
 }
 
 // A job's egress allow-list: the only destinations the guest may reach.
