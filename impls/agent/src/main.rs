@@ -175,6 +175,7 @@ fn bytecount_newlines(buf: &[u8]) -> usize {
 }
 
 pub mod acp_bridge;
+pub mod comms_relay;
 mod egress_relay;
 mod link_source;
 mod peer;
@@ -202,6 +203,10 @@ fn main() -> ExitCode {
     // `sandy-agent acp-bridge …` bridges an ACP harness to the host vsock stream.
     if args.first().is_some_and(|first| first == "acp-bridge") {
         return acp_bridge::cli(&args[1..]);
+    }
+    // `sandy-agent comms-relay …` relays guest comms-mcp to the host vsock :5004 stream.
+    if args.first().is_some_and(|first| first == "comms-relay") {
+        return comms_relay::cli(&args[1..]);
     }
     let (source, job) = match link_source::parse_args(args) {
         Ok(parsed) => parsed,

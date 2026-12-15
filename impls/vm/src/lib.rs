@@ -15,6 +15,7 @@
 
 mod acp;
 mod agent;
+mod comms;
 mod console;
 mod egress_proxy;
 mod orphans;
@@ -36,6 +37,7 @@ fn cancelled_before_boot() -> sandy::Outcome {
     }
 }
 
+pub use comms::{COMMS_VSOCK_PORT, CommsRelayGuard};
 pub use console::{
     Markers, PipeTransport, Protocol, ProtocolStep, PtyTransport, ReadEvent, TimeoutPolicy, Transport, parse_exit,
     run_console,
