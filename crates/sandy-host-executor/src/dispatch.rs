@@ -1004,6 +1004,11 @@ fn validate_comms_socket(dispatch: &Dispatch) -> Result<Option<PathBuf>, Dispatc
         return Ok(None);
     }
     let sock_path = PathBuf::from(sock_str);
+    if !sock_path.is_absolute() {
+        return Err(DispatchError::CommsSocketDirInvalid(
+            "comms socket path must be absolute".to_string(),
+        ));
+    }
     let parent = sock_path
         .parent()
         .ok_or_else(|| DispatchError::CommsSocketDirInvalid("socket path has no parent directory".to_string()))?;
@@ -2742,6 +2747,17 @@ mod tests {
         assert!(matches!(err, DispatchError::CommsSocketDirInvalid(_)));
         assert!(temp_dir.path().exists(), "caller directory must NOT be deleted");
         Ok(())
+    }
+
+    #[test]
+    fn validate_comms_socket_refuses_relative_path() {
+        let dispatch = Dispatch {
+            job_id: "test-comms-relative-path".to_string(),
+            comms_socket: Some("relative/path/comms.sock".to_string()),
+            ..Default::default()
+        };
+        let err = validate_comms_socket(&dispatch).expect_err("relative path must be refused");
+        assert!(matches!(err, DispatchError::CommsSocketDirInvalid(msg) if msg.contains("absolute")));
     }
 
     /// A2b (#483): the report the executor sends is `sandy::proxy_receipt_result` in its wire shape, one row per way a

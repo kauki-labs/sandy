@@ -164,9 +164,8 @@ impl CommsRelayGuard {
                             l
                         }
                         Err(err) => {
-                            let _ = ready_tx.send(Err(format!(
-                                "bind comms vsock listener port {COMMS_VSOCK_PORT}: {err}"
-                            )));
+                            let _ =
+                                ready_tx.send(Err(format!("bind comms vsock listener port {COMMS_VSOCK_PORT}: {err}")));
                             return;
                         }
                     };
@@ -178,25 +177,14 @@ impl CommsRelayGuard {
                             accepted = listener.accept() => {
                                 match accepted {
                                     Ok((stream, peer_addr)) => {
-                                        if peer_addr.cid() != guest_cid {
-                                            tracing::warn!(
-                                                peer_cid = peer_addr.cid(),
-                                                expected_cid = guest_cid,
-                                                "comms vsock rejected peer from unauthorized CID"
-                                            );
-                                            drop(stream);
-                                            continue;
-                                        }
-                                        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
-                                            tracing::warn!("comms relay reached max concurrent streams ({MAX_CONCURRENT_STREAMS}); dropping connection");
-                                            drop(stream);
-                                            continue;
-                                        };
-                                        let target = thread_target.clone();
-                                        tokio::spawn(async move {
-                                            relay_one(stream, target, IDLE_TIMEOUT).await;
-                                            drop(permit);
-                                        });
+                                        let _ = dispatch_stream(
+                                            stream,
+                                            peer_addr.cid(),
+                                            guest_cid,
+                                            thread_target.clone(),
+                                            Arc::clone(&semaphore),
+                                        )
+                                        .await;
                                     }
                                     Err(err) => {
                                         tracing::warn!(error = %err, "comms vsock listener accept error");
@@ -250,6 +238,52 @@ impl Drop for CommsRelayGuard {
             let _ = std::fs::remove_file(sock);
         }
     }
+}
+
+/// Outcome of validating and dispatching an incoming comms stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum DispatchOutcome {
+    Dispatched,
+    UnauthorizedCid { peer: u32, expected: u32 },
+    ConcurrencyExceeded,
+}
+
+/// Dispatches an incoming stream if peer CID is authorized and concurrency is within limits.
+/// Drops unauthorized or excess streams fail-closed (INV-8).
+#[allow(dead_code)]
+pub async fn dispatch_stream<S>(
+    stream: S,
+    peer_cid: u32,
+    expected_cid: u32,
+    target_socket: PathBuf,
+    semaphore: Arc<Semaphore>,
+) -> DispatchOutcome
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    if peer_cid != expected_cid {
+        tracing::warn!(
+            peer_cid = peer_cid,
+            expected_cid = expected_cid,
+            "comms vsock rejected peer from unauthorized CID"
+        );
+        drop(stream);
+        return DispatchOutcome::UnauthorizedCid {
+            peer: peer_cid,
+            expected: expected_cid,
+        };
+    }
+    let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+        tracing::warn!("comms relay reached max concurrent streams ({MAX_CONCURRENT_STREAMS}); dropping connection");
+        drop(stream);
+        return DispatchOutcome::ConcurrencyExceeded;
+    };
+    tokio::spawn(async move {
+        relay_one(stream, target_socket, IDLE_TIMEOUT).await;
+        drop(permit);
+    });
+    DispatchOutcome::Dispatched
 }
 
 /// Forwards an accepted stream to the target Unix socket bidirectionally.
@@ -433,6 +467,75 @@ mod tests {
             "open connections ({open_count}) must be <= {MAX_CONCURRENT_STREAMS}"
         );
         assert!(closed_count >= 16, "at least 16 connections must have been closed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn comms_relay_rejects_unauthorized_cid() -> anyhow::Result<()> {
+        let caller_dir = tempfile::tempdir()?;
+        std::fs::set_permissions(caller_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let target_sock_path = caller_dir.path().join("target.sock");
+
+        let target_listener = tokio::net::UnixListener::bind(&target_sock_path)?;
+        let connections_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn_counter = Arc::clone(&connections_received);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                conn_counter.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(b"OK").await;
+            }
+        });
+
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
+        let expected_guest_cid = 42;
+
+        // 1. Adversarial: connection from wrong CID (999 != 42)
+        let (mut evil_client, evil_relay) = tokio::io::duplex(1024);
+        let outcome = dispatch_stream(
+            evil_relay,
+            999,
+            expected_guest_cid,
+            target_sock_path.clone(),
+            Arc::clone(&semaphore),
+        )
+        .await;
+
+        assert_eq!(
+            outcome,
+            DispatchOutcome::UnauthorizedCid {
+                peer: 999,
+                expected: expected_guest_cid,
+            }
+        );
+
+        // Evil client stream must be closed (read returns 0 bytes EOF)
+        let mut buf = [0u8; 10];
+        let n = evil_client.read(&mut buf).await?;
+        assert_eq!(n, 0, "unauthorized CID stream must be dropped immediately (EOF)");
+
+        // Target server must have received 0 connections from evil CID
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(connections_received.load(Ordering::SeqCst), 0);
+
+        // 2. Positive: connection from authorized CID (42 == 42)
+        let (mut good_client, good_relay) = tokio::io::duplex(1024);
+        let outcome = dispatch_stream(
+            good_relay,
+            expected_guest_cid,
+            expected_guest_cid,
+            target_sock_path.clone(),
+            Arc::clone(&semaphore),
+        )
+        .await;
+
+        assert_eq!(outcome, DispatchOutcome::Dispatched);
+
+        // Good client receives the response from target server
+        let n = good_client.read(&mut buf).await?;
+        assert_eq!(&buf[..n], b"OK");
+        assert_eq!(connections_received.load(Ordering::SeqCst), 1);
+
         Ok(())
     }
 }

@@ -16,7 +16,10 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -24,7 +27,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split},
     net::TcpListener,
     sync::Semaphore,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 /// Dedicated vsock port for comms-mcp.
@@ -188,46 +191,61 @@ pub async fn serve<D: HostDialer>(listener: TcpListener, dialer: D) -> io::Resul
 }
 
 /// Bidirectional copy between client and host stream with idle timeout.
+/// Activity in either direction resets the shared idle timeout.
 /// Zero header or payload logging (INV-7).
 pub async fn pump_relay<A, B>(mut a: A, mut b: B, idle_timeout: Duration)
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut a_read, mut a_write) = split(&mut a);
-    let (mut b_read, mut b_write) = split(&mut b);
+    let start = Instant::now();
+    let last = AtomicU64::new(0);
+    let (a_read, a_write) = split(&mut a);
+    let (b_read, b_write) = split(&mut b);
 
-    let fwd = copy_until_idle(&mut a_read, &mut b_write, idle_timeout);
-    let rev = copy_until_idle(&mut b_read, &mut a_write, idle_timeout);
-
-    let _ = tokio::select! {
-        res = fwd => res,
-        res = rev => res,
-    };
+    let _ = tokio::try_join!(
+        pump_half(a_read, b_write, start, &last, idle_timeout),
+        pump_half(b_read, a_write, start, &last, idle_timeout)
+    );
 }
 
-async fn copy_until_idle<R, W>(reader: &mut R, writer: &mut W, idle_timeout: Duration) -> io::Result<()>
+async fn pump_half<R, W>(
+    mut reader: R,
+    mut writer: W,
+    start: Instant,
+    last: &AtomicU64,
+    idle_timeout: Duration,
+) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let idle_ms = u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
     let mut buf = [0u8; 8192];
     loop {
         match timeout(idle_timeout, reader.read(&mut buf)).await {
             Ok(Ok(0)) => {
-                let _ = writer.shutdown().await;
-                return Ok(());
+                return writer.shutdown().await;
             }
             Ok(Ok(n)) => {
-                writer.write_all(&buf[..n]).await?;
+                timeout(idle_timeout, writer.write_all(&buf[..n]))
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write stalled"))??;
                 writer.flush().await?;
+                last.store(elapsed_ms(start), Ordering::Relaxed);
             }
             Ok(Err(err)) => return Err(err),
             Err(_) => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "comms stream idle timeout"));
+                if elapsed_ms(start).saturating_sub(last.load(Ordering::Relaxed)) >= idle_ms {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "comms stream idle timeout"));
+                }
             }
         }
     }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// CLI entrypoint for `sandy-agent comms-relay`.
@@ -437,5 +455,47 @@ mod tests {
         let mut buf = [0u8; 1];
         let n = overflow.read(&mut buf).await.unwrap();
         assert_eq!(n, 0, "excess connection beyond 16 was closed by relay");
+    }
+
+    #[tokio::test]
+    async fn comms_relay_unidirectional_traffic_does_not_timeout_while_active() {
+        let (mut client_stream, host_stream) = tokio::io::duplex(1024);
+        let (mut server_stream, relay_stream) = tokio::io::duplex(1024);
+
+        // Idle timeout is 100ms.
+        let idle_timeout = Duration::from_millis(100);
+        let relay_task = tokio::spawn(pump_relay(host_stream, relay_stream, idle_timeout));
+
+        let client_task = tokio::spawn(async move {
+            // Client sends chunk 1 at 0ms
+            client_stream.write_all(b"chunk1").await.unwrap();
+            client_stream.flush().await.unwrap();
+
+            // Client waits 60ms, sends chunk 2 at 60ms (server never sends data back!)
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            client_stream.write_all(b"chunk2").await.unwrap();
+            client_stream.flush().await.unwrap();
+
+            // Client waits 60ms, sends chunk 3 at 120ms (total 120ms > 100ms idle_timeout)
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            client_stream.write_all(b"chunk3").await.unwrap();
+            client_stream.flush().await.unwrap();
+
+            // Close write half
+            client_stream.shutdown().await.unwrap();
+        });
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 64];
+        while let Ok(n) = server_stream.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+
+        client_task.await.unwrap();
+        relay_task.await.unwrap();
+        assert_eq!(&received, b"chunk1chunk2chunk3");
     }
 }
