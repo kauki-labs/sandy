@@ -646,6 +646,7 @@ mod tests {
             shares_submitter_filesystem: false,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         }
     }
 
@@ -787,6 +788,8 @@ mod tests {
                             secrets: Vec::new(),
                             data_link_token: Vec::new(),
                             egress: None,
+                            acp: false,
+                            acp_socket: None,
                         })),
                     },
                 )
@@ -933,6 +936,8 @@ mod tests {
                         secrets: Vec::new(),
                         data_link_token: Vec::new(),
                         egress: None,
+                        acp: false,
+                        acp_socket: None,
                     })),
                 },
             )
@@ -1011,6 +1016,8 @@ mod tests {
                         secrets: Vec::new(),
                         data_link_token: Vec::new(),
                         egress: None,
+                        acp: false,
+                        acp_socket: None,
                     })),
                 },
             )
@@ -1225,6 +1232,8 @@ mod tests {
                     secrets: Vec::new(),
                     data_link_token: Vec::new(),
                     egress: None,
+                    acp: false,
+                    acp_socket: None,
                 })),
             },
         )
@@ -1286,6 +1295,8 @@ mod tests {
                     secrets: Vec::new(),
                     data_link_token: Vec::new(),
                     egress: None,
+                    acp: false,
+                    acp_socket: None,
                 })),
             },
         )
@@ -1356,6 +1367,8 @@ mod tests {
                     secrets: Vec::new(),
                     data_link_token: Vec::new(),
                     egress: None,
+                    acp: false,
+                    acp_socket: None,
                 })),
             },
         )
@@ -1424,6 +1437,8 @@ mod tests {
                     secrets: Vec::new(),
                     data_link_token: Vec::new(),
                     egress: None,
+                    acp: false,
+                    acp_socket: None,
                 })),
             },
         )
@@ -1522,6 +1537,8 @@ mod tests {
                     secrets: Vec::new(),
                     data_link_token: Vec::new(),
                     egress: None,
+                    acp: false,
+                    acp_socket: None,
                 })),
             },
         )
@@ -1616,6 +1633,8 @@ mod tests {
                         secrets: Vec::new(),
                         data_link_token: Vec::new(),
                         egress: None,
+                        acp: false,
+                        acp_socket: None,
                     })),
                 },
             )
@@ -1732,6 +1751,8 @@ mod tests {
                         secrets: Vec::new(),
                         data_link_token: Vec::new(),
                         egress: None,
+                        acp: false,
+                        acp_socket: None,
                     })),
                 },
             )
@@ -1807,6 +1828,8 @@ mod tests {
                         secrets: Vec::new(),
                         data_link_token: Vec::new(),
                         egress: None,
+                        acp: false,
+                        acp_socket: None,
                     })),
                 },
             )
@@ -1932,6 +1955,8 @@ mod tests {
                         secrets: Vec::new(),
                         data_link_token: Vec::new(),
                         egress: None,
+                        acp: false,
+                        acp_socket: None,
                     })),
                 },
             )

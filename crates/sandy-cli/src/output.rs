@@ -277,19 +277,27 @@ fn job_status_name(wire: i32) -> &'static str {
 pub struct SubmittedJob {
     /// The id `sandyd` assigned.
     pub job_id: String,
+    /// Path to the host-side ACP socket, if the job opted into the ACP bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_socket: Option<String>,
 }
 
 impl From<&SubmitResponse> for SubmittedJob {
     fn from(response: &SubmitResponse) -> Self {
         Self {
             job_id: response.job_id.clone(),
+            acp_socket: response.acp_socket.clone(),
         }
     }
 }
 
 impl Render for SubmittedJob {
     fn render_plain(&self, out: &mut dyn io::Write) -> io::Result<()> {
-        write!(out, "submitted job {}", self.job_id)
+        write!(out, "submitted job {}", self.job_id)?;
+        if let Some(sock) = &self.acp_socket {
+            write!(out, " (acp socket: {sock})")?;
+        }
+        Ok(())
     }
 }
 
@@ -427,6 +435,9 @@ pub struct JobStatusReport {
     /// The terminal result envelope (INV-11): the same value `sandy status -o json` prints under `result` for a direct
     /// job (A2 of #483). `null` while the job is not terminal and for a job recorded before `sandyd` stored envelopes.
     pub result: Option<ResultEnvelope>,
+    /// Path to the host-side ACP socket, if the job opted into the ACP bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_socket: Option<String>,
 }
 
 impl JobStatusReport {
@@ -449,6 +460,7 @@ impl JobStatusReport {
             exit_code: response.exit_code,
             console_tail: response.console_tail.clone(),
             result,
+            acp_socket: response.acp_socket.clone(),
         })
     }
 }
@@ -458,6 +470,9 @@ impl Render for JobStatusReport {
         write!(out, "job {}: {}", self.job_id, self.status)?;
         if let Some(exit_code) = self.exit_code {
             write!(out, " (exit {exit_code})")?;
+        }
+        if let Some(sock) = &self.acp_socket {
+            write!(out, ", acp socket: {sock}")?;
         }
         Ok(())
     }
@@ -559,7 +574,14 @@ mod tests {
             assert_eq!(&back, value, "round trip changed the value: {json}");
             Ok(())
         }
-        round_trip(&SubmittedJob { job_id: "j".into() })?;
+        round_trip(&SubmittedJob {
+            job_id: "j".into(),
+            acp_socket: None,
+        })?;
+        round_trip(&SubmittedJob {
+            job_id: "j".into(),
+            acp_socket: Some("/path/to/acp.sock".into()),
+        })?;
         round_trip(&CancelledJob::new("j"))?;
         round_trip(&AttachedChannel::from(&AttachResponse {
             channel_id: "c".into(),
@@ -571,6 +593,15 @@ mod tests {
             exit_code: Some(0),
             console_tail: "hi\n".into(),
             result: None,
+            acp_socket: None,
+        })?;
+        round_trip(&JobStatusReport {
+            job_id: "j".into(),
+            status: "JOB_STATUS_RUNNING".into(),
+            exit_code: None,
+            console_tail: "".into(),
+            result: None,
+            acp_socket: Some("/path/to/acp.sock".into()),
         })?;
         round_trip(&JobSummaries::from(&ListResponse {
             jobs: vec![JobSummary {
@@ -658,6 +689,7 @@ mod tests {
             exit_code: None,
             console_tail: String::new(),
             result: None,
+            acp_socket: None,
         })?;
         assert_eq!(
             status,
@@ -665,13 +697,38 @@ mod tests {
                 "job_id": "j", "status": "JOB_STATUS_FAILED", "exit_code": null, "console_tail": "", "result": null
             })
         );
+        let status_with_acp = serde_json::to_value(JobStatusReport {
+            job_id: "j".into(),
+            status: "JOB_STATUS_RUNNING".into(),
+            exit_code: None,
+            console_tail: String::new(),
+            result: None,
+            acp_socket: Some("/path/to/acp.sock".into()),
+        })?;
+        assert_eq!(
+            status_with_acp,
+            serde_json::json!({
+                "job_id": "j", "status": "JOB_STATUS_RUNNING", "exit_code": null, "console_tail": "", "result": null,
+                "acp_socket": "/path/to/acp.sock"
+            })
+        );
         assert_eq!(
             serde_json::to_value(CancelledJob::new("j"))?,
             serde_json::json!({"job_id": "j", "cancelled": true})
         );
         assert_eq!(
-            serde_json::to_value(SubmittedJob { job_id: "j".into() })?,
+            serde_json::to_value(SubmittedJob {
+                job_id: "j".into(),
+                acp_socket: None,
+            })?,
             serde_json::json!({"job_id": "j"})
+        );
+        assert_eq!(
+            serde_json::to_value(SubmittedJob {
+                job_id: "j".into(),
+                acp_socket: Some("/path/to/acp.sock".into()),
+            })?,
+            serde_json::json!({"job_id": "j", "acp_socket": "/path/to/acp.sock"})
         );
         Ok(())
     }
@@ -1067,6 +1124,7 @@ mod tests {
         let response = SubmitResponse {
             job_id: "job-a".to_string(),
             attach_token: Vec::new(),
+            acp_socket: None,
         };
         let json = format_submit(&response, OutputFormat::Json).context("format submit json")?;
         let parsed: serde_json::Value = serde_json::from_str(&json).context("parse submit json")?;
@@ -1079,6 +1137,7 @@ mod tests {
         let response = SubmitResponse {
             job_id: "job-a".to_string(),
             attach_token: Vec::new(),
+            acp_socket: None,
         };
         let plain = format_submit(&response, OutputFormat::Plain).context("format submit plain")?;
         assert!(plain.contains("job-a"), "plain must name the job id: {plain}");
@@ -1209,6 +1268,7 @@ mod tests {
             exit_code: None,
             console_tail: String::new(),
             result_envelope: None,
+            acp_socket: None,
         };
         let plain = format_status(&response, OutputFormat::Plain).context("format status plain")?;
         assert!(
@@ -1232,6 +1292,7 @@ mod tests {
             exit_code: Some(3),
             console_tail: "boom\n".to_string(),
             result_envelope: envelope,
+            acp_socket: None,
         }
     }
 
@@ -1288,6 +1349,7 @@ mod tests {
             exit_code: Some(0),
             console_tail: "hi\n".to_string(),
             result_envelope: None,
+            acp_socket: None,
         };
 
         let plain = format_status(&response, OutputFormat::Plain).context("format status plain")?;
@@ -1313,6 +1375,7 @@ mod tests {
             exit_code: None,
             console_tail: String::new(),
             result_envelope: None,
+            acp_socket: None,
         };
         let plain = format_status(&response, OutputFormat::Plain).context("format status plain")?;
         assert!(plain.contains("JOB_STATUS_UNSPECIFIED"), "got: {plain}");

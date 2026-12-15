@@ -19,6 +19,39 @@ use rustix::fs::{Mode, OFlags, fstat, mkdirat, open, openat};
 
 use crate::{FsError, secret::OwnedDir};
 
+/// Validate that `path` is an existing, non-symlink directory owned by the current UID with mode `0700`.
+///
+/// # Errors
+/// Returns an error message if the directory is missing, a symlink, not a directory, owned by a different UID, or not
+/// mode 0700.
+pub fn validate_private_dir(path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{} is a symlink", path.display()));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = crate::current_uid();
+        if meta.uid() != uid {
+            return Err(format!(
+                "{} is owned by uid {}, expected {}",
+                path.display(),
+                meta.uid(),
+                uid
+            ));
+        }
+        let mode = meta.mode() & 0o777;
+        if mode != 0o700 {
+            return Err(format!("{} has mode {mode:#o}, expected 0700", path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// The name of the staging base under the OS temp dir. Public so a live test can find the base the backend uses.
 pub const STAGING_DIR_NAME: &str = "sandy";
 
@@ -186,7 +219,7 @@ fn staging_err(action: &'static str, path: &Path, err: &rustix::io::Errno) -> Fs
 /// (`cred-` from [`crate::private_staging_dir`]'s credential staging, `verify-`
 /// from the trust-root verify probe): SIGKILL or a crash before that guard
 /// runs can leave one behind holding a live token (#195).
-pub const STALE_STAGING_PREFIXES: &[&str] = &["cred-", "verify-"];
+pub const STALE_STAGING_PREFIXES: &[&str] = &["cred-", "verify-", "acp-"];
 
 /// Remove every directory directly under `base` whose name starts with one of
 /// `prefixes` and whose mtime is at least `max_age` old (#195).

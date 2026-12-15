@@ -66,9 +66,13 @@ pub struct BrokerConfig {
     /// Path to the mTLS client private key PEM (must be 0600 owned by current user).
     pub key_path: PathBuf,
     /// Path to the CA certificate PEM.
-    pub ca_path: PathBuf,
-    /// Target credential name in the broker (defaults to "github").
+    pub ca_path: Option<PathBuf>,
+    /// Target credential name in the broker (defaults to "api.github.com").
     pub target: String,
+    /// Target repositories allowed/defaulted for scoping.
+    pub targets: Vec<String>,
+    /// Configured credential trust-root name.
+    pub name: Option<String>,
 }
 
 impl BrokerConfig {
@@ -77,7 +81,9 @@ impl BrokerConfig {
     /// - `SANDY_CRED_CERT`
     /// - `SANDY_CRED_KEY`
     /// - `SANDY_CRED_CA`
-    /// - `SANDY_CRED_TARGET` (optional, defaults to "github")
+    /// - `SANDY_CRED_TARGET` (optional, defaults to "api.github.com")
+    /// - `SANDY_CRED_REPOS` (optional comma-separated default target repositories)
+    /// - `SANDY_CRED_NAME` (optional name for the broker trust root)
     ///
     /// Returns `Ok(None)` if `SANDY_CRED_BROKER_URL` is unset.
     /// Returns `Err` if `SANDY_CRED_BROKER_URL` is set but any companion var is missing.
@@ -94,16 +100,26 @@ impl BrokerConfig {
             .ok_or_else(|| "SANDY_CRED_BROKER_URL is set but SANDY_CRED_CERT is missing".to_string())?;
         let key_path = get("SANDY_CRED_KEY")
             .ok_or_else(|| "SANDY_CRED_BROKER_URL is set but SANDY_CRED_KEY is missing".to_string())?;
-        let ca_path = get("SANDY_CRED_CA")
-            .ok_or_else(|| "SANDY_CRED_BROKER_URL is set but SANDY_CRED_CA is missing".to_string())?;
-        let target = get("SANDY_CRED_TARGET").unwrap_or_else(|| "github".to_string());
+        let ca_path = get("SANDY_CRED_CA").map(PathBuf::from);
+        let target = get("SANDY_CRED_TARGET").unwrap_or_else(|| "api.github.com".to_string());
+        let targets = get("SANDY_CRED_REPOS")
+            .map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let name = get("SANDY_CRED_NAME");
 
         Ok(Some(Self {
             url,
             cert_path: PathBuf::from(cert_path),
             key_path: PathBuf::from(key_path),
-            ca_path: PathBuf::from(ca_path),
+            ca_path,
             target,
+            targets,
+            name,
         }))
     }
 }
@@ -139,7 +155,7 @@ impl CredentialResolver for BrokerResolver {
             caps.push(sandy::Capability::ReadCode);
         }
         let scope = Scope {
-            targets: vec![],
+            targets: self.config.targets.iter().map(|t| sandy::Target(t.clone())).collect(),
             capabilities: caps,
         };
         Ok((provider, scope))
@@ -151,7 +167,7 @@ impl CredentialResolver for BrokerResolver {
             self.config.target.clone(),
             &self.config.cert_path,
             &self.config.key_path,
-            &self.config.ca_path,
+            self.config.ca_path.as_deref(),
         )
         .map_err(|e| format!("broker provider init error: {e}"))?;
         Ok(Arc::new(provider))
@@ -164,35 +180,65 @@ impl CredentialResolver for BrokerResolver {
 /// environment variables are configured.
 pub struct TrustRootResolver;
 
-impl CredentialResolver for TrustRootResolver {
-    fn resolve(&self, name: &str, capabilities: &[String]) -> Result<(SharedProvider, Scope), String> {
-        if let Ok(Some(broker_cfg)) = BrokerConfig::from_env() {
-            if name == "broker" || name == broker_cfg.target {
-                return BrokerResolver::new(broker_cfg).resolve(name, capabilities);
+impl TrustRootResolver {
+    /// Resolve trust root with custom environment getter.
+    pub fn resolve_with_get(
+        name: &str,
+        capabilities: &[String],
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<(SharedProvider, Scope), String> {
+        match BrokerConfig::from_get(&get) {
+            Ok(Some(broker_cfg)) => {
+                let matches_name =
+                    name == "broker" || name == broker_cfg.target || broker_cfg.name.as_deref() == Some(name);
+                if matches_name {
+                    return BrokerResolver::new(broker_cfg).resolve(name, capabilities);
+                }
             }
-        } else if name == "broker" {
-            return Err("broker credentials requested but SANDY_CRED_BROKER_URL is not set".to_string());
+            Err(e) => return Err(e),
+            Ok(None) => {
+                if name == "broker" {
+                    return Err("broker credentials requested but SANDY_CRED_BROKER_URL is not set".to_string());
+                }
+            }
         }
 
         let dir = sandy::trust_roots_dir().map_err(|e| format!("trust-roots dir: {e}"))?;
         let (adapter, scope) = sandy::resolve_provider(&dir, name, capabilities)?;
-        // The adapter's own deadline matches the daemon's bound, so a call the
-        // bracket abandons does not keep a blocking-pool thread for 1500 s.
         Ok((Arc::new(adapter.with_call_deadline(DAEMON_CALL_TIMEOUT)), scope))
     }
 
-    fn provider(&self, name: &str) -> Result<SharedProvider, String> {
-        if let Ok(Some(broker_cfg)) = BrokerConfig::from_env() {
-            if name == "broker" || name == broker_cfg.target {
-                return BrokerResolver::new(broker_cfg).provider(name);
+    /// Resolve provider with custom environment getter.
+    pub fn provider_with_get(name: &str, get: impl Fn(&str) -> Option<String>) -> Result<SharedProvider, String> {
+        match BrokerConfig::from_get(&get) {
+            Ok(Some(broker_cfg)) => {
+                let matches_name =
+                    name == "broker" || name == broker_cfg.target || broker_cfg.name.as_deref() == Some(name);
+                if matches_name {
+                    return BrokerResolver::new(broker_cfg).provider(name);
+                }
             }
-        } else if name == "broker" {
-            return Err("broker credentials requested but SANDY_CRED_BROKER_URL is not set".to_string());
+            Err(e) => return Err(e),
+            Ok(None) => {
+                if name == "broker" {
+                    return Err("broker credentials requested but SANDY_CRED_BROKER_URL is not set".to_string());
+                }
+            }
         }
 
         let dir = sandy::trust_roots_dir().map_err(|e| format!("trust-roots dir: {e}"))?;
         let (adapter, _targets) = sandy::resolve_adapter(&dir, name)?;
         Ok(Arc::new(adapter.with_call_deadline(DAEMON_CALL_TIMEOUT)))
+    }
+}
+
+impl CredentialResolver for TrustRootResolver {
+    fn resolve(&self, name: &str, capabilities: &[String]) -> Result<(SharedProvider, Scope), String> {
+        Self::resolve_with_get(name, capabilities, |k| std::env::var(k).ok())
+    }
+
+    fn provider(&self, name: &str) -> Result<SharedProvider, String> {
+        Self::provider_with_get(name, |k| std::env::var(k).ok())
     }
 }
 
@@ -663,6 +709,53 @@ mod tests {
         Capabilities, Dispatch, HostExecutorMessage, IsolationClass, JobResult, OrchestratorMessage, Register,
         SandboxKind, host_executor_message, orchestrator_message,
     };
+
+    #[test]
+    fn broker_config_from_get_defaults_and_options() {
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "SANDY_CRED_BROKER_URL".to_string(),
+            "https://broker.example.com".to_string(),
+        );
+        env.insert("SANDY_CRED_CERT".to_string(), "/path/to/cert.pem".to_string());
+        env.insert("SANDY_CRED_KEY".to_string(), "/path/to/key.pem".to_string());
+
+        let cfg = super::BrokerConfig::from_get(|k| env.get(k).cloned())
+            .expect("valid broker config")
+            .expect("some");
+        assert_eq!(cfg.target, "api.github.com");
+        assert!(cfg.ca_path.is_none());
+        assert_eq!(cfg.targets, Vec::<String>::new());
+        assert_eq!(cfg.name, None);
+    }
+
+    #[test]
+    fn trust_root_resolver_fails_closed_on_misconfigured_broker() {
+        let mut env = std::collections::HashMap::new();
+        env.insert(
+            "SANDY_CRED_BROKER_URL".to_string(),
+            "https://broker.example.com".to_string(),
+        );
+        // SANDY_CRED_CERT and KEY are missing!
+
+        let err = match super::TrustRootResolver::resolve_with_get("broker", &[], |k| env.get(k).cloned()) {
+            Ok(_) => panic!("expected error"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("SANDY_CRED_CERT is missing"),
+            "expected missing cert error, got: {err}"
+        );
+
+        let err2 = match super::TrustRootResolver::resolve_with_get("api.github.com", &[], |k| env.get(k).cloned()) {
+            Ok(_) => panic!("expected error"),
+            Err(e) => e,
+        };
+        assert!(
+            err2.contains("SANDY_CRED_CERT is missing"),
+            "expected missing cert error, got: {err2}"
+        );
+    }
     use sandy_test_support::FakeProvider;
     use uuid::Uuid;
 
@@ -845,6 +938,7 @@ mod tests {
             shares_submitter_filesystem,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         }
     }
 
@@ -939,6 +1033,7 @@ mod tests {
                 credential: credential.map(str::to_owned),
                 cred_capabilities,
                 egress: None,
+                acp: false,
             })),
         }
     }

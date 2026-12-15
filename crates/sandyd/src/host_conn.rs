@@ -1109,6 +1109,7 @@ mod tests {
             shares_submitter_filesystem: false,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         }
     }
 
@@ -1166,6 +1167,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         registry.send_dispatch("remote-host", dispatch.clone()).await?;
 
@@ -1665,6 +1668,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         }
     }
 
@@ -2314,6 +2319,7 @@ mod tests {
             exit_code: detail.exit_code,
             console_tail: detail.console,
             result_envelope: Some(envelope.into_bytes()),
+            acp_socket: None,
         };
         assert!(
             sandy_executor_proto::Message::encoded_len(&reply) < sandy_control_proto::MAX_FRAME_LEN as usize,
@@ -2420,6 +2426,7 @@ mod tests {
             exit_code: Some(0),
             console_tail: "\u{1}".repeat(crate::envelope::MAX_CONSOLE_BYTES),
             result_envelope: Some(json.into_bytes()),
+            acp_socket: None,
         };
         assert!(
             sandy_executor_proto::Message::encoded_len(&reply) < sandy_control_proto::MAX_FRAME_LEN as usize,
@@ -2838,6 +2845,7 @@ mod tests {
             exit_code: detail.exit_code,
             console_tail: detail.console,
             result_envelope: Some(envelope.into_bytes()),
+            acp_socket: None,
         };
         let size = sandy_executor_proto::Message::encoded_len(&reply);
         assert!(

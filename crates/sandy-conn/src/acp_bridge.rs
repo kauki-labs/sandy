@@ -64,30 +64,9 @@ impl AcpHostBridge {
             .parent()
             .ok_or_else(|| AcpBridgeError::NoParent(socket_path.clone()))?;
 
-        // Verify parent directory with sandy-fsutil (O_NOFOLLOW | O_DIRECTORY | owner check)
-        // and enforce strict 0700 (no group/other read, write, or execute bits) so no other local
-        // user can traverse the directory and connect to the ACP socket.
-        let _dir_guard = sandy_fsutil::OwnedDir::open(parent)?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let parent_fd = rustix::fs::open(
-                parent,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::DIRECTORY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .map(std::fs::File::from)
-            .map_err(|e| AcpBridgeError::Io(e.into()))?;
-            let mode = parent_fd.metadata()?.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(AcpBridgeError::ParentDir(sandy_fsutil::FsError::Unsafe {
-                    path: parent.to_path_buf(),
-                    reason: format!("ACP socket parent dir must be 0700 (got {mode:#o})"),
-                }));
-            }
-        }
+        // Verify parent directory with sandy-fsutil (O_NOFOLLOW | O_DIRECTORY | owner check | 0700)
+        // so no other local user can traverse the directory and connect to the ACP socket.
+        let _dir_guard = sandy_fsutil::OwnedDir::open_private_0700(parent)?;
 
         if socket_path.exists() {
             let _ = std::fs::remove_file(&socket_path);

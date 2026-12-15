@@ -43,6 +43,7 @@ fn answer(script: Script, op: &control_request::Op) -> control_response::Result 
         control_request::Op::Submit(_) => control_response::Result::Submit(SubmitResponse {
             job_id: "job-1".to_owned(),
             attach_token: TOKEN.to_vec(),
+            acp_socket: None,
         }),
         control_request::Op::Cancel(cancel) if script.refuse_tokenless_cancel && cancel.attach_token.is_none() => {
             control_response::Result::Error(ControlError {
@@ -66,6 +67,7 @@ fn answer(script: Script, op: &control_request::Op) -> control_response::Result 
             exit_code: Some(i32::from(script.job != JobStatus::Succeeded)),
             console_tail: String::new(),
             result_envelope: None,
+            acp_socket: None,
         }),
     }
 }

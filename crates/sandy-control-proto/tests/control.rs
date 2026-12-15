@@ -29,6 +29,7 @@ use sandy_control_proto::{
     credential: None,
     cred_capabilities: Vec::new(),
     egress: None,
+    acp: false,
 }))]
 #[case(control_request::Op::Cancel(CancelRequest { job_id: "job-1".to_owned(), attach_token: Some(vec![1, 2, 3]) }))]
 #[case(control_request::Op::Attach(AttachRequest {
@@ -57,6 +58,7 @@ fn each_control_request_op_round_trips(#[case] op: control_request::Op) -> Resul
 #[case(control_response::Result::Submit(SubmitResponse {
     job_id: "job-1".to_owned(),
     attach_token: b"attach-token".to_vec(),
+    acp_socket: None,
 }))]
 #[case(control_response::Result::Cancel(CancelResponse {}))]
 #[case(control_response::Result::Attach(AttachResponse {
@@ -69,6 +71,7 @@ fn each_control_request_op_round_trips(#[case] op: control_request::Op) -> Resul
     exit_code: Some(0),
     console_tail: "hi\n".to_owned(),
     result_envelope: None,
+    acp_socket: None,
 }))]
 #[case(control_response::Result::List(ListResponse {
     jobs: vec![JobSummary {

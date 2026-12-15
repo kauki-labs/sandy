@@ -107,6 +107,14 @@ impl VmRunner {
             Self::Vfkit(backend) => backend.run(spec),
         }
     }
+
+    fn with_acp_socket(self, socket: impl Into<PathBuf>) -> Self {
+        let socket = socket.into();
+        match self {
+            Self::Qemu(backend) => Self::Qemu(backend.with_acp_socket(socket)),
+            Self::Vfkit(backend) => Self::Vfkit(backend.with_acp_socket(socket)),
+        }
+    }
 }
 
 /// A dispatch that cannot be honored, refused before anything runs.
@@ -166,6 +174,12 @@ pub enum DispatchError {
     /// A rule of the dispatch's egress policy is not a destination: an empty host or a port outside 1..=65535.
     #[error("malformed egress policy: {0}")]
     EgressPolicyInvalid(String),
+    /// A process job has no VM vsock boundary for ACP bridge.
+    #[error("a process job has no VM vsock boundary for ACP bridge")]
+    AcpUnsupported,
+    /// An ACP socket parent directory is invalid: not owned by this user, mode not 0700, or a symlink.
+    #[error("ACP socket directory is invalid: {0}")]
+    AcpSocketDirInvalid(String),
 }
 
 /// The allow-list a dispatch's egress policy names (A1, #483): `None` for no policy, `Some` (an empty list included)
@@ -724,6 +738,96 @@ fn stage_data_link_inputs(
     Ok(Some(staged))
 }
 
+/// Cleans up the per-job ACP socket and directory when dropped.
+#[derive(Debug)]
+struct AcpCleanupGuard {
+    dir: Option<PathBuf>,
+    socket: Option<PathBuf>,
+}
+
+impl Drop for AcpCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref sock) = self.socket {
+            let _ = std::fs::remove_file(sock);
+        }
+        if let Some(ref dir) = self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Set up the ACP host socket bridge directory and path for a VM dispatch.
+fn setup_acp_socket(dispatch: &Dispatch) -> Result<(PathBuf, AcpCleanupGuard), DispatchError> {
+    setup_acp_socket_in(dispatch, std::env::var_os("SANDY_ACP_SOCKET_DIR").map(PathBuf::from))
+}
+
+fn setup_acp_socket_in(
+    dispatch: &Dispatch,
+    acp_socket_dir: Option<PathBuf>,
+) -> Result<(PathBuf, AcpCleanupGuard), DispatchError> {
+    if let Some(ref sock_str) = dispatch.acp_socket
+        && !sock_str.is_empty()
+    {
+        let sock_path = PathBuf::from(sock_str);
+        let parent = sock_path
+            .parent()
+            .ok_or_else(|| DispatchError::AcpSocketDirInvalid("socket path has no parent directory".to_string()))?;
+        let _ = sandy_fsutil::OwnedDir::open_private_0700(parent)
+            .map_err(|e| DispatchError::AcpSocketDirInvalid(e.to_string()))?;
+        tracing::info!(job_id = %dispatch.job_id, acp_socket = %sock_path.display(), "exposing ACP host bridge");
+        return Ok((
+            sock_path.clone(),
+            AcpCleanupGuard {
+                dir: None,
+                socket: Some(sock_path),
+            },
+        ));
+    }
+
+    let (sock_path, cleanup_dir) = if let Some(base) = acp_socket_dir {
+        if !base.is_absolute() {
+            return Err(DispatchError::AcpSocketDirInvalid(format!(
+                "SANDY_ACP_SOCKET_DIR must be an absolute path: {}",
+                base.display()
+            )));
+        }
+        let base = std::fs::canonicalize(&base)
+            .map_err(|e| DispatchError::AcpSocketDirInvalid(format!("canonicalize {}: {e}", base.display())))?;
+        if dispatch.job_id.is_empty()
+            || !dispatch
+                .job_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(DispatchError::AcpSocketDirInvalid(format!(
+                "invalid job id for ACP socket dir: {:?}",
+                dispatch.job_id
+            )));
+        }
+        let base_dir = sandy_fsutil::OwnedDir::open_private_0700(&base)
+            .map_err(|e| DispatchError::AcpSocketDirInvalid(e.to_string()))?;
+        let job_dir = base_dir
+            .create_private_dir(&format!("acp-{}", dispatch.job_id))
+            .map_err(|e| DispatchError::AcpSocketDirInvalid(e.to_string()))?;
+        let p = job_dir.path().to_owned();
+        (p.join("acp.sock"), p)
+    } else {
+        let dir =
+            sandy_fsutil::private_staging_dir("acp").map_err(|e| DispatchError::AcpSocketDirInvalid(e.to_string()))?;
+        let p = dir.path().to_owned();
+        (p.join("acp.sock"), p)
+    };
+
+    tracing::info!(job_id = %dispatch.job_id, acp_socket = %sock_path.display(), "exposing ACP host bridge");
+    Ok((
+        sock_path.clone(),
+        AcpCleanupGuard {
+            dir: Some(cleanup_dir),
+            socket: Some(sock_path),
+        },
+    ))
+}
+
 /// Handle one [`Dispatch`]: decode its manifest, independently re-check the
 /// isolation class (defense in depth, #269 — never trust the orchestrator's
 /// placement decision alone), launch the sandbox (a trusted process, or
@@ -853,6 +957,9 @@ pub fn handle_dispatch(
             if dispatch.egress.is_some() {
                 return Err(DispatchError::EgressPolicyUnsupported.into());
             }
+            if dispatch.acp {
+                return Err(DispatchError::AcpUnsupported.into());
+            }
             let decoded = decode_argv_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
             let timeout_secs = clamp_timeout_secs(decoded.timeout_secs);
             set_deadline_from_timeout_secs(&control, timeout_secs);
@@ -905,6 +1012,11 @@ pub fn handle_dispatch(
             // A policy runs the guest behind the backend's per-run egress proxy: no NIC, exactly these destinations.
             // Checked here with the other cheap refusals, before the slow flake resolution.
             let allow = allow_list_from_policy(dispatch.egress.as_ref())?;
+            let acp_setup = if dispatch.acp {
+                Some(setup_acp_socket(dispatch)?)
+            } else {
+                None
+            };
             let decoded = decode_flake_dispatch_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
             // Before flake resolution: an oversized or unencodable spec is refused at once, not after the
             // sequential dispatch loop spent up to FLAKE_RESOLVE_TIMEOUT_SECS on it (CodeRabbit on #632).
@@ -972,7 +1084,7 @@ pub fn handle_dispatch(
                     .map_err(|e| BackendError::Spawn(format!("host LLM proxy routes: {e}")))?;
                 Vec::new()
             };
-            let backend = VmRunner::new(
+            let mut backend = VmRunner::new(
                 hypervisor_for_os(std::env::consts::OS),
                 AgentLaunch {
                     program: agent_program,
@@ -980,6 +1092,9 @@ pub fn handle_dispatch(
                 },
                 llm_routes,
             );
+            if let Some((ref sock, _)) = acp_setup {
+                backend = backend.with_acp_socket(sock);
+            }
             let spec = RunSpec {
                 digests: dispatch.digests,
                 egress: allow.as_ref(),
@@ -1555,6 +1670,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         // A plain reaper (no bus/mount isolation): the exact host state this
         // gate exists to refuse an untrusted job on.
@@ -1606,6 +1723,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -1650,6 +1769,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: data_token,
             egress: None,
+            acp: false,
+            acp_socket: None,
         })
     }
 
@@ -2023,6 +2144,204 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_process_dispatch_with_acp_is_refused_as_unsupported() -> anyhow::Result<()> {
+        let dispatch = Dispatch {
+            backend: sandy_executor_proto::SandboxKind::Process.into(),
+            acp: true,
+            ..process_dispatch_with_data_token(Vec::new(), "127.0.0.1:9000")?
+        };
+        let rt = tokio::runtime::Handle::current();
+        let containment = Box::new(sandy_test_support::FakeContainment::available());
+        let err = tokio::task::spawn_blocking(move || {
+            handle_dispatch(
+                &dispatch,
+                containment,
+                PathBuf::from("/nonexistent/sandy-agent"),
+                rt,
+                true,
+                sandy_api::backend::RunControl::with_timeout_secs(60),
+                test_mesh_tls_config(),
+            )
+        })
+        .await
+        .context("the blocking dispatch task")?
+        .expect_err("acp on process must be refused");
+        assert!(
+            matches!(err, HandleDispatchError::Dispatch(DispatchError::AcpUnsupported)),
+            "expected AcpUnsupported, got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_vm_dispatch_with_invalid_acp_socket_dir_fails_closed() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = tempfile::tempdir()?;
+        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o755))?;
+        let invalid_sock = temp_dir.path().join("acp.sock");
+
+        let dispatch = Dispatch {
+            backend: sandy_executor_proto::SandboxKind::Vm.into(),
+            acp: true,
+            acp_socket: Some(invalid_sock.to_string_lossy().to_string()),
+            manifest_encoding: MANIFEST_ENCODING_FLAKE_V1.to_string(),
+            manifest: b"{}".to_vec(),
+            ..process_dispatch_with_data_token(Vec::new(), "127.0.0.1:9000")?
+        };
+        let rt = tokio::runtime::Handle::current();
+        let containment = Box::new(sandy_test_support::FakeContainment::available());
+        let err = tokio::task::spawn_blocking(move || {
+            handle_dispatch(
+                &dispatch,
+                containment,
+                PathBuf::from("/nonexistent/sandy-agent"),
+                rt,
+                true,
+                sandy_api::backend::RunControl::with_timeout_secs(60),
+                test_mesh_tls_config(),
+            )
+        })
+        .await
+        .context("the blocking dispatch task")?
+        .expect_err("invalid acp socket dir must be refused fail-closed");
+        assert!(
+            matches!(
+                err,
+                HandleDispatchError::Dispatch(DispatchError::AcpSocketDirInvalid(_))
+            ),
+            "expected AcpSocketDirInvalid, got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_refuses_symlink_parent_dir() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let target_dir = temp_dir.path().join("target");
+        std::fs::create_dir(&target_dir)?;
+        let link_dir = temp_dir.path().join("symlink_dir");
+        std::os::unix::fs::symlink(&target_dir, &link_dir)?;
+
+        let dispatch = Dispatch {
+            job_id: "test-symlink".to_string(),
+            acp: true,
+            acp_socket: Some(link_dir.join("acp.sock").display().to_string()),
+            ..Default::default()
+        };
+        let err = setup_acp_socket(&dispatch).expect_err("symlink parent dir must be refused");
+        assert!(matches!(err, DispatchError::AcpSocketDirInvalid(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_staging_cleans_up_on_drop() -> anyhow::Result<()> {
+        let dispatch = Dispatch {
+            job_id: "test-staging-cleanup".to_string(),
+            acp: true,
+            acp_socket: None,
+            ..Default::default()
+        };
+        let (sock_path, guard) = setup_acp_socket(&dispatch)?;
+        let parent = sock_path.parent().unwrap();
+        assert!(parent.exists(), "acp parent dir must exist");
+        drop(guard);
+        assert!(!parent.exists(), "acp parent dir must be removed on drop");
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_caller_provided_preserves_parent_dir_on_drop() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let sock_path = temp_dir.path().join("acp.sock");
+        std::fs::write(&sock_path, b"test-socket")?;
+        assert!(sock_path.exists());
+
+        let dispatch = Dispatch {
+            job_id: "test-caller-dir".to_string(),
+            acp: true,
+            acp_socket: Some(sock_path.display().to_string()),
+            ..Default::default()
+        };
+        let (resolved_sock, guard) = setup_acp_socket(&dispatch)?;
+        assert_eq!(resolved_sock, sock_path);
+        drop(guard);
+        assert!(!sock_path.exists(), "socket file must be unlinked on drop");
+        assert!(
+            temp_dir.path().exists(),
+            "caller parent dir must NOT be removed on drop"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_refuses_invalid_or_traversal_job_id() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let base = Some(temp_dir.path().to_path_buf());
+
+        for bad_id in [
+            "",
+            "../traversal",
+            "foo/bar",
+            "foo..bar",
+            "job with spaces",
+            "job@bad!",
+            "job;evil",
+        ] {
+            let dispatch = Dispatch {
+                job_id: bad_id.to_string(),
+                acp: true,
+                acp_socket: None,
+                ..Default::default()
+            };
+            let err = setup_acp_socket_in(&dispatch, base.clone())
+                .expect_err(&format!("expected failure for bad job_id: {bad_id}"));
+            assert!(
+                matches!(err, DispatchError::AcpSocketDirInvalid(_)),
+                "expected AcpSocketDirInvalid for {bad_id}, got {err:?}"
+            );
+        }
+
+        let valid_dispatch = Dispatch {
+            job_id: "valid_job-123".to_string(),
+            acp: true,
+            acp_socket: None,
+            ..Default::default()
+        };
+        let (sock, guard) = setup_acp_socket_in(&valid_dispatch, base)?;
+        let job_dir = sock.parent().unwrap();
+        assert!(job_dir.exists(), "job dir should be created");
+        drop(guard);
+        assert!(!job_dir.exists(), "job dir should be removed on drop");
+
+        Ok(())
+    }
+
+    #[test]
+    fn setup_acp_socket_refuses_relative_base() -> anyhow::Result<()> {
+        let dispatch = Dispatch {
+            job_id: "test-relative-base".to_string(),
+            acp: true,
+            acp_socket: None,
+            ..Default::default()
+        };
+        let err = setup_acp_socket_in(&dispatch, Some(PathBuf::from("relative/path")))
+            .expect_err("relative base must be refused");
+        assert!(matches!(err, DispatchError::AcpSocketDirInvalid(_)));
+        assert!(err.to_string().contains("absolute path"));
+        Ok(())
+    }
+
     /// A2b (#483): the report the executor sends is `sandy::proxy_receipt_result` in its wire shape, one row per way a
     /// proxy-mode run can end, so the daemon's receipt reads the same fact the direct path's does.
     #[test]
@@ -2098,6 +2417,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2144,6 +2465,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2202,6 +2525,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2244,6 +2569,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2288,6 +2615,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();
@@ -2344,6 +2673,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
         let rt = tokio::runtime::Handle::current();

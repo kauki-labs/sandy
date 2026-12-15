@@ -335,6 +335,7 @@ async fn submit(state: &Arc<State>, client: &Client, req: Request<Incoming>) -> 
         credential: None,
         cred_capabilities: Vec::new(),
         egress: None,
+        acp: false,
     };
     let control_response::Result::Submit(done) = rpc(state, control_request::Op::Submit(submit)).await? else {
         return Err(UNAVAILABLE);

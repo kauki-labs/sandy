@@ -185,6 +185,7 @@ fn to_wire_capabilities(
         transfer,
         // Declared only with VM capability: a process job has no egress boundary to apply a policy with.
         egress_proxy: vm_available && egress_proxy,
+        acp_bridge: true,
     }
 }
 

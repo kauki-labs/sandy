@@ -102,6 +102,7 @@ mod tests {
             exit_code: None,
             console_tail: String::new(),
             result_envelope: envelope.map(|e| serde_json::to_vec(&e).unwrap_or_default()),
+            acp_socket: None,
         }
     }
 

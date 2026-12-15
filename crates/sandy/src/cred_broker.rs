@@ -92,8 +92,10 @@ pub fn read_client_key_0600(path: &Path) -> Result<Zeroizing<Vec<u8>>, CredError
 
 #[derive(Serialize)]
 struct ScopeNarrow {
-    repositories: Vec<String>,
-    permissions: HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repositories: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    permissions: Option<HashMap<String, String>>,
 }
 
 #[derive(Serialize)]
@@ -202,7 +204,7 @@ impl BrokerCredentialProvider {
         target: impl Into<String>,
         cert_path: &Path,
         key_path: &Path,
-        ca_path: &Path,
+        ca_path: Option<&Path>,
     ) -> Result<Self, CredError> {
         Self::with_call_deadline(broker_url, target, cert_path, key_path, ca_path, CALL_DEADLINE)
     }
@@ -216,14 +218,12 @@ impl BrokerCredentialProvider {
         target: impl Into<String>,
         cert_path: &Path,
         key_path: &Path,
-        ca_path: &Path,
+        ca_path: Option<&Path>,
         call_deadline: Duration,
     ) -> Result<Self, CredError> {
         let key_pem = read_client_key_0600(key_path)?;
         let cert_pem = std::fs::read(cert_path)
             .map_err(|e| CredError::Mint(format!("read client cert {}: {e}", cert_path.display())))?;
-        let ca_pem =
-            std::fs::read(ca_path).map_err(|e| CredError::Mint(format!("read CA cert {}: {e}", ca_path.display())))?;
 
         let mut combined_pem = Vec::with_capacity(cert_pem.len() + 1 + key_pem.len());
         combined_pem.extend_from_slice(&cert_pem);
@@ -233,14 +233,20 @@ impl BrokerCredentialProvider {
         let identity = reqwest::Identity::from_pem(&combined_pem)
             .map_err(|e| CredError::Mint(format!("parse mTLS identity: {e}")))?;
 
-        let ca_cert = reqwest::Certificate::from_pem(&ca_pem)
-            .map_err(|e| CredError::Mint(format!("parse CA certificate: {e}")))?;
-
-        let client = reqwest::Client::builder()
+        let mut client_builder = reqwest::Client::builder()
             .use_rustls_tls()
             .identity(identity)
-            .add_root_certificate(ca_cert)
-            .timeout(call_deadline)
+            .timeout(call_deadline);
+
+        if let Some(ca) = ca_path {
+            let ca_pem =
+                std::fs::read(ca).map_err(|e| CredError::Mint(format!("read CA cert {}: {e}", ca.display())))?;
+            let ca_cert = reqwest::Certificate::from_pem(&ca_pem)
+                .map_err(|e| CredError::Mint(format!("parse CA certificate: {e}")))?;
+            client_builder = client_builder.add_root_certificate(ca_cert);
+        }
+
+        let client = client_builder
             .build()
             .map_err(|e| CredError::Mint(format!("build mTLS reqwest client: {e}")))?;
 
@@ -283,13 +289,15 @@ impl CredentialProvider for BrokerCredentialProvider {
         let repos: Vec<String> = scope.targets.iter().map(|t| bare_repo(&t.0)).collect();
         let perms: HashMap<String, String> = render_github_permissions(&scope.capabilities).into_iter().collect();
 
-        let scope_narrow = if repos.is_empty() && perms.is_empty() {
-            None
-        } else {
-            Some(ScopeNarrow {
-                repositories: repos,
-                permissions: perms,
-            })
+        let repositories = if repos.is_empty() { None } else { Some(repos) };
+        let permissions = if perms.is_empty() { None } else { Some(perms) };
+
+        let scope_narrow = match (repositories, permissions) {
+            (None, None) => None,
+            (r, p) => Some(ScopeNarrow {
+                repositories: r,
+                permissions: p,
+            }),
         };
 
         let body = CreateLeaseBody {

@@ -155,6 +155,8 @@ pub struct JobDetail {
     /// A bounded tail of the job's own stdout/stderr, empty until a run
     /// reports one back.
     pub console: String,
+    /// Host ACP Unix domain socket path exposed for this job, if opted in.
+    pub acp_socket: Option<String>,
 }
 
 /// The `jobs` table behind a single `rusqlite` connection.
@@ -293,6 +295,8 @@ impl JobStore {
         // The API client the broker submitted the job for (#888): NULL for a job submitted by any other caller, and for
         // a row from before this column existed. The store writes it into the receipt of every terminal envelope.
         ensure_column(&conn, "client_id", "ALTER TABLE jobs ADD COLUMN client_id TEXT")?;
+        // Host ACP Unix domain socket path (#ACP bridge): NULL for a job without ACP bridge opted in.
+        ensure_column(&conn, "acp_socket", "ALTER TABLE jobs ADD COLUMN acp_socket TEXT")?;
         Ok(Self {
             conn: Mutex::new(conn),
             max_rows: None,
@@ -324,7 +328,7 @@ impl JobStore {
         manifest: &[u8],
         manifest_encoding: &str,
     ) -> Result<InsertOutcome, StoreError> {
-        self.insert_pending_for(job_id, manifest, manifest_encoding, None)
+        self.insert_pending_for(job_id, manifest, manifest_encoding, None, None)
     }
 
     /// [`JobStore::insert_pending`] for a job the broker submitted for an API client (#888): the client id is written
@@ -338,6 +342,7 @@ impl JobStore {
         manifest: &[u8],
         manifest_encoding: &str,
         client_id: Option<&str>,
+        acp_socket: Option<&str>,
     ) -> Result<InsertOutcome, StoreError> {
         let conn = self.lock();
         // CF-M-2: counted under the same lock the insert itself takes, so a
@@ -351,8 +356,9 @@ impl JobStore {
         }
         let now = now_unix();
         conn.execute(
-            "INSERT INTO jobs (job_id, status, manifest, manifest_encoding, created_at, updated_at, client_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+            "INSERT INTO jobs (job_id, status, manifest, manifest_encoding, created_at, updated_at, client_id, \
+             acp_socket)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
             (
                 job_id,
                 status_name(JobStatus::Pending),
@@ -360,6 +366,7 @@ impl JobStore {
                 manifest_encoding,
                 now,
                 client_id,
+                acp_socket,
             ),
         )?;
         Ok(InsertOutcome::Inserted)
@@ -583,7 +590,7 @@ impl JobStore {
         Ok(Transition::Applied)
     }
 
-    /// `job_id`'s status plus any terminal detail (exit code, console tail), or
+    /// `job_id`'s status plus any terminal detail (exit code, console tail, acp socket), or
     /// `None` if no such job exists.
     ///
     /// # Errors
@@ -592,24 +599,70 @@ impl JobStore {
     pub fn detail(&self, job_id: &str) -> Result<Option<JobDetail>, StoreError> {
         let conn = self.lock();
         match conn.query_row(
-            "SELECT status, exit_code, console FROM jobs WHERE job_id = ?1",
+            "SELECT status, exit_code, console, acp_socket FROM jobs WHERE job_id = ?1",
             [job_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<i32>>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             },
         ) {
-            Ok((raw_status, exit_code, console)) => Ok(Some(JobDetail {
+            Ok((raw_status, exit_code, console, acp_socket)) => Ok(Some(JobDetail {
                 status: parse_status(job_id, &raw_status)?,
                 exit_code,
                 console,
+                acp_socket,
             })),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Record the host ACP socket path allocated for `job_id`.
+    ///
+    /// # Errors
+    /// [`StoreError::Sqlite`] if the update fails.
+    pub fn set_acp_socket(&self, job_id: &str, socket: &str) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE jobs SET acp_socket = ?1, updated_at = ?2 WHERE job_id = ?3",
+            (socket, now_unix(), job_id),
+        )?;
+        Ok(())
+    }
+
+    /// Read the host ACP socket path for `job_id`, or `None` if no job exists or no socket was allocated.
+    ///
+    /// # Errors
+    /// [`StoreError::Sqlite`] if the query fails.
+    pub fn acp_socket(&self, job_id: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock();
+        match conn.query_row("SELECT acp_socket FROM jobs WHERE job_id = ?1", [job_id], |row| {
+            row.get::<_, Option<String>>(0)
+        }) {
+            Ok(socket) => Ok(socket),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Host ACP socket paths of jobs that are currently active (Pending or Running).
+    pub fn active_acp_sockets(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT acp_socket FROM jobs WHERE acp_socket IS NOT NULL AND status IN (?1, ?2)")?;
+        let rows = stmt.query_map(
+            (status_name(JobStatus::Pending), status_name(JobStatus::Running)),
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut sockets = Vec::new();
+        for socket in rows {
+            sockets.push(socket?);
+        }
+        Ok(sockets)
     }
 
     /// The terminal result envelope the daemon recorded for `job_id` (A2 of #483), or `None` while the job is not
@@ -1101,6 +1154,7 @@ mod tests {
                 status: JobStatus::Succeeded,
                 exit_code: Some(0),
                 console: "hi\n".to_owned(),
+                acp_socket: None,
             })
         );
         Ok(())
@@ -1293,6 +1347,7 @@ mod tests {
                 status: JobStatus::Succeeded,
                 exit_code: Some(0),
                 console: "hi\n".to_owned(),
+                acp_socket: None,
             })
         );
         Ok(())

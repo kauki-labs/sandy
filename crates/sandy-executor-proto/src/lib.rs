@@ -259,6 +259,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         };
         let rendered = format!("{dispatch:?}");
 
@@ -298,6 +300,7 @@ mod tests {
                     shares_submitter_filesystem: false,
                     transfer: false,
                     egress_proxy: false,
+                    acp_bridge: false,
                 }),
             })),
         };
@@ -375,6 +378,8 @@ mod tests {
                     secrets: Vec::new(),
                     data_link_token: Vec::new(),
                     egress: None,
+                    acp: false,
+                    acp_socket: None,
                 })),
             },
         )
@@ -489,6 +494,39 @@ mod tests {
                 host_id: "remote-host".to_owned(),
                 capabilities: Some(Capabilities {
                     transfer: true,
+                    ..Capabilities::default()
+                }),
+            })),
+        };
+        write_frame(&mut write_side, &message).await?;
+        let decoded: HostExecutorMessage = read_frame(&mut read_side)
+            .await?
+            .context("expected a frame, got a clean close")?;
+        assert_eq!(decoded, message);
+        Ok(())
+    }
+
+    #[test]
+    fn a_capabilities_message_without_acp_bridge_decodes_as_no_acp_bridge() -> anyhow::Result<()> {
+        assert!(!Capabilities::default().acp_bridge);
+        let old_wire = Capabilities {
+            shares_submitter_filesystem: true,
+            ..Capabilities::default()
+        }
+        .encode_to_vec();
+        let decoded = Capabilities::decode(old_wire.as_slice()).context("decode")?;
+        assert!(!decoded.acp_bridge);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_register_declaring_acp_bridge_round_trips_through_the_frame_codec() -> anyhow::Result<()> {
+        let (mut write_side, mut read_side) = tokio::io::duplex(4096);
+        let message = HostExecutorMessage {
+            op: Some(host_executor_message::Op::Register(Register {
+                host_id: "remote-host".to_owned(),
+                capabilities: Some(Capabilities {
+                    acp_bridge: true,
                     ..Capabilities::default()
                 }),
             })),

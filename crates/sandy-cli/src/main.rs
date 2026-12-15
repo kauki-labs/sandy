@@ -122,6 +122,9 @@ enum Command {
         /// `read-pr` | `write-pr` (repeatable; default `read-code`).
         #[arg(long = "cred-capability")]
         cred_capability: Vec<String>,
+        /// Opt into the ACP (Agent Client Protocol) host Unix socket bridge.
+        #[arg(long)]
+        acp: bool,
         /// The trailing `-- CMD ARGS...` guest command.
         #[arg(last = true)]
         command: Vec<String>,
@@ -332,6 +335,9 @@ enum DaemonOp {
         /// otherwise.
         #[arg(long)]
         digests: bool,
+        /// Opt into the ACP (Agent Client Protocol) host Unix socket bridge.
+        #[arg(long)]
+        acp: bool,
         /// Block until the job ends, print its status with the result envelope and exit by band (`0` succeeded, `1`
         /// failed or cancelled, `3` an infrastructure fault), as `sandy run` does. Ctrl-C (or SIGTERM) cancels the
         /// job.
@@ -1263,6 +1269,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
             credential,
             cred_capability,
             digests,
+            acp,
             ..
         } => {
             // clap's `required_unless_present = "flake"`/`conflicts_with`
@@ -1307,6 +1314,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
                 credential,
                 cred_capabilities: cred_capability,
                 egress: submit_egress,
+                acp,
             })
         }
         DaemonOp::Cancel { job_id } => {
@@ -1362,21 +1370,26 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
             sandy_cli::attach::persist_attach_token(&r.job_id, &r.attach_token);
             match wait_bound {
                 // `--wait`: the job is the client's own, so an interrupt cancels it; only the final report prints.
-                Some(bound) => match interrupts {
-                    Some(interrupts) => {
-                        wait_and_report(
-                            stream,
-                            &socket,
-                            &r.job_id,
-                            Some(r.attach_token.clone()),
-                            bound,
-                            output,
-                            interrupts,
-                        )
-                        .await
+                Some(bound) => {
+                    if let Some(sock) = &r.acp_socket {
+                        eprintln!("sandy: acp socket: {sock}");
                     }
-                    None => ProcessExit::InfraFault.code(),
-                },
+                    match interrupts {
+                        Some(interrupts) => {
+                            wait_and_report(
+                                stream,
+                                &socket,
+                                &r.job_id,
+                                Some(r.attach_token.clone()),
+                                bound,
+                                output,
+                                interrupts,
+                            )
+                            .await
+                        }
+                        None => ProcessExit::InfraFault.code(),
+                    }
+                }
                 None => succeed_or(emit(&SubmittedJob::from(&r), output)),
             }
         }
@@ -1594,6 +1607,7 @@ fn dispatch(command: Command, output: OutputFormat) -> i32 {
             digests,
             credential,
             cred_capability,
+            acp,
             command,
         } => dispatch_daemon(
             DaemonOp::Submit {
@@ -1619,6 +1633,7 @@ fn dispatch(command: Command, output: OutputFormat) -> i32 {
                 cred_capability,
                 allow,
                 digests,
+                acp,
                 wait: true,
                 wait_timeout: run_wait_bound(timeout),
             },
@@ -1718,6 +1733,34 @@ mod tests {
         };
         assert!(parse(&["--digests"])?);
         assert!(!parse(&[])?);
+        Ok(())
+    }
+
+    #[test]
+    fn acp_flag_parses_on_submit_and_run() -> anyhow::Result<()> {
+        let submit_acp = match Cli::try_parse_from([
+            "sandy",
+            "daemon",
+            "submit",
+            "github:acme/guest",
+            "--isolation-class",
+            "trusted",
+            "--acp",
+        ])?
+        .command
+        {
+            Command::Daemon {
+                op: DaemonOp::Submit { acp, .. },
+            } => acp,
+            _ => anyhow::bail!("not a daemon submit"),
+        };
+        assert!(submit_acp);
+
+        let run_acp = match Cli::try_parse_from(["sandy", "run", "github:acme/guest", "--acp"])?.command {
+            Command::Run { acp, .. } => acp,
+            _ => anyhow::bail!("not a run"),
+        };
+        assert!(run_acp);
         Ok(())
     }
 

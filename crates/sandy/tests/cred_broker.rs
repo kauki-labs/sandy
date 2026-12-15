@@ -13,8 +13,8 @@ use std::{
 use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sandy::{
-    BrokerCredentialProvider, Capability, CredError, CredentialBracket, DirFingerprint, Scope, StagingTarget, Target,
-    read_client_key_0600,
+    BrokerCredentialProvider, Capability, CredError, CredentialBracket, CredentialProvider, DirFingerprint, Scope,
+    StagingTarget, Target, read_client_key_0600,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -82,6 +82,7 @@ struct FakeBroker {
     addr: SocketAddr,
     leases_created: Arc<Mutex<Vec<String>>>,
     leases_deleted: Arc<Mutex<Vec<String>>>,
+    post_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
     status_override: Arc<Mutex<Option<u16>>>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -116,12 +117,14 @@ impl FakeBroker {
 
         let leases_created = Arc::new(Mutex::new(Vec::new()));
         let leases_deleted = Arc::new(Mutex::new(Vec::new()));
+        let post_bodies = Arc::new(Mutex::new(Vec::new()));
         let status_override = Arc::new(Mutex::new(None));
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
 
         let created_clone = Arc::clone(&leases_created);
         let deleted_clone = Arc::clone(&leases_deleted);
+        let bodies_clone = Arc::clone(&post_bodies);
         let status_clone = Arc::clone(&status_override);
 
         let thread = std::thread::spawn(move || {
@@ -156,6 +159,7 @@ impl FakeBroker {
                             let acceptor = acceptor.clone();
                             let created = Arc::clone(&created_clone);
                             let deleted = Arc::clone(&deleted_clone);
+                            let bodies = Arc::clone(&bodies_clone);
                             let status_ov = Arc::clone(&status_clone);
 
                             tokio::spawn(async move {
@@ -166,10 +170,32 @@ impl FakeBroker {
                                         return;
                                     }
                                 };
-                                let mut buf = [0u8; 4096];
-                                let Ok(n) = tls_stream.read(&mut buf).await else { return };
-                                if n == 0 { return; }
-                                let request = String::from_utf8_lossy(&buf[..n]);
+                                let mut buf = Vec::new();
+                                let mut temp = [0u8; 1024];
+                                let (header_len, content_len) = loop {
+                                    let Ok(n) = tls_stream.read(&mut temp).await else { return };
+                                    if n == 0 { return; }
+                                    buf.extend_from_slice(&temp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                                        let mut cl = 0;
+                                        for line in headers_str.lines() {
+                                            if let Some((k, v)) = line.split_once(':')
+                                                && k.trim().eq_ignore_ascii_case("content-length")
+                                            {
+                                                cl = v.trim().parse::<usize>().unwrap_or(0);
+                                            }
+                                        }
+                                        break (pos + 4, cl);
+                                    }
+                                };
+                                while buf.len() < header_len + content_len {
+                                    let Ok(n) = tls_stream.read(&mut temp).await else { return };
+                                    if n == 0 { break; }
+                                    buf.extend_from_slice(&temp[..n]);
+                                }
+                                let request = String::from_utf8_lossy(&buf[..header_len]);
+                                let body_bytes = &buf[header_len..header_len + content_len];
 
                                 let status_to_return = *status_ov.lock().unwrap();
                                 if let Some(status) = status_to_return {
@@ -181,6 +207,9 @@ impl FakeBroker {
                                 if request.starts_with("POST /v1/leases") {
                                     let lease_id = "lease-test-123".to_string();
                                     created.lock().unwrap().push(lease_id.clone());
+                                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body_bytes) {
+                                        bodies.lock().unwrap().push(v);
+                                    }
                                     let body = serde_json::json!({
                                         "lease_id": lease_id,
                                         "token": "ghp_fake_secret_token_val",
@@ -217,6 +246,7 @@ impl FakeBroker {
             addr,
             leases_created,
             leases_deleted,
+            post_bodies,
             status_override,
             stop_tx: Some(stop_tx),
             thread: Some(thread),
@@ -300,7 +330,7 @@ fn test_broker_provider_mint_revoke_and_bracket_lifecycle() -> anyhow::Result<()
         "owner/repo".to_string(),
         &cert_path,
         &key_path,
-        &ca_path,
+        Some(&ca_path),
     )?);
 
     let target = make_staging_target(dir.path())?;
@@ -367,7 +397,7 @@ fn test_bracket_drop_sends_delete_and_cleans_up() -> anyhow::Result<()> {
         "owner/repo".to_string(),
         &cert_path,
         &key_path,
-        &ca_path,
+        Some(&ca_path),
     )?);
 
     let target = make_staging_target(dir.path())?;
@@ -419,7 +449,7 @@ fn test_broker_adversarial_failures_fail_closed() -> anyhow::Result<()> {
         "owner/repo".to_string(),
         &cert_path,
         &key_path,
-        &ca_path,
+        Some(&ca_path),
     )?);
     let target1 = make_staging_target(dir.path())?;
     let err_unreachable = CredentialBracket::mint_and_stage(
@@ -440,7 +470,7 @@ fn test_broker_adversarial_failures_fail_closed() -> anyhow::Result<()> {
         "owner/repo".to_string(),
         &cert_path,
         &key_path,
-        &ca_path,
+        Some(&ca_path),
     )?);
     let target2 = make_staging_target(dir.path())?;
     let err_forbidden = CredentialBracket::mint_and_stage(
@@ -467,6 +497,57 @@ fn test_broker_adversarial_failures_fail_closed() -> anyhow::Result<()> {
     .unwrap_err();
     assert!(matches!(err_server_error, CredError::Mint(_)));
     assert!(!target3.dir.join("GITHUB_TOKEN").exists());
+
+    Ok(())
+}
+
+#[test]
+fn test_broker_provider_optional_ca_none() -> anyhow::Result<()> {
+    let bundle = generate_certs()?;
+    let dir = tempfile::tempdir()?;
+    let cert_path = dir.path().join("client.crt");
+    let key_path = dir.path().join("client.key");
+    write_file_with_mode(&cert_path, &bundle.client_cert_pem, 0o644)?;
+    write_file_with_mode(&key_path, &bundle.client_key_pem, 0o600)?;
+
+    let _provider =
+        BrokerCredentialProvider::new("https://127.0.0.1:8443", "api.github.com", &cert_path, &key_path, None)?;
+    Ok(())
+}
+
+#[test]
+fn test_broker_provider_scope_narrow_wire_format() -> anyhow::Result<()> {
+    let bundle = generate_certs()?;
+    let broker = FakeBroker::start(&bundle)?;
+
+    let dir = tempfile::tempdir()?;
+    let ca_path = dir.path().join("ca.pem");
+    let cert_path = dir.path().join("client.crt");
+    let key_path = dir.path().join("client.key");
+
+    write_file_with_mode(&ca_path, &bundle.ca_cert_pem, 0o644)?;
+    write_file_with_mode(&cert_path, &bundle.client_cert_pem, 0o644)?;
+    write_file_with_mode(&key_path, &bundle.client_key_pem, 0o600)?;
+
+    let broker_url = format!("https://localhost:{}", broker.addr.port());
+    let provider = BrokerCredentialProvider::new(broker_url, "api.github.com", &cert_path, &key_path, Some(&ca_path))?;
+
+    // 1. Mint with empty targets, only ReadCode capability
+    let scope_empty_targets = Scope {
+        targets: vec![],
+        capabilities: vec![Capability::ReadCode],
+    };
+    let _ = provider.mint(&scope_empty_targets, Duration::from_secs(60))?;
+
+    let bodies = broker.post_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    let scope_narrow = body.get("scope_narrow").expect("scope_narrow present");
+    assert!(
+        scope_narrow.get("repositories").is_none(),
+        "repositories must be omitted when scope.targets is empty, but was {:?}",
+        scope_narrow.get("repositories")
+    );
 
     Ok(())
 }

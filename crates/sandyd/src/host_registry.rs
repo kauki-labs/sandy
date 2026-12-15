@@ -458,6 +458,7 @@ impl HostRegistry {
             needs,
             false,
             false,
+            false,
             RootedPaths::default(),
         )
     }
@@ -472,6 +473,7 @@ impl HostRegistry {
     /// over the data link. The two are decided apart: a rooted input beside an unrooted secret needs no `path_root`
     /// on a transfer host.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_host_egress(
         &self,
         required_isolation_class: i32,
@@ -479,6 +481,7 @@ impl HostRegistry {
         needs: PathNeeds,
         require_egress_proxy: bool,
         require_digests: bool,
+        require_acp: bool,
         rooted: RootedPaths,
     ) -> Option<PlacementCandidate> {
         if required_isolation_class == i32::from(IsolationClass::Unspecified) {
@@ -523,6 +526,7 @@ impl HostRegistry {
                         .contains(&required_sandbox_kind)
                     && (!require_egress_proxy || host.capabilities.egress_proxy)
                     && (!require_digests || host.capabilities.digests)
+                    && (!require_acp || host.capabilities.acp_bridge)
                     && match needs {
                         PathNeeds::Anywhere => true,
                         PathNeeds::SharedFilesystem => {
@@ -722,6 +726,7 @@ mod tests {
             shares_submitter_filesystem: false,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         }
     }
 
@@ -736,6 +741,7 @@ mod tests {
             shares_submitter_filesystem: false,
             transfer: false,
             egress_proxy: false,
+            acp_bridge: false,
         }
     }
 
@@ -763,6 +769,8 @@ mod tests {
             secrets: Vec::new(),
             data_link_token: Vec::new(),
             egress: None,
+            acp: false,
+            acp_socket: None,
         }
     }
 
