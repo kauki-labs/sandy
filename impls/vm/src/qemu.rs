@@ -863,7 +863,7 @@ fn start_qemu_acp_bridge(_host_socket: PathBuf, _cid: u32) -> Result<AcpBridgeGu
 /// Start the host comms-mcp vsock relay listening on host vsock `:5004` and forwarding to `host_socket`.
 #[cfg(target_os = "linux")]
 fn start_qemu_comms_relay(host_socket: PathBuf, cid: u32) -> Result<CommsRelayGuard, BackendError> {
-    CommsRelayGuard::start_vsock(host_socket, cid).map_err(BackendError::Spawn)
+    CommsRelayGuard::start_vsock(host_socket, cid)
 }
 
 /// No host `AF_VSOCK` off Linux: [`QemuBackend::run`] refuses comms relay mode first.
