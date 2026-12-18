@@ -5,6 +5,13 @@
 {{- if not .Values.sandyd.meshAllowlist -}}
 {{- fail "sandyd.meshAllowlist is required and must not be empty (INV-7)" -}}
 {{- end -}}
+{{- if not (contains "=" .Values.sandyd.meshAllowlist) -}}
+{{- fail "sandyd.meshAllowlist entries must use ip=<64-hex-fingerprint> format (decision 20)" -}}
+{{- end -}}
+{{- $initImage := required "initImage (@sha256:...) is required" .Values.initImage -}}
+{{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $initImage) -}}
+{{- fail "initImage must be pinned by immutable @sha256:... digest (INV-4)" -}}
+{{- end -}}
 {{- $isLoopback := or (hasPrefix "127." .Values.broker.listen) (hasPrefix "localhost:" .Values.broker.listen) (hasPrefix "[::1]" .Values.broker.listen) (hasPrefix "::1" .Values.broker.listen) -}}
 {{- if not $isLoopback -}}
   {{- if not (and .Values.broker.tls .Values.broker.tls.enabled) -}}
@@ -77,6 +84,30 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # Kubernetes mounts ConfigMap files with fsGroup g+r (0440), while sandy-broker enforces
+        # strict mode 0400/0600 (mode & 0077 == 0). Stage clients.json as UID 65532 mode 0400.
+        - name: stage-broker-clients
+          image: {{ $initImage | quote }}
+          command: ["sh", "-eu", "-c", "cp /etc/sandy-broker-cm/clients.json /run/sandyd/clients.json && chmod 0400 /run/sandyd/clients.json"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: broker-config
+              mountPath: /etc/sandy-broker-cm
+              readOnly: true
+            - name: run-sandyd
+              mountPath: /run/sandyd
       containers:
         - name: sandyd
           image: "{{ .Values.image.repository }}@{{ $digest }}"
@@ -129,7 +160,7 @@ spec:
             - "--control-socket=/run/sandyd/broker.sock"
             - "--state-dir=/var/lib/sandyd/broker-state"
             - "--bind={{ .Values.broker.listen }}"
-            - "--clients-file=/etc/sandy-broker/clients.json"
+            - "--clients-file=/run/sandyd/clients.json"
             {{- if and .Values.broker.tls .Values.broker.tls.enabled }}
             - "--tls-identity-dir={{ .Values.broker.tls.identityDir | default "/var/lib/sandyd/broker-tls" }}"
             {{- end }}
@@ -160,9 +191,6 @@ spec:
               mountPath: /run/sandyd
             - name: data
               mountPath: /var/lib/sandyd
-            - name: broker-config
-              mountPath: /etc/sandy-broker
-              readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:

@@ -3,12 +3,13 @@ image:
   repository: registry.apps.int.kauki.xyz/sandyd
   # digest must be an immutable @sha256:... reference. Mutable tags are forbidden (INV-4).
   digest: ""
+initImage: "docker.io/library/busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d"
 service:
   loadBalancerIP: "192.168.1.248"
 sandyd:
   meshPort: 7443
   agentLinkPort: 7444
-  # SANDY_MESH_ALLOWLIST: comma-separated hex fingerprints of authorized mesh host-executors
+  # SANDY_MESH_ALLOWLIST: comma-separated ip=<64-hex-fingerprint> entries (decision 20)
   meshAllowlist: ""
   resources:
     requests:
@@ -28,7 +29,7 @@ broker:
     - id: "xmpp-agent"
       certs:
         - sha256: "0000000000000000000000000000000000000000000000000000000000000000"
-      max_isolation_class: "microvm"
+      max_isolation_class: "untrusted"
       roots: []
   # Alternatively, provide raw clients JSON string:
   # clientsJson: ""
