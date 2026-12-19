@@ -27,6 +27,9 @@ The owner's answers on #749:
    GitHub App keys. It has three delivery modes: A, a proxied call; B, a leased copy; C, an OIDC identity token.
 2. One injector or one per run: moot, there is no injector.
 3. A component that terminates TLS and reads guest plaintext is not acceptable. Redesign without it.
+   _Clarified 2026-12-19 by the owner ([`operator-egress-policy-and-telemetry.md`](operator-egress-policy-and-telemetry.md)):_
+   the rule forbids TLS interception and a guest CA. A host proxy that serves a guest-chosen plain-HTTP base URL and
+   injects a credential into that request is allowed.
 4. The first cut follows from what the broker offers.
 
 ## What the broker is today
@@ -108,8 +111,11 @@ This is the mode that closes the exfiltration. It works without any sandy compon
   stolen `sandyd` that may issue any subject in the pattern chooses its own policy. Either the broker issues the child
   certificate after its own policy check, or the pattern is pinned to a `sandyd`-bound prefix. Needs an answer from the
   broker repo before this slice.
-- **Set aside.** A host relay that takes plain HTTP from the guest over vsock and adds the mTLS to the broker. It reads
-  guest plaintext, which the owner ruled out (answer 3). A TLS-intercepting proxy mode, ruled out earlier.
+- **Set aside.** A TLS-intercepting proxy mode, ruled out earlier. A host relay that takes plain HTTP from the guest and
+  adds the mTLS to the broker was set aside here at first; the owner's clarification of answer 3 (2026-12-19) allows a
+  host proxy on a guest-chosen base URL, and
+  [`operator-egress-policy-and-telemetry.md`](operator-egress-policy-and-telemetry.md) decision 1 supersedes this section
+  for the guest-credential question: the proxy fetches from the broker with the host certificate and injects.
 - **Compatibility.** Mode A is an opt-in per profile and per client. The staged token and the refresh of decision 38
   are not removed for anyone: a profile that does not opt in keeps mode B or the local trust root, and a service that
   reads the staged file at use time keeps working. A profile that opts in loses the staged file, so every client it
