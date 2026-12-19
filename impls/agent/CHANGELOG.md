@@ -11,10 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- *(pages)* publish README and dynamic sandyd Helm chart repo on GitHub Pages ([#948](https://github.com/kauki-labs/sandy/pull/948))
-- *(vm)* add dedicated vsock :5004 comms-mcp guest-to-host tunnel (Block 6) ([#944](https://github.com/kauki-labs/sandy/pull/944))
-- *(vm)* wire ACP bridge, transparent LLM proxy routes, and ACP guest image module ([#937](https://github.com/kauki-labs/sandy/pull/937))
-- *(acp)* add sandy-agent acp-bridge and transparent LLM egress proxy ([#934](https://github.com/kauki-labs/sandy/pull/934))
+- _(pages)_ publish README and dynamic sandyd Helm chart repo on GitHub Pages ([#948](https://github.com/kauki-labs/sandy/pull/948))
+- _(vm)_ add dedicated vsock :5004 comms-mcp guest-to-host tunnel (Block 6) ([#944](https://github.com/kauki-labs/sandy/pull/944))
+- _(vm)_ wire ACP bridge, transparent LLM proxy routes, and ACP guest image module ([#937](https://github.com/kauki-labs/sandy/pull/937))
+- _(acp)_ add sandy-agent acp-bridge and transparent LLM egress proxy ([#934](https://github.com/kauki-labs/sandy/pull/934))
 
 ## [0.2.4](https://github.com/kauki-labs/sandy/compare/sandy-agent-v0.2.3...sandy-agent-v0.2.4) - 2026-11-16
 
