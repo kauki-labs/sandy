@@ -38,7 +38,7 @@ flowchart LR
 
 ## Prerequisites
 
-- Kubernetes 1.28+ with a `StorageClass` supporting `ReadWriteOnce` (`zfs-local` by default).
+- Kubernetes 1.28+ with a `StorageClass` supporting `ReadWriteOnce`.
 - A `sandyd` OCI image pinned by immutable `@sha256:...` digest (mutable tags are rejected at template render time).
 - A mesh executor key fingerprint (`sandy mesh key generate` / `sandy mesh key fingerprint`) formatted as `<ip>=<64-hex-sha256>`.
 - A client TLS certificate SHA-256 fingerprint for every `sandy-broker` caller.
@@ -61,11 +61,12 @@ Minimal `values.yaml`:
 
 ```yaml
 image:
-  repository: registry.example.internal/sandyd
+  repository: registry.example.com/sandyd
   digest: "sha256:<64-hex-digest>"
 
 service:
-  loadBalancerIP: "192.168.1.248"
+  type: LoadBalancer
+  loadBalancerIP: ""
 
 sandyd:
   meshAllowlist: "100.64.0.10=<64-hex-executor-fingerprint>"
@@ -75,7 +76,7 @@ broker:
   tls:
     enabled: true
   clients:
-    - id: "xmpp-agent"
+    - id: "example-client"
       certs:
         - sha256: "<64-hex-client-cert-fingerprint>"
       max_isolation_class: "untrusted"
@@ -122,10 +123,11 @@ spec:
 
 | Key                          | Type   | Default                                                  | Description                                                                                                           |
 | ---------------------------- | ------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `image.repository`           | string | `registry.apps.int.kauki.xyz/sandyd`                     | Container image repository containing `sandyd` and `sandy-broker`.                                                    |
+| `image.repository`           | string | `""` (**required**)                                      | Container image repository containing `sandyd` and `sandy-broker`.                                                    |
 | `image.digest`               | string | `""` (**required**)                                      | Immutable image digest (`^sha256:[0-9a-f]{64}$`). Mutable tags are refused.                                           |
 | `initImage`                  | string | `docker.io/library/busybox:1.37.0-musl@sha256:ab3c17...` | Digest-pinned init image used by `stage-broker-clients`.                                                              |
-| `service.loadBalancerIP`     | string | `"192.168.1.248"`                                        | Static `LoadBalancer` IP for `:7443`, `:7444`, and `:8443`.                                                           |
+| `service.type`               | string | `"LoadBalancer"`                                         | Kubernetes Service type (`LoadBalancer`, `ClusterIP`, or `NodePort`).                                                 |
+| `service.loadBalancerIP`     | string | `""`                                                     | Optional static `LoadBalancer` IP (`kube-vip.io/loadbalancerIPs` annotation when non-empty).                          |
 | `sandyd.meshPort`            | int    | `7443`                                                   | Mesh dispatch and executor registration port.                                                                         |
 | `sandyd.agentLinkPort`       | int    | `7444`                                                   | Job agent-link port.                                                                                                  |
 | `sandyd.meshAllowlist`       | string | `""` (**required**)                                      | Comma-separated `ip=<64-hex-fingerprint>` entries for `SANDY_MESH_ALLOWLIST` (decision 20).                           |
@@ -135,10 +137,10 @@ spec:
 | `broker.outputRetentionSecs` | int    | `3600`                                                   | `SANDY_BROKER_OUTPUT_RETENTION_SECS` retention window.                                                                |
 | `broker.tls.enabled`         | bool   | `true`                                                   | Enable mTLS on `sandy-broker` (mandatory for non-loopback `broker.listen`).                                           |
 | `broker.tls.identityDir`     | string | `"/var/lib/sandyd/broker-tls"`                           | Directory on PVC storing the broker's persistent mTLS identity (`0700`/`0600`).                                       |
-| `broker.clients`             | list   | placeholder `xmpp-agent`                                 | Structured client allowlist rendered into `clients.json`. `max_isolation_class` accepts `"untrusted"` or `"trusted"`. |
+| `broker.clients`             | list   | placeholder `example-client`                             | Structured client allowlist rendered into `clients.json`. `max_isolation_class` accepts `"untrusted"` or `"trusted"`. |
 | `broker.clientsJson`         | string | unset                                                    | Raw JSON string override for `clients.json` (alternative to `broker.clients`).                                        |
 | `broker.resources`           | object | `cpu: 25m`, `mem: 32Mi/128Mi`                            | Resource requests and limits for the `sandy-broker` sidecar.                                                          |
-| `persistence.storageClass`   | string | `"zfs-local"`                                            | `StorageClass` for the `data` volumeClaimTemplate.                                                                    |
+| `persistence.storageClass`   | string | `""`                                                     | Optional `StorageClass` for the `data` volumeClaimTemplate (empty uses cluster default).                              |
 | `persistence.size`           | string | `"2Gi"`                                                  | Persistent volume size for `/var/lib/sandyd`.                                                                         |
 | `limitRange.enabled`         | bool   | `true`                                                   | Render a namespace `LimitRange`.                                                                                      |
 | `limitRange.name`            | string | `"default-limits"`                                       | `LimitRange` object name.                                                                                             |

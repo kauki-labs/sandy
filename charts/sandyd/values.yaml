@@ -1,11 +1,14 @@
 # Default values for sandyd.
 image:
-  repository: registry.apps.int.kauki.xyz/sandyd
-  # digest must be an immutable @sha256:... reference. Mutable tags are forbidden (INV-4).
+  # Container image repository containing sandyd and sandy-broker (required).
+  repository: ""
+  # digest must be an immutable sha256:... reference. Mutable tags are forbidden (INV-4).
   digest: ""
 initImage: "docker.io/library/busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d"
 service:
-  loadBalancerIP: "192.168.1.248"
+  type: LoadBalancer
+  # Optional static LoadBalancer IP (sets kube-vip.io/loadbalancerIPs annotation when non-empty).
+  loadBalancerIP: ""
 sandyd:
   meshPort: 7443
   agentLinkPort: 7444
@@ -26,7 +29,7 @@ broker:
     identityDir: "/var/lib/sandyd/broker-tls"
   # List of allowed clients with pinned certificate fingerprints (INV-7)
   clients:
-    - id: "xmpp-agent"
+    - id: "example-client"
       certs:
         - sha256: "0000000000000000000000000000000000000000000000000000000000000000"
       max_isolation_class: "untrusted"
@@ -40,7 +43,8 @@ broker:
     limits:
       memory: 128Mi
 persistence:
-  storageClass: "zfs-local"
+  # Leave empty to use the cluster default StorageClass.
+  storageClass: ""
   size: "2Gi"
 limitRange:
   enabled: true
