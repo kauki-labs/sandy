@@ -82,14 +82,31 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       initContainers:
-        # Kubernetes mounts ConfigMap files with fsGroup g+r (0440), while sandy-broker enforces
-        # strict mode 0400/0600 (mode & 0077 == 0). Stage clients.json as UID 65532 mode 0400.
+        # Kubernetes mounts ConfigMap files with fsGroup g+r (0440) and previously widened PVC
+        # state files/dirs under /var/lib/sandyd to 0660/2770 under default fsGroupChangePolicy.
+        # Stage clients.json at 0400 and tighten owned state dirs (0700, no setgid) and files (0600).
         - name: stage-broker-clients
           image: {{ $initImage | quote }}
-          command: ["sh", "-eu", "-c", "cp /etc/sandy-broker-cm/clients.json /run/sandyd/clients.json && chmod 0400 /run/sandyd/clients.json"]
+          command:
+            - sh
+            - -eu
+            - -c
+            - |
+              cp /etc/sandy-broker-cm/clients.json /run/sandyd/clients.json
+              chmod 0400 /run/sandyd/clients.json
+              for p in /var/lib/sandyd/* /var/lib/sandyd/*/* /var/lib/sandyd/*/*/*; do
+                [ -e "$p" ] && [ ! -L "$p" ] || continue
+                case "$p" in */lost+found|*/lost+found/*) continue ;; esac
+                if [ -d "$p" ]; then
+                  chmod 0700 "$p" && chmod g-s "$p"
+                elif [ -f "$p" ]; then
+                  chmod 0600 "$p"
+                fi
+              done
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -108,6 +125,8 @@ spec:
               readOnly: true
             - name: run-sandyd
               mountPath: /run/sandyd
+            - name: data
+              mountPath: /var/lib/sandyd
       containers:
         - name: sandyd
           image: "{{ .Values.image.repository }}@{{ $digest }}"
