@@ -1,0 +1,73 @@
+name: Pages
+# Renders README.md at the GitHub Pages root (/) and publishes the sandyd Helm
+# chart repository + charts/sandyd/README.md at /charts/.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "README.md"
+      - "charts/sandyd/**"
+      - "scripts/build_pages.py"
+      - ".github/workflows/pages.yaml"
+  workflow_dispatch:
+concurrency:
+  group: pages
+  cancel-in-progress: false
+permissions: {}
+jobs:
+  build:
+    name: Build Pages and Helm repo
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Install pandoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pandoc
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Build Pages site and Helm repository
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          python3 scripts/build_pages.py \
+            --output-dir _site \
+            --base-url "${BASE_URL}" \
+            --repo-url "${REPO_URL}" \
+            --existing-index-url "${BASE_URL}/charts/index.yaml"
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          disable-sudo: true
+          egress-policy: audit
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

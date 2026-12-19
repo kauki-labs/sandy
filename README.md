@@ -190,6 +190,18 @@ Full walkthrough, the allowlist/bind-address constraints, and the
 `SANDY_AGENT_PATH` gotcha above:
 [`docs/design/host-executor/spec.md`](docs/design/host-executor/spec.md#manual-cross-machine-smoke-test).
 
+## Deploying `sandyd` on Kubernetes (Helm)
+
+A first-party Helm chart for running `sandyd` + `sandy-broker` on Kubernetes (`PodSecurityAdmission: restricted`) is published dynamically via GitHub Pages at [`https://kauki-labs.github.io/sandy/charts/`](https://kauki-labs.github.io/sandy/charts/).
+
+```sh
+helm repo add sandy https://kauki-labs.github.io/sandy/charts
+helm repo update
+helm install sandyd sandy/sandyd -n sandyd --create-namespace -f values.yaml
+```
+
+Full values reference, Argo CD example, and security invariants: [`charts/sandyd/README.md`](charts/sandyd/README.md).
+
 ## Development
 
 Build, test, and contribution workflow are in [`AGENTS.md`](AGENTS.md) — the
