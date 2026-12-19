@@ -309,6 +309,55 @@ jobs:
       - name: Package (publish dry-run, full verify)
         if: github.event_name == 'merge_group'
         run: nix develop .#package -c cargo package --workspace --all-features
+  chart:
+    name: Helm chart and Pages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - name: Install pandoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pandoc
+      - name: Lint and test sandyd Helm chart
+        run: |
+          set -euo pipefail
+          helm lint charts/sandyd
+          DIGEST="sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          ALLOW="127.0.0.1=0000000000000000000000000000000000000000000000000000000000000000"
+          # Positive render with required generic values
+          helm template sandyd charts/sandyd \
+            --set image.repository=registry.example.com/sandyd \
+            --set image.digest="${DIGEST}" \
+            --set sandyd.meshAllowlist="${ALLOW}" >/dev/null
+          # Adversarial: missing repository must fail
+          if helm template sandyd charts/sandyd --set image.digest="${DIGEST}" --set sandyd.meshAllowlist="${ALLOW}" >/dev/null 2>&1; then
+            echo "FAIL: missing image.repository was accepted" >&2; exit 1
+          fi
+          # Adversarial: mutable tag must fail
+          if helm template sandyd charts/sandyd --set image.repository=registry.example.com/sandyd --set image.digest=latest --set sandyd.meshAllowlist="${ALLOW}" >/dev/null 2>&1; then
+            echo "FAIL: mutable image.digest was accepted" >&2; exit 1
+          fi
+          # Adversarial: bare IP allowlist without fingerprint must fail
+          if helm template sandyd charts/sandyd --set image.repository=registry.example.com/sandyd --set image.digest="${DIGEST}" --set sandyd.meshAllowlist=127.0.0.1 >/dev/null 2>&1; then
+            echo "FAIL: bare IP meshAllowlist was accepted" >&2; exit 1
+          fi
+          # Adversarial: bearer token on non-loopback broker must fail
+          if helm template sandyd charts/sandyd --set image.repository=registry.example.com/sandyd --set image.digest="${DIGEST}" --set sandyd.meshAllowlist="${ALLOW}" --set-string 'broker.clientsJson=[{"id":"bad","token_sha256":"abc"}]' >/dev/null 2>&1; then
+            echo "FAIL: non-loopback bearer token was accepted" >&2; exit 1
+          fi
+      - name: Test Pages builder
+        run: python3 scripts/test_build_pages.py -v
   # Single aggregate merge gate: green only if every other job in this run
   # succeeded. Mark THIS one as the required check in branch protection, so
   # adding, renaming, or removing a job never needs a branch-protection change.
@@ -326,6 +375,7 @@ jobs:
       - checks
       - test
       - package
+      - chart
     runs-on: ubuntu-24.04
     permissions: {}
     steps:

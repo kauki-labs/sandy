@@ -1,3 +1,4 @@
+{{- $repo := required "image.repository is required" .Values.image.repository -}}
 {{- $digest := required "image.digest (sha256:...) is required" .Values.image.digest -}}
 {{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $digest) -}}
 {{- fail "image.digest must match ^sha256:[0-9a-f]{64}$" -}}
@@ -129,7 +130,7 @@ spec:
               mountPath: /var/lib/sandyd
       containers:
         - name: sandyd
-          image: "{{ .Values.image.repository }}@{{ $digest }}"
+          image: "{{ $repo }}@{{ $digest }}"
           command: ["sandyd"]
           env:
             - name: POD_IP
@@ -173,7 +174,7 @@ spec:
             - name: tmp
               mountPath: /tmp
         - name: sandy-broker
-          image: "{{ .Values.image.repository }}@{{ $digest }}"
+          image: "{{ $repo }}@{{ $digest }}"
           command: ["sandy-broker"]
           args:
             - "--control-socket=/run/sandyd/broker.sock"
@@ -226,7 +227,9 @@ spec:
         name: data
       spec:
         accessModes: ["ReadWriteOnce"]
-        storageClassName: {{ .Values.persistence.storageClass | default "zfs-local" | quote }}
+        {{- if .Values.persistence.storageClass }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
         resources:
           requests:
             storage: {{ .Values.persistence.size | default "2Gi" | quote }}

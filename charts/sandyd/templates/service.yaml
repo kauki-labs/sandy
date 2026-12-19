@@ -10,8 +10,10 @@ metadata:
     kube-vip.io/loadbalancerIPs: {{ .Values.service.loadBalancerIP | quote }}
   {{- end }}
 spec:
-  type: LoadBalancer
+  type: {{ .Values.service.type | default "LoadBalancer" }}
+  {{- if eq (.Values.service.type | default "LoadBalancer") "LoadBalancer" }}
   externalTrafficPolicy: Local
+  {{- end }}
   selector:
     {{- include "sandyd.selectorLabels" . | nindent 4 }}
   ports:
