@@ -56,7 +56,7 @@ pub enum MeshConfigError {
     /// SHA-256 digest.
     #[error("SANDY_MESH_ALLOWLIST entry's fingerprint is not valid: {0:?}")]
     InvalidAllowlistEntryFingerprint(String),
-    /// `SANDY_MESH_AGENT_LINK_ADVERTISE`'s value is not a valid `host:port`
+    /// `SANDY_MESH_AGENT_LINK_ADVERTISE`'s value is not a valid `ip:port`
     /// socket address.
     #[error("SANDY_MESH_AGENT_LINK_ADVERTISE is not a valid socket address: {0:?}")]
     InvalidAdvertiseAddr(String),
@@ -110,9 +110,18 @@ pub fn parse_mesh_listen_addr(value: Option<&str>) -> Result<Option<SocketAddr>,
 /// if it names `0.0.0.0`, `::`, or `::ffff:0.0.0.0`.
 pub fn resolve_agent_link_advertise_addr(
     listen: SocketAddr,
-    _advertise: Option<&str>,
+    advertise: Option<&str>,
 ) -> Result<SocketAddr, MeshConfigError> {
-    Ok(listen)
+    let Some(raw) = advertise else {
+        return Ok(listen);
+    };
+    let addr: SocketAddr = raw
+        .parse()
+        .map_err(|_| MeshConfigError::InvalidAdvertiseAddr(raw.to_owned()))?;
+    if addr.ip().to_canonical().is_unspecified() {
+        return Err(MeshConfigError::UnspecifiedAdvertiseAddr(raw.to_owned()));
+    }
+    Ok(addr)
 }
 
 /// Parse `SANDY_MESH_ALLOWLIST`'s raw value: a comma-separated list of

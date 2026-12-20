@@ -12,6 +12,9 @@ service:
 sandyd:
   meshPort: 7443
   agentLinkPort: 7444
+  # Optional external ip:port advertised to remote host-executors for the agent-link return dial
+  # (SANDY_MESH_AGENT_LINK_ADVERTISE). Required when sandyd sits behind a LoadBalancer VIP or NAT.
+  agentLinkAdvertise: ""
   # SANDY_MESH_ALLOWLIST: comma-separated ip=<64-hex-fingerprint> entries (decision 20)
   meshAllowlist: ""
   resources:

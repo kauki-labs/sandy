@@ -17,7 +17,7 @@ use sandyd::{
     environment_store::{EnvironmentStore, RetentionPolicy},
     gate_spawn,
     host_registry::{ExecutorAllowlist, HostRegistry},
-    mesh_config::{parse_mesh_allowlist, parse_mesh_listen_addr},
+    mesh_config::{parse_mesh_allowlist, parse_mesh_listen_addr, resolve_agent_link_advertise_addr},
     spawn_gated_accept,
     store::{CancelOutcome, JobStore},
 };
@@ -380,6 +380,15 @@ async fn main() {
     // Each `setup_*` function below re-parses its own address (cheap, pure);
     // this is only a peek to decide whether decision 20's machinery runs at
     // all, never the value either listener actually binds to.
+    if std::env::var("SANDY_MESH_AGENT_LINK_ADVERTISE").is_ok()
+        && std::env::var("SANDY_MESH_AGENT_LINK_LISTEN")
+            .ok()
+            .is_none_or(|v| v.is_empty())
+    {
+        tracing::error!("SANDY_MESH_AGENT_LINK_ADVERTISE is set without SANDY_MESH_AGENT_LINK_LISTEN");
+        std::process::exit(1);
+    }
+
     let any_mesh_listener_configured =
         std::env::var("SANDY_MESH_LISTEN").is_ok() || std::env::var("SANDY_MESH_AGENT_LINK_LISTEN").is_ok();
 
@@ -939,9 +948,19 @@ async fn setup_mesh_agent_link_listener(
     identity: TlsIdentity,
     allowed: std::collections::HashSet<sandy_conn::Fingerprint>,
 ) -> std::io::Result<Option<(MeshListener, SocketAddr)>> {
-    let addr = parse_mesh_listen_addr(std::env::var("SANDY_MESH_AGENT_LINK_LISTEN").ok().as_deref())
-        .map_err(std::io::Error::other)?;
-    let Some(addr) = addr else { return Ok(None) };
+    let listen_env = std::env::var("SANDY_MESH_AGENT_LINK_LISTEN").ok();
+    let advertise_env = std::env::var("SANDY_MESH_AGENT_LINK_ADVERTISE").ok();
+    let addr = parse_mesh_listen_addr(listen_env.as_deref()).map_err(std::io::Error::other)?;
+    let Some(addr) = addr else {
+        if advertise_env.is_some() {
+            return Err(std::io::Error::other(
+                "SANDY_MESH_AGENT_LINK_ADVERTISE is set without SANDY_MESH_AGENT_LINK_LISTEN",
+            ));
+        }
+        return Ok(None);
+    };
+    let advertise_addr =
+        resolve_agent_link_advertise_addr(addr, advertise_env.as_deref()).map_err(std::io::Error::other)?;
 
     let listener = sandy_conn::listen_tls(
         addr,
@@ -952,8 +971,12 @@ async fn setup_mesh_agent_link_listener(
     )
     .await
     .map_err(std::io::Error::other)?;
-    tracing::info!(addr = %addr, "sandyd mesh agent-link accept listener bound (mutual TLS)");
-    Ok(Some((listener, addr)))
+    tracing::info!(
+        addr = %addr,
+        advertise_addr = %advertise_addr,
+        "sandyd mesh agent-link accept listener bound (mutual TLS)"
+    );
+    Ok(Some((listener, advertise_addr)))
 }
 
 /// Accept host-executor connections on `mesh.listener` until shutdown, serving

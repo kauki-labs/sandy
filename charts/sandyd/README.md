@@ -130,6 +130,7 @@ spec:
 | `service.loadBalancerIP`     | string | `""`                                                     | Optional static `LoadBalancer` IP (`kube-vip.io/loadbalancerIPs` annotation when non-empty).                          |
 | `sandyd.meshPort`            | int    | `7443`                                                   | Mesh dispatch and executor registration port.                                                                         |
 | `sandyd.agentLinkPort`       | int    | `7444`                                                   | Job agent-link port.                                                                                                  |
+| `sandyd.agentLinkAdvertise`  | string | `""`                                                     | Optional `ip:port` (`SANDY_MESH_AGENT_LINK_ADVERTISE`) remote executors dial back to when behind a LoadBalancer/NAT.  |
 | `sandyd.meshAllowlist`       | string | `""` (**required**)                                      | Comma-separated `ip=<64-hex-fingerprint>` entries for `SANDY_MESH_ALLOWLIST` (decision 20).                           |
 | `sandyd.resources`           | object | `cpu: 50m`, `mem: 64Mi/256Mi`                            | Resource requests and limits for the `sandyd` container.                                                              |
 | `broker.listen`              | string | `"0.0.0.0:8443"`                                         | Bind address for `sandy-broker`. Non-loopback addresses require TLS + pinned client certs.                            |
