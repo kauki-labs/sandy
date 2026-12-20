@@ -171,6 +171,7 @@ pub fn llm_proxy_env(addr: SocketAddr, existing_keys: impl Fn(&str) -> bool) -> 
         ("ANTHROPIC_BASE_URL", format!("http://{addr}/anthropic")),
         ("OPENAI_BASE_URL", format!("http://{addr}/openai/v1")),
         ("GEMINI_API_BASE", format!("http://{addr}/gemini")),
+        ("GOOGLE_GEMINI_BASE_URL", format!("http://{addr}/gemini")),
         ("OPENROUTER_BASE_URL", format!("http://{addr}/openrouter/api/v1")),
     ];
     for key in [
@@ -646,6 +647,7 @@ mod tests {
         assert!(vars.contains(&("ANTHROPIC_BASE_URL", "http://127.0.0.1:3129/anthropic".to_string())));
         assert!(vars.contains(&("OPENAI_BASE_URL", "http://127.0.0.1:3129/openai/v1".to_string())));
         assert!(vars.contains(&("GEMINI_API_BASE", "http://127.0.0.1:3129/gemini".to_string())));
+        assert!(vars.contains(&("GOOGLE_GEMINI_BASE_URL", "http://127.0.0.1:3129/gemini".to_string())));
         assert!(vars.contains(&(
             "OPENROUTER_BASE_URL",
             "http://127.0.0.1:3129/openrouter/api/v1".to_string()

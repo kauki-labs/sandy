@@ -15,7 +15,8 @@ pub use decide::{ResolveError, Resolver, decide};
 pub use filter::filter_addrs;
 pub use head::{HeadRead, Host, MAX_HEAD, Target, parse_head, read_head};
 pub use llm::{
-    LlmAuthHeader, LlmProxy, LlmProxyError, LlmRouteConfig, OPERATOR_SECRETS_DIR_ENV, WELL_KNOWN_LLM_ROUTES,
-    WellKnownLlmRoute, load_llm_routes_from_dir, load_llm_routes_from_env, load_secret_file,
+    LLM_GATEWAY_SECRET_NAME, LLM_GATEWAY_TOKEN_FILE_ENV, LLM_GATEWAY_URL_ENV, LlmAuthHeader, LlmProxy, LlmProxyError,
+    LlmRouteConfig, OPERATOR_SECRETS_DIR_ENV, WELL_KNOWN_LLM_ROUTES, WellKnownLlmRoute, load_llm_routes_from_dir,
+    load_llm_routes_from_env, load_llm_routes_from_settings, load_secret_file,
 };
 pub use verdict::{Status, Verdict};

@@ -34,6 +34,18 @@ pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 /// Environment variable naming the host operator secrets directory for LLM API keys.
 pub const OPERATOR_SECRETS_DIR_ENV: &str = "SANDY_OPERATOR_SECRETS_DIR";
 
+/// Environment variable naming an upstream HTTPS LLM gateway origin (e.g. `https://llm.example.internal`).
+///
+/// When set, all guest LLM prefixes route exclusively through this gateway using a gateway client token
+/// instead of direct provider origins and raw provider API keys.
+pub const LLM_GATEWAY_URL_ENV: &str = "SANDY_LLM_GATEWAY_URL";
+
+/// Environment variable naming a 0600 host file holding the gateway client token (for example in tmpfs `/run`).
+pub const LLM_GATEWAY_TOKEN_FILE_ENV: &str = "SANDY_LLM_GATEWAY_TOKEN_FILE";
+
+/// Secret name for a gateway client token when stored inside `SANDY_OPERATOR_SECRETS_DIR` (also INV-1 blocked).
+pub const LLM_GATEWAY_SECRET_NAME: &str = "LLM_GATEWAY_TOKEN";
+
 /// A well-known LLM provider route mapping from a host secret file to a pinned upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WellKnownLlmRoute {
@@ -76,18 +88,43 @@ pub const WELL_KNOWN_LLM_ROUTES: &[WellKnownLlmRoute] = &[
 ];
 
 fn ensure_no_llm_secret_staged(staged_guest_secrets: &[String]) -> Result<(), String> {
-    for route in WELL_KNOWN_LLM_ROUTES {
+    let blocked_names = WELL_KNOWN_LLM_ROUTES
+        .iter()
+        .map(|route| route.secret_name)
+        .chain(std::iter::once(LLM_GATEWAY_SECRET_NAME));
+    for secret_name in blocked_names {
         if staged_guest_secrets.iter().any(|s| {
             let leaf = s.rsplit('/').next().unwrap_or(s);
-            leaf.eq_ignore_ascii_case(route.secret_name)
+            leaf.eq_ignore_ascii_case(secret_name)
         }) {
             return Err(format!(
                 "INV-1 violation: LLM secret {} must never be staged into guest secrets share",
-                route.secret_name
+                secret_name
             ));
         }
     }
     Ok(())
+}
+
+fn validate_gateway_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|e| format!("{LLM_GATEWAY_URL_ENV} is not a valid URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "{LLM_GATEWAY_URL_ENV} must use https:// (got {:?})",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!("{LLM_GATEWAY_URL_ENV} must include a host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("{LLM_GATEWAY_URL_ENV} must not include userinfo"));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!("{LLM_GATEWAY_URL_ENV} must not include a query or fragment"));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
 /// Build validated host-side [`LlmRouteConfig`]s from `store_dir`, refusing if any well-known
@@ -119,19 +156,107 @@ pub fn load_llm_routes_from_dir(
     Ok(routes)
 }
 
-/// Build validated [`LlmRouteConfig`]s from `SANDY_OPERATOR_SECRETS_DIR`, always enforcing INV-1
-/// against `staged_guest_secrets` even when the env var is unset.
+/// Build validated [`LlmRouteConfig`]s from explicit gateway and operator-secrets settings.
+///
+/// When `gateway_url` is set, all guest LLM prefixes route exclusively through that `https://` gateway
+/// using `gateway_token_file` (or `LLM_GATEWAY_TOKEN` inside `operator_secrets_dir`). Fails closed on
+/// missing tokens, non-HTTPS URLs, stray `gateway_token_file` without `gateway_url`, or INV-1 violations.
 ///
 /// # Errors
-/// Returns an error message on INV-1 violation or invalid secret file permissions/ownership.
-pub fn load_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<Vec<LlmRouteConfig>, String> {
-    match std::env::var_os(OPERATOR_SECRETS_DIR_ENV) {
-        Some(dir) if !dir.is_empty() => load_llm_routes_from_dir(Path::new(&dir), staged_guest_secrets),
-        _ => {
-            ensure_no_llm_secret_staged(staged_guest_secrets)?;
-            Ok(Vec::new())
-        }
+/// Returns an error message on INV-1 violation, invalid gateway settings, or unsafe secret file metadata.
+pub fn load_llm_routes_from_settings(
+    gateway_url: Option<&str>,
+    gateway_token_file: Option<&Path>,
+    operator_secrets_dir: Option<&Path>,
+    staged_guest_secrets: &[String],
+) -> Result<Vec<LlmRouteConfig>, String> {
+    ensure_no_llm_secret_staged(staged_guest_secrets)?;
+    if let Some(raw_url) = gateway_url {
+        let upstream = validate_gateway_url(raw_url)?;
+        let token_path = if let Some(path) = gateway_token_file {
+            path.to_path_buf()
+        } else if let Some(dir) = operator_secrets_dir {
+            let candidate = dir.join(LLM_GATEWAY_SECRET_NAME);
+            if candidate.exists() || candidate.symlink_metadata().is_ok() {
+                candidate
+            } else {
+                return Err(format!(
+                    "{LLM_GATEWAY_URL_ENV} is set without {LLM_GATEWAY_TOKEN_FILE_ENV} (or {LLM_GATEWAY_SECRET_NAME} \
+                     in {OPERATOR_SECRETS_DIR_ENV})"
+                ));
+            }
+        } else {
+            return Err(format!(
+                "{LLM_GATEWAY_URL_ENV} is set without {LLM_GATEWAY_TOKEN_FILE_ENV} (or {LLM_GATEWAY_SECRET_NAME} in \
+                 {OPERATOR_SECRETS_DIR_ENV})"
+            ));
+        };
+        let _ = load_secret_file(&token_path).map_err(|e| e.to_string())?;
+        return Ok(vec![
+            LlmRouteConfig {
+                prefix: "/anthropic".to_owned(),
+                upstream: upstream.clone(),
+                auth_header: LlmAuthHeader::XApiKey,
+                secret_file: token_path.clone(),
+            },
+            LlmRouteConfig {
+                prefix: "/openai".to_owned(),
+                upstream: upstream.clone(),
+                auth_header: LlmAuthHeader::AuthorizationBearer,
+                secret_file: token_path.clone(),
+            },
+            LlmRouteConfig {
+                prefix: "/gemini".to_owned(),
+                upstream: upstream.clone(),
+                auth_header: LlmAuthHeader::XGoogApiKey,
+                secret_file: token_path.clone(),
+            },
+            LlmRouteConfig {
+                prefix: "/openrouter/api".to_owned(),
+                upstream,
+                auth_header: LlmAuthHeader::AuthorizationBearer,
+                secret_file: token_path,
+            },
+        ]);
     }
+    if gateway_token_file.is_some() {
+        return Err(format!(
+            "{LLM_GATEWAY_TOKEN_FILE_ENV} is set without {LLM_GATEWAY_URL_ENV}"
+        ));
+    }
+    match operator_secrets_dir {
+        Some(dir) => load_llm_routes_from_dir(dir, staged_guest_secrets),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Build validated [`LlmRouteConfig`]s from `SANDY_LLM_GATEWAY_URL`/`SANDY_LLM_GATEWAY_TOKEN_FILE`
+/// and `SANDY_OPERATOR_SECRETS_DIR`, always enforcing INV-1 against `staged_guest_secrets`.
+///
+/// # Errors
+/// Returns an error message on INV-1 violation, invalid gateway settings, or unsafe secret file metadata.
+pub fn load_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<Vec<LlmRouteConfig>, String> {
+    let gateway_url = match std::env::var_os(LLM_GATEWAY_URL_ENV) {
+        Some(raw) if !raw.is_empty() => {
+            let s = raw
+                .into_string()
+                .map_err(|_| format!("{LLM_GATEWAY_URL_ENV} is not valid UTF-8"))?;
+            Some(s)
+        }
+        _ => None,
+    };
+    let gateway_token_file = std::env::var_os(LLM_GATEWAY_TOKEN_FILE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let operator_secrets_dir = std::env::var_os(OPERATOR_SECRETS_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    load_llm_routes_from_settings(
+        gateway_url.as_deref(),
+        gateway_token_file.as_deref(),
+        operator_secrets_dir.as_deref(),
+        staged_guest_secrets,
+    )
 }
 
 /// Supported authentication header types for upstream LLM routes.
@@ -559,5 +684,96 @@ mod route_loader_tests {
         std::os::unix::fs::symlink(&target, &loose)?;
         assert!(load_llm_routes_from_dir(dir.path(), &[]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn load_llm_routes_should_route_all_providers_to_gateway_when_gateway_url_is_set() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tok = dir.path().join("gw.token");
+        std::fs::write(&tok, "gw-client-token-123\n")?;
+        std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600))?;
+
+        let routes = load_llm_routes_from_settings(
+            Some("https://llm.example.internal/"),
+            Some(&tok),
+            None,
+            &["GITHUB_TOKEN".to_string()],
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        assert_eq!(routes.len(), 4);
+        let by_prefix: std::collections::HashMap<&str, &LlmRouteConfig> =
+            routes.iter().map(|r| (r.prefix.as_str(), r)).collect();
+        assert_eq!(by_prefix["/anthropic"].upstream, "https://llm.example.internal");
+        assert_eq!(by_prefix["/anthropic"].auth_header, LlmAuthHeader::XApiKey);
+        assert_eq!(by_prefix["/openai"].upstream, "https://llm.example.internal");
+        assert_eq!(by_prefix["/openai"].auth_header, LlmAuthHeader::AuthorizationBearer);
+        assert_eq!(by_prefix["/gemini"].upstream, "https://llm.example.internal");
+        assert_eq!(by_prefix["/gemini"].auth_header, LlmAuthHeader::XGoogApiKey);
+        assert_eq!(by_prefix["/openrouter/api"].upstream, "https://llm.example.internal");
+        assert_eq!(
+            by_prefix["/openrouter/api"].auth_header,
+            LlmAuthHeader::AuthorizationBearer
+        );
+        for route in &routes {
+            assert_eq!(route.secret_file, tok);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn load_llm_routes_should_accept_gateway_token_from_operator_secrets_dir() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tok = dir.path().join(LLM_GATEWAY_SECRET_NAME);
+        std::fs::write(&tok, "gw-client-token-from-dir\n")?;
+        std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600))?;
+
+        let routes = load_llm_routes_from_settings(Some("https://llm.example.internal"), None, Some(dir.path()), &[])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        assert_eq!(routes.len(), 4);
+        assert!(routes.iter().all(|r| r.secret_file == tok));
+        Ok(())
+    }
+
+    #[test]
+    fn load_llm_routes_should_fail_closed_on_invalid_gateway_settings() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tok = dir.path().join("gw.token");
+        std::fs::write(&tok, "gw-token")?;
+        std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600))?;
+
+        // Missing token file
+        let err = load_llm_routes_from_settings(Some("https://llm.example.internal"), None, None, &[]).unwrap_err();
+        assert!(err.contains(LLM_GATEWAY_TOKEN_FILE_ENV), "{err}");
+
+        // Non-HTTPS URL rejected
+        let err =
+            load_llm_routes_from_settings(Some("http://llm.example.internal"), Some(&tok), None, &[]).unwrap_err();
+        assert!(err.contains("https"), "{err}");
+
+        // Query / userinfo rejected
+        assert!(
+            load_llm_routes_from_settings(Some("https://user@llm.example.internal"), Some(&tok), None, &[]).is_err()
+        );
+        assert!(
+            load_llm_routes_from_settings(Some("https://llm.example.internal?x=1"), Some(&tok), None, &[]).is_err()
+        );
+
+        // Token file set without URL rejected
+        let err = load_llm_routes_from_settings(None, Some(&tok), None, &[]).unwrap_err();
+        assert!(err.contains(LLM_GATEWAY_URL_ENV), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn load_llm_routes_should_refuse_when_llm_gateway_token_is_staged_to_guest() {
+        let err = load_llm_routes_from_settings(None, None, None, &["LLM_GATEWAY_TOKEN".to_string()]).unwrap_err();
+        assert!(err.contains("INV-1"), "{err}");
+
+        let path_err =
+            load_llm_routes_from_settings(None, None, None, &["/run/sandy/secrets/LLM_GATEWAY_TOKEN".to_string()])
+                .unwrap_err();
+        assert!(path_err.contains("INV-1"), "{path_err}");
     }
 }
