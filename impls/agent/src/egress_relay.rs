@@ -647,6 +647,10 @@ mod tests {
         assert!(vars.contains(&("OPENAI_BASE_URL", "http://127.0.0.1:3129/openai/v1".to_string())));
         assert!(vars.contains(&("GEMINI_API_BASE", "http://127.0.0.1:3129/gemini".to_string())));
         assert!(vars.contains(&(
+            "GOOGLE_GEMINI_BASE_URL",
+            "http://127.0.0.1:3129/gemini".to_string()
+        )));
+        assert!(vars.contains(&(
             "OPENROUTER_BASE_URL",
             "http://127.0.0.1:3129/openrouter/api/v1".to_string()
         )));
