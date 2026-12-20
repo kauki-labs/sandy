@@ -14,7 +14,7 @@
 #   plus caller-supplied ACP harness packages (`harnesses`) and `extraPackages`.
 # - Never bakes LLM API keys or XMPP credentials into the image (INV-1); at launch,
 #   `sandy-agent egress-relay --llm-vsock-port` dynamically exports `ANTHROPIC_BASE_URL`,
-#   `OPENAI_BASE_URL`, `GEMINI_API_BASE`, and `OPENROUTER_BASE_URL` (pointing to
+#   `OPENAI_BASE_URL`, `GEMINI_API_BASE`, `GOOGLE_GEMINI_BASE_URL`, and `OPENROUTER_BASE_URL` (pointing to
 #   `127.0.0.1:3129`) plus non-secret placeholder keys to route LLM calls through the
 #   host transparent reverse proxy.
 {
