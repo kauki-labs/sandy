@@ -380,7 +380,15 @@ async fn main() {
     // Each `setup_*` function below re-parses its own address (cheap, pure);
     // this is only a peek to decide whether decision 20's machinery runs at
     // all, never the value either listener actually binds to.
-    if std::env::var("SANDY_MESH_AGENT_LINK_ADVERTISE").is_ok()
+    let advertise_env_present = match std::env::var("SANDY_MESH_AGENT_LINK_ADVERTISE") {
+        Ok(_) => true,
+        Err(std::env::VarError::NotPresent) => false,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            tracing::error!("SANDY_MESH_AGENT_LINK_ADVERTISE is not valid UTF-8");
+            std::process::exit(1);
+        }
+    };
+    if advertise_env_present
         && std::env::var("SANDY_MESH_AGENT_LINK_LISTEN")
             .ok()
             .is_none_or(|v| v.is_empty())
@@ -948,8 +956,22 @@ async fn setup_mesh_agent_link_listener(
     identity: TlsIdentity,
     allowed: std::collections::HashSet<sandy_conn::Fingerprint>,
 ) -> std::io::Result<Option<(MeshListener, SocketAddr)>> {
-    let listen_env = std::env::var("SANDY_MESH_AGENT_LINK_LISTEN").ok();
-    let advertise_env = std::env::var("SANDY_MESH_AGENT_LINK_ADVERTISE").ok();
+    let listen_env = match std::env::var("SANDY_MESH_AGENT_LINK_LISTEN") {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(std::io::Error::other("SANDY_MESH_AGENT_LINK_LISTEN is not valid UTF-8"));
+        }
+    };
+    let advertise_env = match std::env::var("SANDY_MESH_AGENT_LINK_ADVERTISE") {
+        Ok(v) => Some(v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(std::io::Error::other(
+                "SANDY_MESH_AGENT_LINK_ADVERTISE is not valid UTF-8",
+            ));
+        }
+    };
     let addr = parse_mesh_listen_addr(listen_env.as_deref()).map_err(std::io::Error::other)?;
     let Some(addr) = addr else {
         if advertise_env.is_some() {

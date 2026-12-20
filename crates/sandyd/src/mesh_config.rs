@@ -112,15 +112,26 @@ pub fn resolve_agent_link_advertise_addr(
     listen: SocketAddr,
     advertise: Option<&str>,
 ) -> Result<SocketAddr, MeshConfigError> {
-    let Some(raw) = advertise else {
-        return Ok(listen);
+    let addr = match advertise {
+        Some(raw) => {
+            let parsed: SocketAddr = raw
+                .parse()
+                .map_err(|_| MeshConfigError::InvalidAdvertiseAddr(raw.to_owned()))?;
+            if parsed.ip().to_canonical().is_unspecified() {
+                return Err(MeshConfigError::UnspecifiedAdvertiseAddr(raw.to_owned()));
+            }
+            if parsed.port() == 0 {
+                return Err(MeshConfigError::InvalidAdvertiseAddr(raw.to_owned()));
+            }
+            parsed
+        }
+        None => {
+            if listen.port() == 0 {
+                return Err(MeshConfigError::InvalidAdvertiseAddr(listen.to_string()));
+            }
+            listen
+        }
     };
-    let addr: SocketAddr = raw
-        .parse()
-        .map_err(|_| MeshConfigError::InvalidAdvertiseAddr(raw.to_owned()))?;
-    if addr.ip().to_canonical().is_unspecified() {
-        return Err(MeshConfigError::UnspecifiedAdvertiseAddr(raw.to_owned()));
-    }
     Ok(addr)
 }
 
@@ -341,12 +352,17 @@ mod tests {
     #[test]
     fn advertise_addr_should_reject_invalid_or_empty_values() -> anyhow::Result<()> {
         let listen: SocketAddr = "10.244.0.238:7444".parse()?;
-        for bad in ["", "not-an-address", "192.168.1.248"] {
+        for bad in ["", "not-an-address", "192.168.1.248", "192.168.1.248:0"] {
             assert_eq!(
                 resolve_agent_link_advertise_addr(listen, Some(bad)),
                 Err(MeshConfigError::InvalidAdvertiseAddr(bad.to_owned()))
             );
         }
+        let listen_zero: SocketAddr = "10.244.0.238:0".parse()?;
+        assert_eq!(
+            resolve_agent_link_advertise_addr(listen_zero, None),
+            Err(MeshConfigError::InvalidAdvertiseAddr("10.244.0.238:0".to_owned()))
+        );
         Ok(())
     }
 
