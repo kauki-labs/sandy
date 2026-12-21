@@ -1,0 +1,123 @@
+name: Container Image
+# Builds the x86_64-linux sandyd OCI image via Nix, pushes it to GHCR using the
+# per-run GITHUB_TOKEN (zero static registry credentials), and attaches a keyless
+# OIDC SLSA build-provenance attestation.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "flake.nix"
+      - "flake.lock"
+      - "rust-toolchain.toml"
+      - "crates/**"
+      - "impls/**"
+      - "nix/packages/container.nix"
+      - ".github/workflows/images.yaml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: container-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CACHIX_CACHE_NAME: sandy
+
+jobs:
+  publish:
+    name: Build and publish sandyd image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Cachix (sandy)
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: ${{ env.CACHIX_CACHE_NAME }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: Build sandyd OCI image
+        id: build
+        run: |
+          set -euo pipefail
+          IMAGE_TAR="$(nix build .#sandyd-image --print-out-paths --no-link)"
+          printf 'image_tar=%s\n' "${IMAGE_TAR}" >> "${GITHUB_OUTPUT}"
+      - name: Push to GHCR
+        id: push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          IMAGE_TAR: ${{ steps.build.outputs.image_tar }}
+        run: |
+          set -euo pipefail
+          OWNER_LOWER="${GITHUB_OWNER,,}"
+          IMAGE_NAME="ghcr.io/${OWNER_LOWER}/sandyd"
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          TAGS=("sha-${SHORT_SHA}")
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAGS+=("${GITHUB_REF_NAME}")
+          elif [ "${GITHUB_REF_TYPE}" = "branch" ] && [ "${GITHUB_REF_NAME}" = "main" ]; then
+            TAGS+=("latest")
+          fi
+
+          SKOPEO="$(nix build --inputs-from . nixpkgs#skopeo.out --print-out-paths --no-link)/bin/skopeo"
+          AUTHFILE="$(mktemp)"
+          DIGESTFILE="$(mktemp)"
+          trap 'rm -f "${AUTHFILE}" "${DIGESTFILE}"' EXIT
+
+          printf '%s' "${GITHUB_TOKEN}" | "${SKOPEO}" login \
+            --authfile "${AUTHFILE}" \
+            --username "${GITHUB_ACTOR}" \
+            --password-stdin \
+            ghcr.io
+
+          # Push archive once so every tag points to the exact same manifest digest.
+          "${SKOPEO}" copy \
+            --insecure-policy \
+            --authfile "${AUTHFILE}" \
+            --digestfile "${DIGESTFILE}" \
+            "docker-archive:${IMAGE_TAR}" \
+            "docker://${IMAGE_NAME}:${TAGS[0]}"
+
+          DIGEST="$(tr -d '[:space:]' < "${DIGESTFILE}")"
+          for tag in "${TAGS[@]:1}"; do
+            "${SKOPEO}" copy \
+              --insecure-policy \
+              --authfile "${AUTHFILE}" \
+              "docker://${IMAGE_NAME}@${DIGEST}" \
+              "docker://${IMAGE_NAME}:${tag}"
+          done
+
+          echo "Published ${IMAGE_NAME}@${DIGEST} (tags: ${TAGS[*]})"
+          printf 'name=%s\n' "${IMAGE_NAME}" >> "${GITHUB_OUTPUT}"
+          printf 'digest=%s\n' "${DIGEST}" >> "${GITHUB_OUTPUT}"
+      - name: Attest build provenance (keyless OIDC)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
