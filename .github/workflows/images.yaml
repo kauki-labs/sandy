@@ -85,9 +85,12 @@ jobs:
           fi
 
           SKOPEO="$(nix build --inputs-from . nixpkgs#skopeo.out --print-out-paths --no-link)/bin/skopeo"
-          AUTHFILE="$(mktemp)"
+          mkdir -p "${HOME}/.docker"
+          chmod 700 "${HOME}/.docker"
+          AUTHFILE="${HOME}/.docker/config.json"
+          rm -f "${AUTHFILE}"
           DIGESTFILE="$(mktemp)"
-          trap 'rm -f "${AUTHFILE}" "${DIGESTFILE}"' EXIT
+          trap 'rm -f "${DIGESTFILE}"' EXIT
 
           printf '%s' "${GITHUB_TOKEN}" | "${SKOPEO}" login \
             --authfile "${AUTHFILE}" \
@@ -121,3 +124,6 @@ jobs:
           subject-name: ${{ steps.push.outputs.name }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+      - name: Remove GHCR credentials
+        if: always()
+        run: rm -f "${HOME}/.docker/config.json"
