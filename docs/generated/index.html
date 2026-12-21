@@ -96,6 +96,11 @@ details pre { overflow-x: auto; margin: 8px 0 0; background: var(--bg); border: 
 <li><a href="#diagram-15">6. Result envelope + classification</a></li>
 </ul>
 </li>
+<li><a href="#file-5">docs/design/proxy-credential-injection/development-graph.md</a>
+<ul>
+<li><a href="#diagram-16">DAG</a></li>
+</ul>
+</li>
 </ul>
 </nav>
 <h2 id="file-1">docs/overview.md</h2>
@@ -681,6 +686,86 @@ details pre { overflow-x: auto; margin: 8px 0 0; background: var(--bg); border: 
   plan[&quot;invalid plan (pre-boot)&quot;] --&gt; b2[&quot;Band 2, invalid plan, no record, no boot&quot;]</code></pre>
 </details>
 <p class="source">Source: <a href="../architecture/spec.md#6-result-envelope--classification">docs/architecture/spec.md#6-result-envelope--classification</a></p>
+</section>
+<h2 id="file-5">docs/design/proxy-credential-injection/development-graph.md</h2>
+<section class="diagram" id="diagram-16">
+<h3>DAG</h3>
+<div class="diagram-box"><pre class="mermaid">flowchart TB
+  subgraph W1[Wave 1 · 4 parallel]
+    0[&quot;0: broker: Rust tests gated in CI&quot;]
+    10[&quot;10: infra: OTLP sandyd producer entry and token (gated on pipeline applied)&quot;]
+    3[&quot;3: sandy: shared broker client crate&quot;]
+    6[&quot;6: sandy: profile fields and egress preset registry with submit enforcement&quot;]
+  end
+  subgraph W2[Wave 2 · 2 parallel]
+    1[&quot;1: broker: lease request carries run id, profile, traceparent; audit records them&quot;]
+    4[&quot;4: sandy: proxy credential source (fetch, refresh, memory-only, drop)&quot;]
+  end
+  subgraph W3[Wave 3 · 2 parallel]
+    2[&quot;2: broker: revalidate endpoint, supersede on refresh, per-profile lockout&quot;]
+    5[&quot;5: sandy: proxy /forge route and guest git exports&quot;]
+  end
+  subgraph W4[Wave 4 · 2 parallel]
+    7[&quot;7: sandy: daemon and executor wiring, stdin envelope, opt-in per profile&quot;]
+    8[&quot;8: infra: broker enabled with sandy host policy, provider key sources, diagrams&quot;]
+  end
+  subgraph W5[Wave 5 · 3 parallel]
+    11[&quot;11: sandy: sandyd run span, capped events, OTLP export&quot;]
+    12[&quot;12: sandy: live end-to-end acceptance across sandy, broker, infra&quot;]
+    9[&quot;9: sandy: docs reconciliation (stale broker claims, spec, decisions)&quot;]
+  end
+  0 --&gt; 1
+  1 --&gt; 2
+  2 --&gt; 8
+  3 --&gt; 4
+  4 --&gt; 5
+  5 --&gt; 7
+  6 --&gt; 7
+  7 --&gt; 11
+  7 --&gt; 12
+  7 --&gt; 9
+  8 --&gt; 12
+  10 --&gt; 11</pre></div>
+<details>
+<summary>Mermaid source</summary>
+<pre><code>flowchart TB
+  subgraph W1[Wave 1 · 4 parallel]
+    0[&quot;0: broker: Rust tests gated in CI&quot;]
+    10[&quot;10: infra: OTLP sandyd producer entry and token (gated on pipeline applied)&quot;]
+    3[&quot;3: sandy: shared broker client crate&quot;]
+    6[&quot;6: sandy: profile fields and egress preset registry with submit enforcement&quot;]
+  end
+  subgraph W2[Wave 2 · 2 parallel]
+    1[&quot;1: broker: lease request carries run id, profile, traceparent; audit records them&quot;]
+    4[&quot;4: sandy: proxy credential source (fetch, refresh, memory-only, drop)&quot;]
+  end
+  subgraph W3[Wave 3 · 2 parallel]
+    2[&quot;2: broker: revalidate endpoint, supersede on refresh, per-profile lockout&quot;]
+    5[&quot;5: sandy: proxy /forge route and guest git exports&quot;]
+  end
+  subgraph W4[Wave 4 · 2 parallel]
+    7[&quot;7: sandy: daemon and executor wiring, stdin envelope, opt-in per profile&quot;]
+    8[&quot;8: infra: broker enabled with sandy host policy, provider key sources, diagrams&quot;]
+  end
+  subgraph W5[Wave 5 · 3 parallel]
+    11[&quot;11: sandy: sandyd run span, capped events, OTLP export&quot;]
+    12[&quot;12: sandy: live end-to-end acceptance across sandy, broker, infra&quot;]
+    9[&quot;9: sandy: docs reconciliation (stale broker claims, spec, decisions)&quot;]
+  end
+  0 --&gt; 1
+  1 --&gt; 2
+  2 --&gt; 8
+  3 --&gt; 4
+  4 --&gt; 5
+  5 --&gt; 7
+  6 --&gt; 7
+  7 --&gt; 11
+  7 --&gt; 12
+  7 --&gt; 9
+  8 --&gt; 12
+  10 --&gt; 11</code></pre>
+</details>
+<p class="source">Source: <a href="../design/proxy-credential-injection/development-graph.md#dag">docs/design/proxy-credential-injection/development-graph.md#dag</a></p>
 </section>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js" integrity="sha384-rbtjAdnIQE/aQJGEgXrVUlMibdfTSa4PQju4HDhN3sR2PmaKFzhEafuePsl9H/9I" crossorigin="anonymous"></script>
