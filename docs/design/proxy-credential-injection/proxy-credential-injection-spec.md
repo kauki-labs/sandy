@@ -83,10 +83,10 @@ both blocks (a marker only; the executor runs the channel). Blocks 1 and 2 share
 Paths, never values. The proxy reads the key file once and zeroizes the bytes. A malformed envelope exits without `READY`.
 
 **Forge route** (Block 5): the guest sets `url.http://127.0.0.1:3129/forge/git/.insteadOf https://github.com/` scoped per target
-through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`. The proxy maps `/forge/git/<owner>/<repo>.git/...` to
-`https://github.com/<owner>/<repo>.git/...` and `/forge/api/...` to `https://api.github.com/...`. Allowed: for git,
+through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n`, `GIT_CONFIG_VALUE_n`. The proxy maps `/forge/git/<owner>/<repo>[.git]/...` (suffix optional) to
+`https://github.com/<owner>/<repo>[.git]/...`, keeping the suffix as sent and `/forge/api/...` to `https://api.github.com/...`. Allowed: for git,
 `GET info/refs?service=git-upload-pack`, `POST git-upload-pack`, and the `receive-pack` pair only when the scope has
-`write`. For REST, `/repos/<owner>/<repo>/...` of a target in the run's scope. `/graphql` and every other path answer `403`.
+`write`. For REST, `/repos/<owner>/<repo>/...` of a target in the run's scope, with an explicit method allow-list: `GET` and `HEAD` always; `POST`, `PUT`, `PATCH` and `DELETE` only when the scope has `write`. Other methods answer `405`. `/graphql` and every other path answer `403`.
 
 **Preset registry** (Block 6): `SANDY_EGRESS_PRESETS` names a JSON file `{"presets":[{"name","allow":["host:port",...]}]}`,
 loaded at daemon start with the same file rules as `SANDY_PROFILES` (regular file, at most 1 MiB, daemon user, `0600`, not a
@@ -197,7 +197,7 @@ Adversarial (negative) tests:
 **Architecture.** A `credential` module owns a map `route prefix -> lease`, built before `READY`. A fetch failure exits without
 `READY`, so the backend never launches the hypervisor. A timer revalidates every 300 s. A refusal drops the credential at once
 (routes then answer `503`). A broker error keeps the credential until its own expiry, then drops it. With under 600 s left it
-mints a superseding lease. `llm.rs` route config gains a `source` variant beside `secret_file`. The proxy environment stays
+mints a superseding lease. On every terminal path (run end, hypervisor launch failure, proxy shutdown signal) the proxy releases each lease it still holds with `DELETE /v1/leases/{id}`, best effort, then zeroizes. `llm.rs` route config gains a `source` variant beside `secret_file`. The proxy environment stays
 `env_clear()` plus `PATH`.
 **Interfaces.** Input: the stdin `credentials` envelope · Output: a header value per request for a route, or a refusal · Config surface: refresh 300 s and early re-mint 600 s as constants.
 **Satisfies:** REQ-1, REQ-2, REQ-4, REQ-5.
@@ -214,13 +214,14 @@ Verification (positive) tests:
 
 Adversarial (negative) tests:
 
-| Test                 | Setup / Inject                                                              | Expected result                                                              |
-| -------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Broker down at start | Fake broker refuses connections                                             | Proxy exits without `READY`, hypervisor never launched                       |
-| Revoked mid-run      | Revalidate returns `403`                                                    | Credential dropped, next request `503`, never forwarded with the stale token |
-| Broker error mid-run | Revalidate returns `500`                                                    | Credential kept until expiry, then dropped                                   |
-| Secret exposure      | Run the proxy, scan its environment, argv, log output and the run directory | No token and no key bytes anywhere (assert the scan finds none)              |
-| Guest auth header    | Guest sends `Authorization: Bearer forged`                                  | Stripped, never reaches the upstream                                         |
+| Test                 | Setup / Inject                                                              | Expected result                                                                     |
+| -------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Broker down at start | Fake broker refuses connections                                             | Proxy exits without `READY`, hypervisor never launched                              |
+| Revoked mid-run      | Revalidate returns `403`                                                    | Credential dropped, next request `503`, never forwarded with the stale token        |
+| Broker error mid-run | Revalidate returns `500`                                                    | Credential kept until expiry, then dropped                                          |
+| Secret exposure      | Run the proxy, scan its environment, argv, log output and the run directory | No token and no key bytes anywhere (assert the scan finds none)                     |
+| Guest auth header    | Guest sends `Authorization: Bearer forged`                                  | Stripped, never reaches the upstream                                                |
+| Lease release        | Run ends, hypervisor launch fails, proxy gets a stop signal                 | Fake broker sees `DELETE /v1/leases/{id}` for each held lease, then no bytes remain |
 
 ## Block 5: Proxy forge route and guest git exports
 
@@ -238,17 +239,19 @@ Verification (positive) tests:
 | Test                  | Setup / Inject                                              | Expected result                                 |
 | --------------------- | ----------------------------------------------------------- | ----------------------------------------------- |
 | Clone                 | Guest `git clone` of an in-scope repo against a fake GitHub | Succeeds, fake sees an injected `Authorization` |
+| Clone without `.git`  | `git clone https://github.com/<owner>/<repo>` in scope      | Succeeds, proxy keeps the suffix as sent        |
 | Push with write scope | `git push` with `write=true`                                | Reaches `receive-pack`                          |
 
 Adversarial (negative) tests:
 
-| Test               | Setup / Inject                                                                          | Expected result                   |
-| ------------------ | --------------------------------------------------------------------------------------- | --------------------------------- |
-| Other repository   | Clone `other/repo`                                                                      | `403`, upstream receives nothing  |
-| GraphQL            | `POST /forge/api/graphql`                                                               | `403`                             |
-| Push without write | `git push` with `write=false`                                                           | `403` on `receive-pack`           |
-| Path tricks        | `..`, encoded slashes, double slashes, absolute-form URIs, a `Host` other than loopback | `400` or `403`, nothing forwarded |
-| Redirect           | Fake upstream answers `302`                                                             | Not followed, `502` to the guest  |
+| Test                           | Setup / Inject                                                                          | Expected result                   |
+| ------------------------------ | --------------------------------------------------------------------------------------- | --------------------------------- |
+| Other repository               | Clone `other/repo`                                                                      | `403`, upstream receives nothing  |
+| GraphQL                        | `POST /forge/api/graphql`                                                               | `403`                             |
+| Push without write             | `git push` with `write=false`                                                           | `403` on `receive-pack`           |
+| REST write without write scope | `PUT` and `DELETE` on `/forge/api/repos/<owner>/<repo>/...` with `write=false`          | `405`, upstream receives nothing  |
+| Path tricks                    | `..`, encoded slashes, double slashes, absolute-form URIs, a `Host` other than loopback | `400` or `403`, nothing forwarded |
+| Redirect                       | Fake upstream answers `302`                                                             | Not followed, `502` to the guest  |
 
 ## Block 6: Profile fields and egress preset registry
 
@@ -281,7 +284,7 @@ Adversarial (negative) tests:
 
 **Purpose.** A profile with `delivery = proxy` runs with no staged credential and with the proxy holding the lease.
 **Architecture.** `dispatch.rs` and `impls/vm/src/egress_proxy.rs` add the `credentials` envelope for `delivery = proxy` profiles,
-resolve profile to target and scope in `sandyd`, and skip staging. `operator_values.rs` keeps the key-file path for profiles
+resolve profile to target and scope in `sandyd`, and skip staging. A failed launch after `READY` stops the proxy so the release in Block 4 runs. `operator_values.rs` keeps the key-file path for profiles
 that do not opt in (REQ-8) and shares one route table with `llm.rs`. The certificate and key paths come from
 `SANDY_CRED_CERT` and `SANDY_CRED_KEY`, as today, and are passed by path.
 **Interfaces.** Input: profile with `delivery = proxy` · Output: a proxy launched with credentials, no `/run/sandy/secrets` entry · Config surface: `delivery` profile field.
@@ -381,7 +384,7 @@ Adversarial (negative) tests:
 
 **Purpose.** Operator-visible egress and route outcomes (decision 3 of the note).
 **Architecture.** `telemetry.rs` adds an `opentelemetry` dependency, one span per run, events for egress verdict counts, up to
-64 distinct denied targets (then an overflow counter), and per-route status counts. A run with a denial or a refused or
+64 distinct denied targets (then an overflow counter), per-route status counts, and one event per broker fetch, refresh or supersede with its outcome (`granted`, `refused`, `error`; no credential value, no lease id). A run with a denial or a refused or
 failed route call sets error status. The proxy adds `traceparent` to each broker call. Export is best effort.
 **Interfaces.** Input: egress receipt, route counters · Output: OTLP spans · Config surface: OTLP endpoint and token path.
 **Satisfies:** REQ-10.
@@ -390,10 +393,11 @@ failed route call sets error status. The proxy adds `traceparent` to each broker
 
 Verification (positive) tests:
 
-| Test                   | Setup / Inject     | Expected result                                |
-| ---------------------- | ------------------ | ---------------------------------------------- |
-| Denied target recorded | One denied CONNECT | One span event with the target and the verdict |
-| Error status           | Refused route call | Span status is error                           |
+| Test                   | Setup / Inject                              | Expected result                                                     |
+| ---------------------- | ------------------------------------------- | ------------------------------------------------------------------- |
+| Denied target recorded | One denied CONNECT                          | One span event with the target and the verdict                      |
+| Error status           | Refused route call                          | Span status is error                                                |
+| Broker outcome events  | Fetch granted, refresh refused, fetch error | One event each with the outcome and no credential value or lease id |
 
 Adversarial (negative) tests:
 

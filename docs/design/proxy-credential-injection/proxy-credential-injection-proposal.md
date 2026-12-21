@@ -23,7 +23,7 @@ the CONNECT proxy and the LLM relay (`egress_relay.rs`). The broker is implement
 - REQ-1: For a profile with `delivery = proxy`, the guest SHALL NOT hold, receive or be able to read any upstream credential, key or client certificate. (MUST NOT)
 - REQ-2: When a proxy-delivered run starts, the proxy SHALL fetch a credential from the broker with the host runner certificate before it writes `READY`, and a failed fetch SHALL stop the run before the hypervisor launches. (MUST)
 - REQ-3: The proxy SHALL strip guest `Authorization` and `Host` headers, inject the credential, forward only to the route's pinned HTTPS upstream, refuse redirects, and for `/forge` allow only methods and paths of the run's targets with GraphQL denied. (MUST)
-- REQ-4: The proxy SHALL keep credentials and the runner key only in memory it zeroizes, and MUST NOT write them to disk, argv, environment, logs, spans or the guest share. (MUST, MUST NOT)
+- REQ-4: The proxy SHALL keep credentials in memory it zeroizes and MUST NOT write them to disk, argv, environment, logs, spans or the guest share. The runner key stays in its existing `0600` daemon-user file; the proxy reads it once by path, keeps it only in memory it zeroizes and never writes or copies it. (MUST, MUST NOT)
 - REQ-5: Every 300 s the proxy SHALL revalidate each lease with the broker. A refusal SHALL drop the credential at once. A broker error SHALL keep it until its own expiry. When under 600 s remain the proxy SHALL mint a superseding lease and the broker SHALL release the old one. Revalidation SHALL make no upstream call. (MUST)
 - REQ-6: The broker SHALL accept `run_id`, `profile` and `traceparent` on lease requests, record them in its audit, and key its revoke-failed lockout by `(spiffe_id, profile)`. (MUST)
 - REQ-7: When a profile names an egress preset, the run's allow-list SHALL be that preset, a request MAY narrow it, and a request naming a host outside it SHALL be refused before any row is written. (MUST)
@@ -52,7 +52,7 @@ The chosen design as a chain, each step a consequence of the one before:
 
 1. The guest must hold nothing (REQ-1), so every credentialed call goes through a host component.
 2. The host component already exists for LLM keys, so the proxy is the injector, and plain-HTTP base URLs avoid TLS interception (REQ-9).
-3. The proxy must not hold long-lived secrets on disk (REQ-4), so it fetches leases at start and holds them in memory.
+3. The proxy must not write credentials to disk (REQ-4), so it fetches leases at start and holds them in memory.
 4. Fetching at start means a broker failure must stop the run before launch (REQ-2), and the proxy's `READY` line already gates launch.
 5. A revoked runner must lose access soon (REQ-5), so the proxy revalidates on a cycle and drops on refusal.
 6. A cycle of 300 s must not mint upstream tokens, so the broker gets a no-upstream revalidate endpoint (hinge).

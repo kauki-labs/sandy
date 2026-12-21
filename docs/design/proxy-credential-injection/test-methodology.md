@@ -37,5 +37,5 @@ counters. Criterion 2's bound is 300 s plus request time; a measurement above th
 
 **Eval baseline (before dispatch).** There is no model in this pipeline, so the baseline is the existing suites: sandy
 `cargo nextest run -p sandy-egress-proxy` and the full workspace, the broker's Rust tests (gated by Block 0), and infra
-`nix flake check`. Each block records the suite's pass count before it starts; a block that lowers it is not GREEN. The
+`nix flake check`. Each block records the suite's passing test identifiers before it starts. Every recorded identifier must still pass, or be listed as removed with a stated reason; a block that fails this is not GREEN. The
 full-pipeline regression check is Block 12.
