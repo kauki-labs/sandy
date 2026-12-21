@@ -84,7 +84,7 @@ jobs:
             TAGS+=("latest")
           fi
 
-          SKOPEO="$(nix build --inputs-from . nixpkgs#skopeo --print-out-paths --no-link)/bin/skopeo"
+          SKOPEO="$(nix build --inputs-from . nixpkgs#skopeo.out --print-out-paths --no-link)/bin/skopeo"
           AUTHFILE="$(mktemp)"
           DIGESTFILE="$(mktemp)"
           trap 'rm -f "${AUTHFILE}" "${DIGESTFILE}"' EXIT
