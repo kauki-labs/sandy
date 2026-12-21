@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,10 @@ import build_pages  # type: ignore[import-not-found]
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+_CHART_YAML = (REPO_ROOT / "charts" / "sandyd" / "Chart.yaml").read_text(encoding="utf-8")
+_VERSION_MATCH = re.search(r"^version:\s*(\S+)", _CHART_YAML, re.MULTILINE)
+assert _VERSION_MATCH is not None, "charts/sandyd/Chart.yaml must declare version"
+CURRENT_CHART_VERSION = _VERSION_MATCH.group(1)
 
 
 class _QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -134,9 +139,9 @@ class BuildPagesIntegrationTest(unittest.TestCase):
             self.assertIn('href="charts/"', root_html)
             self.assertIn('<pre class="mermaid">', charts_html)
             self.assertIn('href="../"', charts_html)
-            self.assertIn("sandyd-0.1.2.tgz", charts_html)
-            self.assertIn("https://kauki-labs.github.io/sandy/charts/sandyd-0.1.2.tgz", index_yaml)
-            self.assertTrue((out_dir / "charts" / "sandyd-0.1.2.tgz").is_file())
+            self.assertIn(f"sandyd-{CURRENT_CHART_VERSION}.tgz", charts_html)
+            self.assertIn(f"https://kauki-labs.github.io/sandy/charts/sandyd-{CURRENT_CHART_VERSION}.tgz", index_yaml)
+            self.assertTrue((out_dir / "charts" / f"sandyd-{CURRENT_CHART_VERSION}.tgz").is_file())
 
     def test_merges_existing_older_version_and_preserves_published_digest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -150,7 +155,7 @@ class BuildPagesIntegrationTest(unittest.TestCase):
             shutil.copytree(REPO_ROOT / "charts" / "sandyd", old_chart)
             chart_yaml = old_chart / "Chart.yaml"
             chart_yaml.write_text(
-                chart_yaml.read_text(encoding="utf-8").replace("version: 0.1.2", "version: 0.1.0"),
+                re.sub(r"^version:\s*\S+", "version: 0.1.0", chart_yaml.read_text(encoding="utf-8"), count=1, flags=re.MULTILINE),
                 encoding="utf-8",
             )
             subprocess.run(
@@ -179,11 +184,11 @@ class BuildPagesIntegrationTest(unittest.TestCase):
                 server.server_close()
 
             self.assertTrue((out_dir / "charts" / "sandyd-0.1.0.tgz").is_file())
-            self.assertTrue((out_dir / "charts" / "sandyd-0.1.2.tgz").is_file())
+            self.assertTrue((out_dir / "charts" / f"sandyd-{CURRENT_CHART_VERSION}.tgz").is_file())
             merged_index = (out_dir / "charts" / "index.yaml").read_text(encoding="utf-8")
             versions = [e.version for e in build_pages.parse_chart_entries(merged_index, "sandyd")]
             self.assertIn("0.1.0", versions)
-            self.assertIn("0.1.2", versions)
+            self.assertIn(CURRENT_CHART_VERSION, versions)
 
     def test_preserves_already_published_current_version_immutably(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -192,8 +197,8 @@ class BuildPagesIntegrationTest(unittest.TestCase):
             live_charts = live_dir / "charts"
             live_charts.mkdir(parents=True)
 
-            # Seed an existing published 0.1.2 tarball with known bytes/digest.
-            published_tgz = live_charts / "sandyd-0.1.2.tgz"
+            # Seed an existing published current-version tarball with known bytes/digest.
+            published_tgz = live_charts / f"sandyd-{CURRENT_CHART_VERSION}.tgz"
             published_bytes = b"previously-published-immutable-tarball"
             published_tgz.write_bytes(published_bytes)
             published_digest = hashlib.sha256(published_bytes).hexdigest()
@@ -210,8 +215,8 @@ entries:
     digest: {published_digest}
     name: sandyd
     urls:
-    - {base_http}/charts/sandyd-0.1.2.tgz
-    version: 0.1.2
+    - {base_http}/charts/sandyd-{CURRENT_CHART_VERSION}.tgz
+    version: {CURRENT_CHART_VERSION}
 generated: "2026-12-18T12:00:00Z"
 """,
                     encoding="utf-8",
@@ -227,7 +232,7 @@ generated: "2026-12-18T12:00:00Z"
                 server.shutdown()
                 server.server_close()
 
-            self.assertEqual((out_dir / "charts" / "sandyd-0.1.2.tgz").read_bytes(), published_bytes)
+            self.assertEqual((out_dir / "charts" / f"sandyd-{CURRENT_CHART_VERSION}.tgz").read_bytes(), published_bytes)
             entries = build_pages.parse_chart_entries(
                 (out_dir / "charts" / "index.yaml").read_text(encoding="utf-8"), "sandyd"
             )

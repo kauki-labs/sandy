@@ -147,6 +147,10 @@ spec:
               value: "$(POD_IP):{{ .Values.sandyd.meshPort | default 7443 }}"
             - name: SANDY_MESH_AGENT_LINK_LISTEN
               value: "$(POD_IP):{{ .Values.sandyd.agentLinkPort | default 7444 }}"
+            {{- if .Values.sandyd.agentLinkAdvertise }}
+            - name: SANDY_MESH_AGENT_LINK_ADVERTISE
+              value: {{ .Values.sandyd.agentLinkAdvertise | quote }}
+            {{- end }}
             - name: SANDY_MESH_ALLOWLIST
               value: {{ .Values.sandyd.meshAllowlist | quote }}
             - name: SANDY_MESH_TLS_IDENTITY_DIR

@@ -56,6 +56,17 @@ pub enum MeshConfigError {
     /// SHA-256 digest.
     #[error("SANDY_MESH_ALLOWLIST entry's fingerprint is not valid: {0:?}")]
     InvalidAllowlistEntryFingerprint(String),
+    /// `SANDY_MESH_AGENT_LINK_ADVERTISE`'s value is not a valid `ip:port`
+    /// socket address.
+    #[error("SANDY_MESH_AGENT_LINK_ADVERTISE is not a valid socket address: {0:?}")]
+    InvalidAdvertiseAddr(String),
+    /// `SANDY_MESH_AGENT_LINK_ADVERTISE`'s value is an unspecified address
+    /// (`0.0.0.0` or `::`), which no remote host-executor can dial back to.
+    #[error(
+        "SANDY_MESH_AGENT_LINK_ADVERTISE ({0:?}) is an unspecified address (0.0.0.0/::); D5 requires a specific \
+         reachable mesh address"
+    )]
+    UnspecifiedAdvertiseAddr(String),
 }
 
 /// Parse `SANDY_MESH_LISTEN`'s raw value: the host-executor management
@@ -84,6 +95,44 @@ pub fn parse_mesh_listen_addr(value: Option<&str>) -> Result<Option<SocketAddr>,
         return Err(MeshConfigError::UnspecifiedListenAddr(value.to_owned()));
     }
     Ok(Some(addr))
+}
+
+/// Resolve the agent-link address `sandyd` advertises to remote host-executors.
+///
+/// Defaults to `listen` when `SANDY_MESH_AGENT_LINK_ADVERTISE` is unset (`None`).
+/// When `sandyd` runs behind a LoadBalancer VIP or NAT (for example a Kubernetes
+/// pod binding `$(POD_IP):7444` behind a kube-vip Service), `advertise` overrides
+/// the address executors dial back to without changing the local bind address.
+///
+/// # Errors
+/// [`MeshConfigError::InvalidAdvertiseAddr`] if `advertise` is set but not a
+/// valid `host:port` socket address; [`MeshConfigError::UnspecifiedAdvertiseAddr`]
+/// if it names `0.0.0.0`, `::`, or `::ffff:0.0.0.0`.
+pub fn resolve_agent_link_advertise_addr(
+    listen: SocketAddr,
+    advertise: Option<&str>,
+) -> Result<SocketAddr, MeshConfigError> {
+    let addr = match advertise {
+        Some(raw) => {
+            let parsed: SocketAddr = raw
+                .parse()
+                .map_err(|_| MeshConfigError::InvalidAdvertiseAddr(raw.to_owned()))?;
+            if parsed.ip().to_canonical().is_unspecified() {
+                return Err(MeshConfigError::UnspecifiedAdvertiseAddr(raw.to_owned()));
+            }
+            if parsed.port() == 0 {
+                return Err(MeshConfigError::InvalidAdvertiseAddr(raw.to_owned()));
+            }
+            parsed
+        }
+        None => {
+            if listen.port() == 0 {
+                return Err(MeshConfigError::InvalidAdvertiseAddr(listen.to_string()));
+            }
+            listen
+        }
+    };
+    Ok(addr)
 }
 
 /// Parse `SANDY_MESH_ALLOWLIST`'s raw value: a comma-separated list of
@@ -280,5 +329,52 @@ mod tests {
             parse_mesh_allowlist(Some(&format!("100.64.0.0/24={}", fp_a().to_hex()))).err(),
             Some(MeshConfigError::InvalidAllowlistEntryIp("100.64.0.0/24".to_owned()))
         );
+    }
+
+    #[test]
+    fn advertise_addr_should_default_to_listen_when_unset() -> anyhow::Result<()> {
+        let listen: SocketAddr = "10.244.0.238:7444".parse()?;
+        assert_eq!(resolve_agent_link_advertise_addr(listen, None)?, listen);
+        Ok(())
+    }
+
+    #[test]
+    fn advertise_addr_should_override_listen_when_set() -> anyhow::Result<()> {
+        let listen: SocketAddr = "10.244.0.238:7444".parse()?;
+        let expected: SocketAddr = "192.168.1.248:7444".parse()?;
+        assert_eq!(
+            resolve_agent_link_advertise_addr(listen, Some("192.168.1.248:7444"))?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn advertise_addr_should_reject_invalid_or_empty_values() -> anyhow::Result<()> {
+        let listen: SocketAddr = "10.244.0.238:7444".parse()?;
+        for bad in ["", "not-an-address", "192.168.1.248", "192.168.1.248:0"] {
+            assert_eq!(
+                resolve_agent_link_advertise_addr(listen, Some(bad)),
+                Err(MeshConfigError::InvalidAdvertiseAddr(bad.to_owned()))
+            );
+        }
+        let listen_zero: SocketAddr = "10.244.0.238:0".parse()?;
+        assert_eq!(
+            resolve_agent_link_advertise_addr(listen_zero, None),
+            Err(MeshConfigError::InvalidAdvertiseAddr("10.244.0.238:0".to_owned()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn advertise_addr_should_reject_unspecified_addresses() -> anyhow::Result<()> {
+        let listen: SocketAddr = "10.244.0.238:7444".parse()?;
+        for unspec in ["0.0.0.0:7444", "[::]:7444", "[::ffff:0.0.0.0]:7444"] {
+            assert_eq!(
+                resolve_agent_link_advertise_addr(listen, Some(unspec)),
+                Err(MeshConfigError::UnspecifiedAdvertiseAddr(unspec.to_owned()))
+            );
+        }
+        Ok(())
     }
 }
