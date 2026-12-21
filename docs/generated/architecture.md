@@ -23,6 +23,8 @@
   - [2. Guest shares (`GuestShareTransport`)](#2-guest-shares-guestsharetransport)
   - [4. Credential seam (`CredentialProvider`)](#4-credential-seam-credentialprovider)
   - [6. Result envelope + classification](#6-result-envelope--classification)
+- [docs/design/proxy-credential-injection/development-graph.md](#docsdesignproxy-credential-injectiondevelopment-graphmd)
+  - [DAG](#dag)
 
 ## docs/overview.md
 
@@ -396,3 +398,48 @@ flowchart TD
 ```
 
 Source: [docs/architecture/spec.md#6-result-envelope--classification](../architecture/spec.md#6-result-envelope--classification)
+
+## docs/design/proxy-credential-injection/development-graph.md
+
+### DAG
+
+```mermaid
+flowchart TB
+  subgraph W1[Wave 1 · 4 parallel]
+    0["0: broker: Rust tests gated in CI"]
+    10["10: infra: OTLP sandyd producer entry and token (gated on pipeline applied)"]
+    3["3: sandy: shared broker client crate"]
+    6["6: sandy: profile fields and egress preset registry with submit enforcement"]
+  end
+  subgraph W2[Wave 2 · 2 parallel]
+    1["1: broker: lease request carries run id, profile, traceparent; audit records them"]
+    4["4: sandy: proxy credential source (fetch, refresh, memory-only, drop)"]
+  end
+  subgraph W3[Wave 3 · 2 parallel]
+    2["2: broker: revalidate endpoint, supersede on refresh, per-profile lockout"]
+    5["5: sandy: proxy /forge route and guest git exports"]
+  end
+  subgraph W4[Wave 4 · 2 parallel]
+    7["7: sandy: daemon and executor wiring, stdin envelope, opt-in per profile"]
+    8["8: infra: broker enabled with sandy host policy, provider key sources, diagrams"]
+  end
+  subgraph W5[Wave 5 · 3 parallel]
+    11["11: sandy: sandyd run span, capped events, OTLP export"]
+    12["12: sandy: live end-to-end acceptance across sandy, broker, infra"]
+    9["9: sandy: docs reconciliation (stale broker claims, spec, decisions)"]
+  end
+  0 --> 1
+  1 --> 2
+  2 --> 8
+  3 --> 4
+  4 --> 5
+  5 --> 7
+  6 --> 7
+  7 --> 11
+  7 --> 12
+  7 --> 9
+  8 --> 12
+  10 --> 11
+```
+
+Source: [docs/design/proxy-credential-injection/development-graph.md#dag](../design/proxy-credential-injection/development-graph.md#dag)

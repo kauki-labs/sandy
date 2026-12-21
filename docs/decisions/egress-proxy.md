@@ -314,7 +314,10 @@ plaintext.
 It never terminates TLS. The minted token stays in the guest. TLS termination
 and the in-flight token swap are #372 item 1, the exit for #357's interim
 token risk. The owner ruled on 2026-11-10 that the swap does not belong in the
-proxy and not in any sandy component. The credential-broker
+proxy and not in any sandy component. _Clarified 2026-12-19 by the owner: the ruling forbids TLS interception and a
+guest CA. Injection into a guest-chosen plain-HTTP base URL is allowed and is specified in
+[`operator-egress-policy-and-telemetry.md`](operator-egress-policy-and-telemetry.md) decision 1; this proxy's CONNECT
+path still never terminates TLS._ The credential-broker
 serves the credential instead; see [`credential-broker.md`](credential-broker.md) (#707).
 
 **Consequences.** A pinned-certificate client works. The proxy cannot see the
