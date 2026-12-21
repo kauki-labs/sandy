@@ -28,5 +28,9 @@ pkgs.dockerTools.buildLayeredImage {
     Env = [
       "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
     ];
+    Labels = {
+      "org.opencontainers.image.source" = "https://github.com/kauki-labs/sandy";
+      "org.opencontainers.image.description" = "sandyd control plane and sandy-broker API sidecar";
+    };
   };
 }
