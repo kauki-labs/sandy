@@ -430,7 +430,7 @@ impl VfkitBackend {
         service: Option<&Path>,
         acp: Option<&AgentRun>,
         comms_socket: Option<&Path>,
-        memory_socket: Option<&Path>,
+        memory: Option<&AgentRun>,
     ) -> Result<Outcome, BackendError> {
         // The shares (secret/input/output, their read-only flags, the #49 secret_dir
         // rule) are staged by `plan_shares` in `run`; here they only become argv. The
@@ -452,7 +452,7 @@ impl VfkitBackend {
         // Comms relay mode: vfkit dials this host unix socket for guest connections to vsock 5004.
         staged.comms_vsock = comms_socket.map(Path::to_path_buf);
         // Memory relay mode: vfkit dials this host unix socket for guest connections to vsock 5005.
-        staged.memory_vsock = memory_socket.map(Path::to_path_buf);
+        staged.memory_vsock = memory.map(|m| m.socket.clone());
         let args = vfkit_args(topology, spec, &staged)?;
 
         // The proxy belongs to this attempt and starts before vfkit. `ProxyHandle` kills on
@@ -480,15 +480,15 @@ impl VfkitBackend {
             _ => None,
         };
         // Bind the host memory relay listener before vfkit spawns. Dropped right after the console ends.
-        let memory_relay = match (&self.memory_socket, memory_socket) {
-            (Some(target_sock), Some(staged_sock)) => Some(MemoryRelayGuard::start_unix(
+        let memory_relay = match (&self.memory_socket, memory) {
+            (Some(target_sock), Some(mem_run)) => Some(MemoryRelayGuard::start_unix(
                 target_sock.clone(),
-                staged_sock.to_path_buf(),
+                mem_run.socket.clone(),
             )?),
             _ => None,
         };
-        // The console launches the image's agent around the job (agent mode) and the egress
-        // relay around that (proxy mode).
+        // The console launches the image's agent around the job (agent mode), the memory relay
+        // around that (memory mode), and the egress relay outermost (proxy mode).
         let console_command = console_command(
             spec.command,
             spec.env,
@@ -497,6 +497,7 @@ impl VfkitBackend {
                 .zip(proxy.as_ref())
                 .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
             acp.map(|a| (a.program.as_path(), ACP_VSOCK_PORT)),
+            memory.map(|m| (m.program.as_path(), crate::memory::MEMORY_VSOCK_PORT)),
         );
         let console_spec = RunSpec {
             digests: false,
@@ -790,8 +791,17 @@ impl VfkitBackend {
             Some(_) => Some(comms_vsock_socket(&base, run_id)?),
             None => None,
         };
-        let memory_staged_socket = match &self.memory_socket {
-            Some(_) => Some(memory_vsock_socket(&base, run_id)?),
+        let memory = match &self.memory_socket {
+            Some(_) => Some(AgentRun {
+                program: topology.agent_program.clone().ok_or_else(|| {
+                    BackendError::Spawn(
+                        "memory relay mode needs a topology that names its agent (agent_program) to run memory-relay; \
+                         this image carries no sandy-agent"
+                            .to_string(),
+                    )
+                })?,
+                socket: memory_vsock_socket(&base, run_id)?,
+            }),
             None => None,
         };
         // Proxy mode: the relay runs the image's own `sandy-agent`, so the topology must name it.
@@ -862,7 +872,7 @@ impl VfkitBackend {
                 service_prepared.as_deref(),
                 acp.as_ref(),
                 comms_staged_socket.as_deref(),
-                memory_staged_socket.as_deref(),
+                memory.as_ref(),
             )
         });
 
@@ -882,7 +892,7 @@ impl VfkitBackend {
             .into_iter()
             .chain(acp.as_ref().map(|a| a.socket.as_path()))
             .chain(comms_staged_socket.as_deref())
-            .chain(memory_staged_socket.as_deref())
+            .chain(memory.as_ref().map(|m| m.socket.as_path()))
             .chain(egress.as_ref().and_then(EgressLaunch::unix_socket))
             .chain(egress.as_ref().and_then(EgressLaunch::llm_socket))
             .chain(service_prepared.as_deref());
@@ -1236,10 +1246,10 @@ mod tests {
             "5001",
             "--",
         ];
-        let console_only = console_command(&job, &[], None, relay, None);
+        let console_only = console_command(&job, &[], None, relay, None, None);
         assert_eq!(console_only[..5], prefix);
         assert_eq!(console_only[5..], job);
-        let agent_mode = console_command(&job, &[], Some(program), relay, None);
+        let agent_mode = console_command(&job, &[], Some(program), relay, None, None);
         assert_eq!(agent_mode[..5], prefix);
         assert_eq!(
             agent_mode[5..8],

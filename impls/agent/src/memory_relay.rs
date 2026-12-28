@@ -46,7 +46,8 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(target_os = "linux")]
 const HOST_CID: u32 = 2;
 
-const USAGE: &str = "usage: sandy-agent memory-relay [--listen IP:PORT] [--vsock-port PORT] [--unix-target PATH]";
+const USAGE: &str =
+    "usage: sandy-agent memory-relay [--listen IP:PORT] [--vsock-port PORT] [--unix-target PATH] [-- <cmd> [args...]]";
 
 /// Arguments for `memory-relay`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,8 @@ pub struct MemoryRelayArgs {
     pub vsock_port: u32,
     /// Optional Unix domain socket path target (for non-Linux tests without vsock).
     pub unix_target: Option<PathBuf>,
+    /// Optional child command (`-- <cmd> [args...]`) to supervise while the relay is listening.
+    pub command: Vec<OsString>,
 }
 
 impl Default for MemoryRelayArgs {
@@ -65,6 +68,7 @@ impl Default for MemoryRelayArgs {
             listen_addr: DEFAULT_LISTEN_ADDR,
             vsock_port: MEMORY_VSOCK_PORT,
             unix_target: None,
+            command: Vec::new(),
         }
     }
 }
@@ -76,6 +80,14 @@ pub fn parse_args(args: &[OsString]) -> Result<MemoryRelayArgs, String> {
 
     while i < args.len() {
         let arg = args[i].to_str().ok_or(USAGE)?;
+        if arg == "--" {
+            let cmd = args[i + 1..].to_vec();
+            if cmd.is_empty() {
+                return Err(USAGE.to_string());
+            }
+            parsed.command = cmd;
+            break;
+        }
         match arg {
             "--listen" => {
                 i += 1;
@@ -248,6 +260,33 @@ fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Run `memory-relay` on a pre-bound `listener`, supervise `command`, and stop the relay once the
+/// child exits.
+///
+/// The caller binds `listener` before invoking this function so `127.0.0.1:5005` is already
+/// accepting connections before the child process spawns.
+pub async fn run_with_command<D: HostDialer>(
+    listener: TcpListener,
+    dialer: D,
+    command: &[OsString],
+) -> io::Result<std::process::ExitStatus> {
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "memory-relay child command is empty"))?;
+
+    let relay_task = tokio::spawn(async move {
+        let _ = serve(listener, dialer).await;
+    });
+
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .kill_on_drop(true)
+        .spawn()?;
+    let status = child.wait().await;
+    relay_task.abort();
+    status
+}
+
 /// CLI entrypoint for `sandy-agent memory-relay`.
 pub fn cli(args: &[OsString]) -> ExitCode {
     let parsed = match parse_args(args) {
@@ -258,6 +297,17 @@ pub fn cli(args: &[OsString]) -> ExitCode {
         }
     };
 
+    // Bind synchronously before starting the runtime or spawning any child command so the guest
+    // loopback listener is guaranteed ready before the job runs.
+    let std_listener =
+        match std::net::TcpListener::bind(parsed.listen_addr).and_then(|l| l.set_nonblocking(true).map(|()| l)) {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("sandy-agent memory-relay: bind {}: {err}", parsed.listen_addr);
+                return ExitCode::from(1);
+            }
+        };
+
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(err) => {
@@ -267,19 +317,30 @@ pub fn cli(args: &[OsString]) -> ExitCode {
     };
 
     runtime.block_on(async move {
-        let listener = match TcpListener::bind(parsed.listen_addr).await {
+        let listener = match TcpListener::from_std(std_listener) {
             Ok(l) => l,
             Err(err) => {
-                eprintln!("sandy-agent memory-relay: bind {}: {err}", parsed.listen_addr);
+                eprintln!("sandy-agent memory-relay: adopt listener {}: {err}", parsed.listen_addr);
                 return ExitCode::from(1);
             }
         };
 
         if let Some(unix_path) = parsed.unix_target {
             let dialer = UnixHostDialer { path: unix_path };
-            if let Err(err) = serve(listener, dialer).await {
-                eprintln!("sandy-agent memory-relay: server error: {err}");
-                return ExitCode::from(1);
+            if parsed.command.is_empty() {
+                if let Err(err) = serve(listener, dialer).await {
+                    eprintln!("sandy-agent memory-relay: server error: {err}");
+                    return ExitCode::from(1);
+                }
+                ExitCode::SUCCESS
+            } else {
+                match run_with_command(listener, dialer, &parsed.command).await {
+                    Ok(status) => ExitCode::from(crate::exit_code(status)),
+                    Err(err) => {
+                        eprintln!("sandy-agent memory-relay: run child command: {err}");
+                        ExitCode::from(1)
+                    }
+                }
             }
         } else {
             #[cfg(target_os = "linux")]
@@ -287,19 +348,28 @@ pub fn cli(args: &[OsString]) -> ExitCode {
                 let dialer = VsockHostDialer {
                     port: parsed.vsock_port,
                 };
-                if let Err(err) = serve(listener, dialer).await {
-                    eprintln!("sandy-agent memory-relay: server error: {err}");
-                    return ExitCode::from(1);
+                if parsed.command.is_empty() {
+                    if let Err(err) = serve(listener, dialer).await {
+                        eprintln!("sandy-agent memory-relay: server error: {err}");
+                        return ExitCode::from(1);
+                    }
+                    ExitCode::SUCCESS
+                } else {
+                    match run_with_command(listener, dialer, &parsed.command).await {
+                        Ok(status) => ExitCode::from(crate::exit_code(status)),
+                        Err(err) => {
+                            eprintln!("sandy-agent memory-relay: run child command: {err}");
+                            ExitCode::from(1)
+                        }
+                    }
                 }
             }
             #[cfg(not(target_os = "linux"))]
             {
                 eprintln!("sandy-agent memory-relay: vsock dialer only available on Linux (or supply --unix-target)");
-                return ExitCode::from(1);
+                ExitCode::from(1)
             }
         }
-
-        ExitCode::SUCCESS
     })
 }
 
@@ -419,6 +489,32 @@ mod tests {
         let mut buf = [0u8; 1];
         let n = overflow.read(&mut buf).await?;
         assert_eq!(n, 0, "17th stream beyond concurrency limit must close immediately");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_relay_should_wrap_child_command_with_listener_ready() -> anyhow::Result<()> {
+        let parsed = parse_args(&[
+            "--vsock-port".into(),
+            "5005".into(),
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            "exit 7".into(),
+        ])
+        .map_err(|e| anyhow::anyhow!(e))?;
+        assert_eq!(parsed.vsock_port, 5005);
+        assert_eq!(
+            parsed.command,
+            vec![OsString::from("sh"), OsString::from("-c"), OsString::from("exit 7")]
+        );
+
+        let temp = tempfile::tempdir().context("tempdir")?;
+        let host_sock = temp.path().join("memory-wrap.sock");
+        let _host_listener = tokio::net::UnixListener::bind(&host_sock)?;
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let status = run_with_command(tcp_listener, UnixHostDialer { path: host_sock }, &parsed.command).await?;
+        assert_eq!(status.code(), Some(7));
         Ok(())
     }
 }

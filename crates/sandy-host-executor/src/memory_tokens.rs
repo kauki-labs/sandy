@@ -16,10 +16,7 @@ use std::{
     io::Write as _,
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -275,6 +272,11 @@ impl MemoryGatewayConfig {
         if url.is_empty() {
             return Ok(None);
         }
+        if !url.starts_with("https://") {
+            return Err(MemoryTokenError::NotConfigured(
+                "SANDY_MEMORY_GATEWAY_URL must use https://".to_string(),
+            ));
+        }
         let cert_path = get("SANDY_MEMORY_CERT")
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
@@ -379,12 +381,36 @@ impl MemoryTokenClient {
         Self::with_timeout(config, DEFAULT_CALL_TIMEOUT)
     }
 
-    /// Construct a client with an explicit HTTP timeout.
+    /// Construct a client with an explicit HTTP timeout (always enforcing HTTPS, including redirects).
     ///
     /// # Errors
     /// As [`from_config`](Self::from_config).
     pub fn with_timeout(config: &MemoryGatewayConfig, timeout: Duration) -> Result<Self, MemoryTokenError> {
-        let mut builder = reqwest::Client::builder().use_rustls_tls().timeout(timeout);
+        Self::build_client(config, timeout, true)
+    }
+
+    #[cfg(test)]
+    fn with_timeout_insecure_http_for_test(
+        config: &MemoryGatewayConfig,
+        timeout: Duration,
+    ) -> Result<Self, MemoryTokenError> {
+        Self::build_client(config, timeout, false)
+    }
+
+    fn build_client(
+        config: &MemoryGatewayConfig,
+        timeout: Duration,
+        https_only: bool,
+    ) -> Result<Self, MemoryTokenError> {
+        if https_only && !config.gateway_url.starts_with("https://") {
+            return Err(MemoryTokenError::NotConfigured(
+                "memory gateway URL must use https://".to_string(),
+            ));
+        }
+        let mut builder = reqwest::Client::builder()
+            .use_rustls_tls()
+            .https_only(https_only)
+            .timeout(timeout);
 
         if let (Some(cert_path), Some(key_path)) = (&config.cert_path, &config.key_path) {
             let key_pem =
@@ -541,12 +567,47 @@ impl MemoryTokenClient {
 
 /// On-disk record written to `ledger_dir` while a sandbox token is live, enabling startup orphan sweep.
 ///
-/// Never stores bearer token bytes — only `token_id`, `run_id`, and `pid`.
+/// Never stores bearer token bytes — only `token_id`, `run_id`, `pid`, and the private staging dir path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LeaseLedgerRecord {
     pid: u32,
     token_id: String,
     run_id: String,
+    #[serde(default)]
+    staging_dir: Option<PathBuf>,
+}
+
+fn remove_orphaned_staging_dir(dir: &Path) -> Result<(), std::io::Error> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let Some(name) = dir.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "staging dir path has no valid file name",
+        ));
+    };
+    if !name.starts_with("memtok-") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing to remove non-memtok staging dir {name:?}"),
+        ));
+    }
+    sandy_fsutil::validate_private_dir(dir)
+        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))?;
+    let token_path = dir.join(MEMORY_TOKEN_SECRET_NAME);
+    match std::fs::remove_file(&token_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    match std::fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 fn ensure_private_ledger_dir(dir: &Path) -> Result<(), MemoryTokenError> {
@@ -578,7 +639,7 @@ pub struct MemoryTokenBracket {
     staging_dir: PathBuf,
     token_path: PathBuf,
     ledger_path: PathBuf,
-    revoked: AtomicBool,
+    revoked: Mutex<bool>,
 }
 
 impl std::fmt::Debug for MemoryTokenBracket {
@@ -605,8 +666,18 @@ impl MemoryTokenBracket {
         run_id: &str,
         run_timeout_secs: u32,
     ) -> Result<Self, MemoryTokenError> {
-        let mounts = validate_mounts_against_policy(spec, &config.allowed_banks)?;
         let client = Arc::new(MemoryTokenClient::from_config(config)?);
+        Self::mint_and_stage_with_client(config, client, spec, run_id, run_timeout_secs)
+    }
+
+    fn mint_and_stage_with_client(
+        config: &MemoryGatewayConfig,
+        client: Arc<MemoryTokenClient>,
+        spec: &MemorySpec,
+        run_id: &str,
+        run_timeout_secs: u32,
+    ) -> Result<Self, MemoryTokenError> {
+        let mounts = validate_mounts_against_policy(spec, &config.allowed_banks)?;
         let ttl_secs = run_timeout_secs
             .saturating_add(spec.ttl_slack_secs.max(30))
             .min(MAX_MEMORY_TOKEN_TTL_SECS);
@@ -619,6 +690,12 @@ impl MemoryTokenBracket {
 
         let stage_res = (|| -> Result<(PathBuf, PathBuf, PathBuf), MemoryTokenError> {
             ensure_private_ledger_dir(&config.ledger_dir)?;
+            let staging = sandy_fsutil::private_staging_dir("memtok")
+                .map_err(|e| MemoryTokenError::Staging(format!("create memory token staging dir: {e}")))?;
+            let staging_dir = staging.path().to_path_buf();
+            drop(staging);
+            created_staging_dir = Some(staging_dir.clone());
+
             let ledger_path = config
                 .ledger_dir
                 .join(ledger_file_name(std::process::id(), &minted.token_id));
@@ -626,6 +703,7 @@ impl MemoryTokenBracket {
                 pid: std::process::id(),
                 token_id: minted.token_id.clone(),
                 run_id: run_id.to_owned(),
+                staging_dir: Some(staging_dir.clone()),
             };
             let record_bytes = serde_json::to_vec(&record)
                 .map_err(|e| MemoryTokenError::Staging(format!("serialize ledger record: {e}")))?;
@@ -639,12 +717,6 @@ impl MemoryTokenBracket {
             ledger_file
                 .write_all(&record_bytes)
                 .map_err(|e| MemoryTokenError::Staging(format!("flush ledger {}: {e}", ledger_path.display())))?;
-
-            let staging = sandy_fsutil::private_staging_dir("memtok")
-                .map_err(|e| MemoryTokenError::Staging(format!("create memory token staging dir: {e}")))?;
-            let staging_dir = staging.path().to_path_buf();
-            drop(staging);
-            created_staging_dir = Some(staging_dir.clone());
 
             let token_path = staging_dir.join(MEMORY_TOKEN_SECRET_NAME);
             let mut token_file = OpenOptions::new()
@@ -686,7 +758,7 @@ impl MemoryTokenBracket {
             staging_dir,
             token_path,
             ledger_path,
-            revoked: AtomicBool::new(false),
+            revoked: Mutex::new(false),
         })
     }
 
@@ -708,13 +780,16 @@ impl MemoryTokenBracket {
 
     /// Revoke the token at `memory-gateway` and wipe the staged token file and ledger record.
     ///
-    /// Idempotent: subsequent calls (including [`Drop`]) are no-ops after revocation succeeds.
+    /// Synchronized and retryable: local staged files are wiped immediately, and the bracket is
+    /// marked revoked only after the gateway confirms revocation so a transient error remains
+    /// retryable (including on [`Drop`]).
     ///
     /// # Errors
     /// Returns [`MemoryTokenError::Gateway`] if the revoke HTTP call fails (local staged files are
-    /// always wiped regardless, and the ledger record stays on disk for startup orphan sweep).
+    /// always wiped regardless, and the ledger record stays on disk for retry or orphan sweep).
     pub fn revoke(&self) -> Result<(), MemoryTokenError> {
-        if self.revoked.swap(true, Ordering::SeqCst) {
+        let mut revoked = self.revoked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *revoked {
             return Ok(());
         }
         let _ = std::fs::remove_file(&self.token_path);
@@ -722,13 +797,14 @@ impl MemoryTokenBracket {
         match self.client.revoke_token(&self.token_id) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&self.ledger_path);
+                *revoked = true;
                 Ok(())
             }
             Err(err) => {
                 tracing::warn!(
                     token_id = %self.token_id,
                     error = %err,
-                    "failed to revoke per-run memory token; leaving ledger entry for orphan sweep"
+                    "failed to revoke per-run memory token; leaving ledger entry for retry or orphan sweep"
                 );
                 Err(err)
             }
@@ -790,6 +866,17 @@ pub fn sweep_orphaned_memory_tokens(ledger_dir: &Path, client: &MemoryTokenClien
         }
         match client.revoke_token(&record.token_id) {
             Ok(()) => {
+                if let Some(ref staging_dir) = record.staging_dir
+                    && let Err(err) = remove_orphaned_staging_dir(staging_dir)
+                {
+                    tracing::warn!(
+                        token_id = %record.token_id,
+                        staging_dir = %staging_dir.display(),
+                        error = %err,
+                        "failed to remove orphaned memory token staging dir; preserving ledger record"
+                    );
+                    continue;
+                }
                 let _ = std::fs::remove_file(&path);
                 swept += 1;
             }
@@ -808,8 +895,6 @@ pub fn sweep_orphaned_memory_tokens(ledger_dir: &Path, client: &MemoryTokenClien
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use anyhow::Context;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -909,6 +994,10 @@ mod tests {
 
     /// Spawn a tiny loopback HTTP/1.1 mock of `memory-gateway:8443` recording requests.
     fn start_mock_gateway() -> anyhow::Result<(String, RecordedRequests)> {
+        start_mock_gateway_with_delete_failures(0)
+    }
+
+    fn start_mock_gateway_with_delete_failures(fail_deletes: u32) -> anyhow::Result<(String, RecordedRequests)> {
         let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let recorded_srv = Arc::clone(&recorded);
         let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
@@ -923,6 +1012,7 @@ mod tests {
                 let addr = listener.local_addr().expect("addr");
                 let _ = addr_tx.send(format!("http://{addr}"));
                 let mut counter = 0u32;
+                let mut delete_failures_left = fail_deletes;
                 while let Ok((mut sock, _)) = listener.accept().await {
                     let mut buf = vec![0u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -944,7 +1034,12 @@ mod tests {
                         );
                         let _ = sock.write_all(resp.as_bytes()).await;
                     } else if first_line.starts_with("DELETE /v2/tokens/") {
-                        let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let resp = if delete_failures_left > 0 {
+                            delete_failures_left -= 1;
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else {
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        };
                         let _ = sock.write_all(resp.as_bytes()).await;
                     } else {
                         let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -963,6 +1058,38 @@ mod tests {
         let mut f = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&p)?;
         f.write_all(b"ms2_admin_bootstrap_test\n")?;
         Ok(p)
+    }
+
+    #[test]
+    fn gateway_config_and_client_should_reject_plaintext_http() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let admin_tok = write_admin_token_0600(tmp.path())?;
+        let env = [
+            (
+                "SANDY_MEMORY_GATEWAY_URL",
+                "http://memory.apps.int.kauki.xyz".to_owned(),
+            ),
+            ("SANDY_MEMORY_ADMIN_TOKEN_FILE", admin_tok.display().to_string()),
+        ];
+        assert!(matches!(
+            MemoryGatewayConfig::from_get(|k| env.iter().find(|(ek, _)| *ek == k).map(|(_, v)| v.clone())),
+            Err(MemoryTokenError::NotConfigured(_))
+        ));
+
+        let cfg = MemoryGatewayConfig {
+            gateway_url: "http://127.0.0.1:8443".to_owned(),
+            cert_path: None,
+            key_path: None,
+            ca_path: None,
+            admin_token_file: Some(admin_tok),
+            allowed_banks: Vec::new(),
+            ledger_dir: tmp.path().join("ledger"),
+        };
+        assert!(matches!(
+            MemoryTokenClient::from_config(&cfg),
+            Err(MemoryTokenError::NotConfigured(_))
+        ));
+        Ok(())
     }
 
     #[test]
@@ -989,7 +1116,11 @@ mod tests {
             ttl_slack_secs: 45,
         };
 
-        let bracket = MemoryTokenBracket::mint_and_stage(&cfg, &spec, "run-9", 300)?;
+        let client = Arc::new(MemoryTokenClient::with_timeout_insecure_http_for_test(
+            &cfg,
+            DEFAULT_CALL_TIMEOUT,
+        )?);
+        let bracket = MemoryTokenBracket::mint_and_stage_with_client(&cfg, client, &spec, "run-9", 300)?;
         let SecretSource::File(token_path) = bracket.secret_ref().source else {
             anyhow::bail!("expected file-sourced secret");
         };
@@ -1023,6 +1154,65 @@ mod tests {
     }
 
     #[test]
+    fn bracket_revoke_should_retry_after_transient_gateway_failure() -> anyhow::Result<()> {
+        let (url, recorded) = start_mock_gateway_with_delete_failures(1)?;
+        let tmp = tempfile::tempdir()?;
+        let admin_tok = write_admin_token_0600(tmp.path())?;
+        let ledger_dir = tmp.path().join("ledger");
+
+        let cfg = MemoryGatewayConfig {
+            gateway_url: url,
+            cert_path: None,
+            key_path: None,
+            ca_path: None,
+            admin_token_file: Some(admin_tok),
+            allowed_banks: BankPolicyRule::parse_allowlist("sandbox/*:rw")?,
+            ledger_dir: ledger_dir.clone(),
+        };
+        let spec = MemorySpec {
+            mounts: vec![MemoryBankMount {
+                bank: "sandbox/run-retry".to_owned(),
+                mode: "rw".to_owned(),
+            }],
+            ttl_slack_secs: 30,
+        };
+
+        let client = Arc::new(MemoryTokenClient::with_timeout_insecure_http_for_test(
+            &cfg,
+            DEFAULT_CALL_TIMEOUT,
+        )?);
+        let bracket = MemoryTokenBracket::mint_and_stage_with_client(&cfg, client, &spec, "run-retry", 120)?;
+        let SecretSource::File(token_path) = bracket.secret_ref().source else {
+            anyhow::bail!("expected file-sourced secret");
+        };
+
+        // First revoke hits HTTP 503: token file is wiped, ledger remains, and retry stays enabled.
+        assert!(bracket.revoke().is_err());
+        assert!(
+            !token_path.exists(),
+            "staged token file must be wiped even on gateway error"
+        );
+        assert_eq!(
+            std::fs::read_dir(&ledger_dir)?.count(),
+            1,
+            "ledger record must remain when revocation fails"
+        );
+
+        // Drop retries revocation and succeeds (HTTP 204), clearing the ledger.
+        drop(bracket);
+        assert_eq!(
+            std::fs::read_dir(&ledger_dir)?.count(),
+            0,
+            "ledger record must be cleared after retry succeeds"
+        );
+        let calls = recorded.lock().expect("lock");
+        assert_eq!(calls.len(), 3, "expected 1 POST + 2 DELETE calls");
+        assert!(calls[1].0.starts_with("DELETE /v2/tokens/tok-1 "));
+        assert!(calls[2].0.starts_with("DELETE /v2/tokens/tok-1 "));
+        Ok(())
+    }
+
+    #[test]
     fn startup_sweep_should_revoke_only_dead_pid_orphans() -> anyhow::Result<()> {
         let (url, recorded) = start_mock_gateway()?;
         let tmp = tempfile::tempdir()?;
@@ -1039,6 +1229,13 @@ mod tests {
         let dead_pid = child.id();
         child.wait()?;
 
+        // Simulate a SIGKILLed staging dir (`memtok-.../MEMORY_TOKEN`) owned by this user.
+        let orphan_staging = sandy_fsutil::private_staging_dir("memtok")?;
+        let orphan_staging_dir = orphan_staging.path().to_path_buf();
+        drop(orphan_staging);
+        let orphan_token_file = orphan_staging_dir.join(MEMORY_TOKEN_SECRET_NAME);
+        std::fs::write(&orphan_token_file, b"ms2_orphaned_secret")?;
+
         let dead_file = ledger_dir.join(ledger_file_name(dead_pid, "tok-orphan"));
         std::fs::write(
             &dead_file,
@@ -1046,6 +1243,7 @@ mod tests {
                 pid: dead_pid,
                 token_id: "tok-orphan".to_owned(),
                 run_id: "run-crashed".to_owned(),
+                staging_dir: Some(orphan_staging_dir.clone()),
             })?,
         )?;
         let live_file = ledger_dir.join(ledger_file_name(std::process::id(), "tok-live"));
@@ -1055,6 +1253,7 @@ mod tests {
                 pid: std::process::id(),
                 token_id: "tok-live".to_owned(),
                 run_id: "run-active".to_owned(),
+                staging_dir: None,
             })?,
         )?;
 
@@ -1067,10 +1266,14 @@ mod tests {
             allowed_banks: Vec::new(),
             ledger_dir: ledger_dir.clone(),
         };
-        let client = MemoryTokenClient::from_config(&cfg)?;
+        let client = MemoryTokenClient::with_timeout_insecure_http_for_test(&cfg, DEFAULT_CALL_TIMEOUT)?;
         let swept = sweep_orphaned_memory_tokens(&ledger_dir, &client);
         assert_eq!(swept, 1);
         assert!(!dead_file.exists(), "dead PID ledger record must be removed");
+        assert!(
+            !orphan_token_file.exists() && !orphan_staging_dir.exists(),
+            "orphaned memtok staging dir and MEMORY_TOKEN must be removed"
+        );
         assert!(live_file.exists(), "live PID ledger record must remain untouched");
 
         let calls = recorded.lock().expect("lock");
@@ -1102,6 +1305,7 @@ mod tests {
                 pid: dead_pid,
                 token_id: "../admin/all".to_owned(),
                 run_id: "run-poison".to_owned(),
+                staging_dir: None,
             })?,
         )?;
 
@@ -1114,7 +1318,7 @@ mod tests {
             allowed_banks: Vec::new(),
             ledger_dir: ledger_dir.clone(),
         };
-        let client = MemoryTokenClient::from_config(&cfg)?;
+        let client = MemoryTokenClient::with_timeout_insecure_http_for_test(&cfg, DEFAULT_CALL_TIMEOUT)?;
 
         assert!(matches!(
             client.revoke_token("../admin/all"),

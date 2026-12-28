@@ -414,7 +414,7 @@ impl QemuBackend {
         egress: Option<&EgressLaunch<'_>>,
         acp: Option<(&Path, u32)>,
         comms_cid: Option<u32>,
-        memory_cid: Option<u32>,
+        memory: Option<(&Path, u32)>,
     ) -> Result<Outcome, BackendError> {
         sandy_fsutil::OwnedDir::open_or_create(inst_dir)
             .map_err(|err| BackendError::Spawn(format!("create instance dir {}: {err}", inst_dir.display())))?;
@@ -427,7 +427,7 @@ impl QemuBackend {
         let mut record = BoxRecorder::open(inst_dir).map_err(|err| unrecorded(&err))?;
         let virtiofsds = VirtiofsdTransport.activate_recorded(shares, &mut |pid| record.add(pid))?;
         self.launch(
-            spec, args, run_id, inst_dir, agent, egress, acp, comms_cid, memory_cid, virtiofsds,
+            spec, args, run_id, inst_dir, agent, egress, acp, comms_cid, memory, virtiofsds,
         )
     }
 
@@ -450,7 +450,7 @@ impl QemuBackend {
         egress: Option<&EgressLaunch<'_>>,
         acp: Option<(&Path, u32)>,
         comms_cid: Option<u32>,
-        memory_cid: Option<u32>,
+        memory: Option<(&Path, u32)>,
         mut virtiofsds: Vec<std::process::Child>,
     ) -> Result<Outcome, BackendError> {
         let sock = inst_dir.join("serial.sock");
@@ -509,8 +509,8 @@ impl QemuBackend {
         };
 
         // Start the host memory-mcp vsock relay (:5005) before qemu spawns. Dropped right after the console ends.
-        let memory_relay: Option<MemoryRelayGuard> = match (&self.memory_socket, memory_cid) {
-            (Some(host_sock), Some(cid)) => match start_qemu_memory_relay(host_sock.clone(), cid) {
+        let memory_relay: Option<MemoryRelayGuard> = match (&self.memory_socket, memory) {
+            (Some(host_sock), Some((_, cid))) => match start_qemu_memory_relay(host_sock.clone(), cid) {
                 Ok(guard) => Some(guard),
                 Err(err) => {
                     drop(comms_relay);
@@ -579,6 +579,7 @@ impl QemuBackend {
                 .zip(proxy.as_ref())
                 .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
             acp.map(|(program, _)| (program, ACP_VSOCK_PORT)),
+            memory.map(|(program, _)| (program, crate::memory::MEMORY_VSOCK_PORT)),
         );
         let console_spec = RunSpec {
             digests: false,
@@ -1123,6 +1124,16 @@ impl VirtualizationBackend for QemuBackend {
             })?),
             None => None,
         };
+        let memory_program: Option<PathBuf> = match &self.memory_socket {
+            Some(_) => Some(topology.agent_program.clone().ok_or_else(|| {
+                BackendError::Spawn(
+                    "memory relay mode needs a topology that names its agent (agent_program) to run memory-relay; \
+                     this image carries no sandy-agent"
+                        .to_string(),
+                )
+            })?),
+            None => None,
+        };
         // Proxy mode runs the relay in the guest, so the image must carry sandy-agent.
         let relay_program: Option<&Path> = match spec.egress {
             Some(_) => Some(topology.agent_program.as_deref().ok_or_else(|| {
@@ -1187,7 +1198,7 @@ impl VirtualizationBackend for QemuBackend {
             let agent = agent_program.as_deref().zip(cid);
             let acp = acp_program.as_deref().zip(cid);
             let comms_cid = self.comms_socket.as_ref().map(|_| ()).zip(cid).map(|(_, c)| c);
-            let memory_cid = self.memory_socket.as_ref().map(|_| ()).zip(cid).map(|(_, c)| c);
+            let memory = memory_program.as_deref().zip(cid);
             let egress = spec.egress.zip(relay_program).zip(cid).map(|((policy, program), cid)| {
                 let mut launch = EgressLaunch::new(policy, cid, program);
                 if !self.llm_routes.is_empty() {
@@ -1207,7 +1218,7 @@ impl VirtualizationBackend for QemuBackend {
                     egress.as_ref(),
                     acp,
                     comms_cid,
-                    memory_cid,
+                    memory,
                 )
             });
             let collided = cid.is_some() && outcome.as_ref().is_ok_and(cid_in_use);

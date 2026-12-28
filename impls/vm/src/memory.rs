@@ -10,10 +10,13 @@
 //! - Zero secret logging: never logs HTTP headers or body payloads (INV-7).
 //! - Caller UDS safety: never deletes or unlinks the caller's target UDS or its parent directory on VM drop.
 
+#[cfg(target_os = "linux")]
+use std::sync::OnceLock;
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -31,21 +34,173 @@ use tokio::{
 /// Dedicated vsock port for Memory Seam v2 guest-to-host tunnel.
 pub const MEMORY_VSOCK_PORT: u32 = 5005;
 
-/// Maximum concurrent streams forwarded through the memory relay at once.
+/// Maximum concurrent streams forwarded through the memory relay per VM instance.
 pub const MAX_CONCURRENT_STREAMS: usize = 16;
 
 /// Idle timeout per forwarded stream (60 seconds).
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Manages the host-side memory relay listener thread and resources.
+#[derive(Debug)]
+struct RouteEntry {
+    target: PathBuf,
+    semaphore: Arc<Semaphore>,
+}
+
+/// Per-run CID-to-target routing table shared by the host-wide Linux vsock `:5005` listener.
 ///
-/// Shuts down cleanly on drop, aborting ongoing relay tasks and unlinking any
-/// intermediate staging socket without touching the caller's target socket or directory.
+/// Linux exposes one host-wide vsock port namespace, so concurrent QEMU runs share a single
+/// listener bound to `VMADDR_CID_ANY:5005` and register their own guest CID here while active.
+#[derive(Debug, Default)]
+pub struct VsockRouteTable {
+    routes: Mutex<HashMap<u32, RouteEntry>>,
+}
+
+#[allow(dead_code)]
+impl VsockRouteTable {
+    /// Create an empty routing table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            routes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Register `guest_cid -> target_socket` with an isolated per-VM concurrency semaphore.
+    ///
+    /// # Errors
+    /// Returns [`BackendError::Spawn`] if `guest_cid` is already registered.
+    pub fn register(&self, guest_cid: u32, target_socket: PathBuf) -> Result<(), BackendError> {
+        let mut guard = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.contains_key(&guest_cid) {
+            return Err(BackendError::Spawn(format!(
+                "memory vsock CID {guest_cid} is already registered"
+            )));
+        }
+        guard.insert(
+            guest_cid,
+            RouteEntry {
+                target: target_socket,
+                semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS)),
+            },
+        );
+        Ok(())
+    }
+
+    /// Unregister `guest_cid` and return the number of remaining active registrations.
+    pub fn unregister(&self, guest_cid: u32) -> usize {
+        let mut guard = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&guest_cid);
+        guard.len()
+    }
+
+    /// Look up the target UDS and concurrency semaphore for `peer_cid`.
+    #[must_use]
+    pub fn lookup(&self, peer_cid: u32) -> Option<(PathBuf, Arc<Semaphore>)> {
+        let guard = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&peer_cid)
+            .map(|entry| (entry.target.clone(), Arc::clone(&entry.semaphore)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct SharedVsockHost {
+    table: Arc<VsockRouteTable>,
+    shutdown: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+static SHARED_VSOCK: OnceLock<Mutex<Option<SharedVsockHost>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn shared_vsock_slot() -> &'static Mutex<Option<SharedVsockHost>> {
+    SHARED_VSOCK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_shared_vsock_host() -> Result<SharedVsockHost, BackendError> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+    let table = Arc::new(VsockRouteTable::new());
+    let thread_table = Arc::clone(&table);
+
+    let thread = std::thread::Builder::new()
+        .name("sandy-memory-vsock".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("start memory vsock runtime: {err}")));
+                    return;
+                }
+            };
+
+            runtime.block_on(async move {
+                let addr = tokio_vsock::VsockAddr::new(tokio_vsock::VMADDR_CID_ANY, MEMORY_VSOCK_PORT);
+                let listener = match tokio_vsock::VsockListener::bind(addr) {
+                    Ok(l) => {
+                        let _ = ready_tx.send(Ok(()));
+                        l
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "bind memory vsock listener port {MEMORY_VSOCK_PORT}: {err}"
+                        )));
+                        return;
+                    }
+                };
+
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        accepted = listener.accept() => {
+                            match accepted {
+                                Ok((stream, peer_addr)) => {
+                                    let _ = dispatch_routed_stream(stream, peer_addr.cid(), &thread_table).await;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "memory vsock listener accept error");
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        })
+        .map_err(|err| BackendError::Spawn(format!("spawn memory vsock thread: {err}")))?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(SharedVsockHost {
+            table,
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+        }),
+        Ok(Err(msg)) => {
+            let _ = thread.join();
+            Err(BackendError::Spawn(msg))
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err(BackendError::Spawn(
+                "memory vsock thread exited before reporting readiness".to_string(),
+            ))
+        }
+    }
+}
+
+/// Manages the host-side memory relay listener thread or shared vsock CID registration.
+///
+/// Shuts down or unregisters cleanly on drop and unlinks any intermediate staging socket without
+/// touching the caller's target socket or directory.
 #[derive(Debug)]
 pub struct MemoryRelayGuard {
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     cleanup_socket: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    registered_cid: Option<u32>,
 }
 
 impl MemoryRelayGuard {
@@ -122,6 +277,8 @@ impl MemoryRelayGuard {
                 shutdown: Some(shutdown_tx),
                 thread: Some(thread),
                 cleanup_socket,
+                #[cfg(target_os = "linux")]
+                registered_cid: None,
             }),
             Ok(Err(msg)) => {
                 let _ = thread.join();
@@ -136,87 +293,40 @@ impl MemoryRelayGuard {
         }
     }
 
-    /// Start a vsock listener relay on Linux host port 5005, accepting only from `guest_cid`.
+    /// Register `guest_cid -> target_socket` on the shared Linux host vsock `:5005` listener.
     ///
-    /// Used by Linux `QemuBackend` with vhost-vsock.
+    /// Lazily binds the host-wide `VMADDR_CID_ANY:5005` listener on the first active QEMU run and
+    /// tears it down when the last active guard drops, so concurrent memory-enabled QEMU runs share
+    /// port 5005 without `EADDRINUSE` while preserving per-CID authorization.
     #[cfg(target_os = "linux")]
     pub fn start_vsock(target_socket: PathBuf, guest_cid: u32) -> Result<Self, BackendError> {
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-
-        let thread_target = target_socket;
-
-        let thread = std::thread::Builder::new()
-            .name("sandy-memory-vsock".to_string())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(rt) => rt,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(format!("start memory vsock runtime: {err}")));
-                        return;
-                    }
-                };
-
-                runtime.block_on(async move {
-                    let addr = tokio_vsock::VsockAddr::new(tokio_vsock::VMADDR_CID_ANY, MEMORY_VSOCK_PORT);
-                    let listener = match tokio_vsock::VsockListener::bind(addr) {
-                        Ok(l) => {
-                            let _ = ready_tx.send(Ok(()));
-                            l
-                        }
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(format!(
-                                "bind memory vsock listener port {MEMORY_VSOCK_PORT}: {err}"
-                            )));
-                            return;
-                        }
-                    };
-
-                    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS));
-                    loop {
-                        tokio::select! {
-                            _ = &mut shutdown_rx => break,
-                            accepted = listener.accept() => {
-                                match accepted {
-                                    Ok((stream, peer_addr)) => {
-                                        let _ = dispatch_stream(
-                                            stream,
-                                            peer_addr.cid(),
-                                            guest_cid,
-                                            thread_target.clone(),
-                                            Arc::clone(&semaphore),
-                                        )
-                                        .await;
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(error = %err, "memory vsock listener accept error");
-                                        tokio::time::sleep(Duration::from_millis(100)).await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            })
-            .map_err(|err| BackendError::Spawn(format!("spawn memory vsock thread: {err}")))?;
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                shutdown: Some(shutdown_tx),
-                thread: Some(thread),
-                cleanup_socket: None,
-            }),
-            Ok(Err(msg)) => {
-                let _ = thread.join();
-                Err(BackendError::Spawn(msg))
+        let mut slot = shared_vsock_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let started_new = slot.is_none();
+        let host = match slot.as_ref() {
+            Some(existing) => existing,
+            None => slot.insert(spawn_shared_vsock_host()?),
+        };
+        let reg_res = host.table.register(guest_cid, target_socket);
+        if let Err(err) = reg_res {
+            if started_new && let Some(mut host) = slot.take() {
+                drop(slot);
+                if let Some(tx) = host.shutdown.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(t) = host.thread.take() {
+                    let _ = t.join();
+                }
             }
-            Err(_) => {
-                let _ = thread.join();
-                Err(BackendError::Spawn(
-                    "memory vsock thread exited before reporting readiness".to_string(),
-                ))
-            }
+            return Err(err);
         }
+        Ok(Self {
+            shutdown: None,
+            thread: None,
+            cleanup_socket: None,
+            registered_cid: Some(guest_cid),
+        })
     }
 
     /// On non-Linux hosts, QEMU vsock is unsupported.
@@ -231,6 +341,29 @@ impl MemoryRelayGuard {
 
 impl Drop for MemoryRelayGuard {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(cid) = self.registered_cid.take() {
+            let to_stop = {
+                let mut slot = shared_vsock_slot()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(host) = slot.as_ref()
+                    && host.table.unregister(cid) == 0
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(mut host) = to_stop {
+                if let Some(tx) = host.shutdown.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(thread) = host.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
@@ -253,11 +386,42 @@ pub enum DispatchOutcome {
     UnauthorizedCid {
         /// Peer CID seen on the socket.
         peer: u32,
-        /// Guest CID authorized for this VM instance.
+        /// Guest CID authorized for this VM instance (`0` when unregistered in shared route table).
         expected: u32,
     },
     /// Stream exceeded the concurrent stream cap and was dropped.
     ConcurrencyExceeded,
+}
+
+/// Dispatches an incoming stream using the shared [`VsockRouteTable`].
+///
+/// Drops streams from unregistered CIDs or CIDs exceeding their concurrency cap fail-closed (INV-8).
+#[allow(dead_code)]
+pub async fn dispatch_routed_stream<S>(stream: S, peer_cid: u32, table: &VsockRouteTable) -> DispatchOutcome
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some((target_socket, semaphore)) = table.lookup(peer_cid) else {
+        tracing::warn!(peer_cid = peer_cid, "memory vsock rejected peer from unregistered CID");
+        drop(stream);
+        return DispatchOutcome::UnauthorizedCid {
+            peer: peer_cid,
+            expected: 0,
+        };
+    };
+    let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+        tracing::warn!(
+            peer_cid = peer_cid,
+            "memory relay reached max concurrent streams ({MAX_CONCURRENT_STREAMS}); dropping connection"
+        );
+        drop(stream);
+        return DispatchOutcome::ConcurrencyExceeded;
+    };
+    tokio::spawn(async move {
+        relay_one(stream, target_socket, IDLE_TIMEOUT).await;
+        drop(permit);
+    });
+    DispatchOutcome::Dispatched
 }
 
 /// Dispatches an incoming stream if peer CID is authorized and concurrency is within limits.
@@ -468,6 +632,69 @@ mod tests {
         let n = good_client.read(&mut buf).await?;
         assert_eq!(&buf[..n], b"OK");
         assert_eq!(connections_received.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_relay_route_table_should_share_listener_across_cids_fail_closed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let sock_a = dir.path().join("mem-a.sock");
+        let sock_b = dir.path().join("mem-b.sock");
+
+        let listener_a = tokio::net::UnixListener::bind(&sock_a)?;
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_a.accept().await {
+                let _ = s.write_all(b"VM-A").await;
+            }
+        });
+        let listener_b = tokio::net::UnixListener::bind(&sock_b)?;
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener_b.accept().await {
+                let _ = s.write_all(b"VM-B").await;
+            }
+        });
+
+        let table = VsockRouteTable::new();
+        table.register(101, sock_a.clone())?;
+        table.register(102, sock_b)?;
+        // Duplicate CID registration must fail closed.
+        assert!(table.register(101, sock_a).is_err());
+
+        // Unregistered CID must be rejected fail-closed.
+        let (mut evil_client, evil_relay) = tokio::io::duplex(256);
+        assert_eq!(
+            dispatch_routed_stream(evil_relay, 999, &table).await,
+            DispatchOutcome::UnauthorizedCid { peer: 999, expected: 0 }
+        );
+        let mut buf = [0u8; 8];
+        assert_eq!(evil_client.read(&mut buf).await?, 0);
+
+        // Concurrent CIDs route independently to their own target UDS.
+        let (mut client_a, relay_a) = tokio::io::duplex(256);
+        let (mut client_b, relay_b) = tokio::io::duplex(256);
+        assert_eq!(
+            dispatch_routed_stream(relay_a, 101, &table).await,
+            DispatchOutcome::Dispatched
+        );
+        assert_eq!(
+            dispatch_routed_stream(relay_b, 102, &table).await,
+            DispatchOutcome::Dispatched
+        );
+        let na = client_a.read(&mut buf).await?;
+        assert_eq!(&buf[..na], b"VM-A");
+        let nb = client_b.read(&mut buf).await?;
+        assert_eq!(&buf[..nb], b"VM-B");
+
+        // Unregistering CID 101 revokes only CID 101 while CID 102 keeps working.
+        assert_eq!(table.unregister(101), 1);
+        let (mut after_a, relay_after_a) = tokio::io::duplex(256);
+        assert_eq!(
+            dispatch_routed_stream(relay_after_a, 101, &table).await,
+            DispatchOutcome::UnauthorizedCid { peer: 101, expected: 0 }
+        );
+        assert_eq!(after_a.read(&mut buf).await?, 0);
+        assert_eq!(table.unregister(102), 0);
         Ok(())
     }
 }
