@@ -60,32 +60,38 @@ async fn main() {
 
     // A killed executor may also leave active Memory Seam v2 run tokens recorded in the local ledger: revoke any whose
     // owner PID is gone before accepting new dispatches. Run outside the async runtime context because
-    // `MemoryTokenClient` owns an internal tokio runtime for synchronous `revoke_token` calls.
-    if let Err(e) =
-        tokio::task::spawn_blocking(
-            || match sandy_host_executor::memory_tokens::MemoryGatewayConfig::from_env() {
-                Ok(Some(mem_cfg)) => match sandy_host_executor::memory_tokens::MemoryTokenClient::from_config(&mem_cfg)
-                {
-                    Ok(client) => {
-                        let revoked = sandy_host_executor::memory_tokens::sweep_orphaned_memory_tokens(
-                            &mem_cfg.ledger_dir,
-                            &client,
-                        );
-                        if revoked > 0 {
-                            tracing::info!(revoked, "revoked orphaned memory tokens left by a dead executor");
-                        }
+    // `MemoryTokenClient` owns an internal tokio runtime for synchronous `revoke_token` calls, with a bounded per-call
+    // timeout and sweep-wide deadline so an unreachable gateway cannot stall executor registration.
+    if let Err(e) = tokio::task::spawn_blocking(|| {
+        const STARTUP_SWEEP_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+        const STARTUP_SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+        match sandy_host_executor::memory_tokens::MemoryGatewayConfig::from_env() {
+            Ok(Some(mem_cfg)) => match sandy_host_executor::memory_tokens::MemoryTokenClient::with_timeout(
+                &mem_cfg,
+                STARTUP_SWEEP_RPC_TIMEOUT,
+            ) {
+                Ok(client) => {
+                    let deadline = std::time::Instant::now() + STARTUP_SWEEP_BUDGET;
+                    let revoked = sandy_host_executor::memory_tokens::sweep_orphaned_memory_tokens_until(
+                        &mem_cfg.ledger_dir,
+                        &client,
+                        Some(deadline),
+                    );
+                    if revoked > 0 {
+                        tracing::info!(revoked, "revoked orphaned memory tokens left by a dead executor");
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "could not build memory token client for startup orphan sweep");
-                    }
-                },
-                Ok(None) => {}
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "memory gateway config invalid during startup orphan sweep");
+                    tracing::warn!(error = %e, "could not build memory token client for startup orphan sweep");
                 }
             },
-        )
-        .await
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "memory gateway config invalid during startup orphan sweep");
+            }
+        }
+    })
+    .await
     {
         tracing::warn!(error = %e, "startup memory orphan sweep task failed");
     }

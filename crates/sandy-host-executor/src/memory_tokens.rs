@@ -12,12 +12,10 @@
 
 use std::{
     collections::HashSet,
-    fs::OpenOptions,
-    io::Write as _,
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sandy_api::backend::{SecretRef, SecretSource};
@@ -690,15 +688,16 @@ impl MemoryTokenBracket {
 
         let stage_res = (|| -> Result<(PathBuf, PathBuf, PathBuf), MemoryTokenError> {
             ensure_private_ledger_dir(&config.ledger_dir)?;
+            let ledger_dir = sandy_fsutil::OwnedDir::open_private_0700(&config.ledger_dir).map_err(|e| {
+                MemoryTokenError::Staging(format!("open ledger dir {}: {e}", config.ledger_dir.display()))
+            })?;
+
             let staging = sandy_fsutil::private_staging_dir("memtok")
                 .map_err(|e| MemoryTokenError::Staging(format!("create memory token staging dir: {e}")))?;
             let staging_dir = staging.path().to_path_buf();
-            drop(staging);
             created_staging_dir = Some(staging_dir.clone());
 
-            let ledger_path = config
-                .ledger_dir
-                .join(ledger_file_name(std::process::id(), &minted.token_id));
+            let ledger_name = ledger_file_name(std::process::id(), &minted.token_id);
             let record = LeaseLedgerRecord {
                 pid: std::process::id(),
                 token_id: minted.token_id.clone(),
@@ -707,28 +706,15 @@ impl MemoryTokenBracket {
             };
             let record_bytes = serde_json::to_vec(&record)
                 .map_err(|e| MemoryTokenError::Staging(format!("serialize ledger record: {e}")))?;
-            let mut ledger_file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&ledger_path)
-                .map_err(|e| MemoryTokenError::Staging(format!("write ledger {}: {e}", ledger_path.display())))?;
+            let ledger_path = ledger_dir
+                .write_secret(&ledger_name, &record_bytes)
+                .map_err(|e| MemoryTokenError::Staging(format!("write ledger {ledger_name}: {e}")))?;
             created_ledger = Some(ledger_path.clone());
-            ledger_file
-                .write_all(&record_bytes)
-                .map_err(|e| MemoryTokenError::Staging(format!("flush ledger {}: {e}", ledger_path.display())))?;
 
-            let token_path = staging_dir.join(MEMORY_TOKEN_SECRET_NAME);
-            let mut token_file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&token_path)
-                .map_err(|e| MemoryTokenError::Staging(format!("create token file {}: {e}", token_path.display())))?;
+            let token_path = staging
+                .write_secret(MEMORY_TOKEN_SECRET_NAME, minted.bearer_token.as_bytes())
+                .map_err(|e| MemoryTokenError::Staging(format!("write token file {MEMORY_TOKEN_SECRET_NAME}: {e}")))?;
             created_token_path = Some(token_path.clone());
-            token_file
-                .write_all(minted.bearer_token.as_bytes())
-                .map_err(|e| MemoryTokenError::Staging(format!("write token file {}: {e}", token_path.display())))?;
             Ok((staging_dir, token_path, ledger_path))
         })();
 
@@ -833,6 +819,17 @@ fn process_is_alive(pid: u32) -> bool {
 /// count of tokens successfully revoked and cleaned up.
 #[must_use]
 pub fn sweep_orphaned_memory_tokens(ledger_dir: &Path, client: &MemoryTokenClient) -> usize {
+    sweep_orphaned_memory_tokens_until(ledger_dir, client, None)
+}
+
+/// As [`sweep_orphaned_memory_tokens`], stopping early if `deadline` is reached so an unreachable
+/// gateway cannot delay executor startup indefinitely.
+#[must_use]
+pub fn sweep_orphaned_memory_tokens_until(
+    ledger_dir: &Path,
+    client: &MemoryTokenClient,
+    deadline: Option<Instant>,
+) -> usize {
     let Ok(entries) = std::fs::read_dir(ledger_dir) else {
         return 0;
     };
@@ -841,6 +838,10 @@ pub fn sweep_orphaned_memory_tokens(ledger_dir: &Path, client: &MemoryTokenClien
     let mut swept = 0;
 
     for entry in entries.filter_map(Result::ok) {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            tracing::warn!("memory token orphan sweep reached startup deadline; remaining entries deferred");
+            break;
+        }
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -895,6 +896,8 @@ pub fn sweep_orphaned_memory_tokens(ledger_dir: &Path, client: &MemoryTokenClien
 
 #[cfg(test)]
 mod tests {
+    use std::{fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt as _};
+
     use anyhow::Context;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

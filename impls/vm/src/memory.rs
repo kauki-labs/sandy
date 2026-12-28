@@ -343,19 +343,16 @@ impl Drop for MemoryRelayGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         if let Some(cid) = self.registered_cid.take() {
-            let to_stop = {
-                let mut slot = shared_vsock_slot()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(host) = slot.as_ref()
-                    && host.table.unregister(cid) == 0
-                {
-                    slot.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(mut host) = to_stop {
+            // Keep shutdown + join inside the slot lock (the listener thread never acquires
+            // SHARED_VSOCK, so this cannot deadlock) so a concurrent `start_vsock` waits until
+            // the old `:5005` listener closes before re-binding.
+            let mut slot = shared_vsock_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(host) = slot.as_ref()
+                && host.table.unregister(cid) == 0
+                && let Some(mut host) = slot.take()
+            {
                 if let Some(tx) = host.shutdown.take() {
                     let _ = tx.send(());
                 }
