@@ -58,6 +58,27 @@ async fn main() {
     // owner is gone (#830, #666); the sweep logs its own report and never touches a live owner's boxes.
     let _ = sandy_impls_vm::sweep_orphaned_vms();
 
+    // A killed executor may also leave active Memory Seam v2 run tokens recorded in the local ledger: revoke any whose
+    // owner PID is gone before accepting new dispatches.
+    match sandy_host_executor::memory_tokens::MemoryGatewayConfig::from_env() {
+        Ok(Some(mem_cfg)) => match sandy_host_executor::memory_tokens::MemoryTokenClient::from_config(&mem_cfg) {
+            Ok(client) => {
+                let revoked =
+                    sandy_host_executor::memory_tokens::sweep_orphaned_memory_tokens(&mem_cfg.ledger_dir, &client);
+                if revoked > 0 {
+                    tracing::info!(revoked, "revoked orphaned memory tokens left by a dead executor");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not build memory token client for startup orphan sweep");
+            }
+        },
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "memory gateway config invalid during startup orphan sweep");
+        }
+    }
+
     let capabilities = match detect_register_capabilities() {
         Ok(capabilities) => capabilities,
         Err(e) => {

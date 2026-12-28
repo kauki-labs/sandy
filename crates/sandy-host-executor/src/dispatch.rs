@@ -126,6 +126,14 @@ impl VmRunner {
             Self::Vfkit(backend) => Self::Vfkit(backend.with_comms_socket(socket)),
         }
     }
+
+    fn with_memory_socket(self, socket: impl Into<PathBuf>) -> Self {
+        let socket = socket.into();
+        match self {
+            Self::Qemu(backend) => Self::Qemu(backend.with_memory_socket(socket)),
+            Self::Vfkit(backend) => Self::Vfkit(backend.with_memory_socket(socket)),
+        }
+    }
 }
 
 /// A dispatch that cannot be honored, refused before anything runs.
@@ -197,6 +205,15 @@ pub enum DispatchError {
     /// A comms socket parent directory is invalid: not owned by this user, mode not 0700, or a symlink.
     #[error("comms socket directory is invalid: {0}")]
     CommsSocketDirInvalid(String),
+    /// A process job has no VM vsock boundary for memory relay or sandbox memory mounts.
+    #[error("a process job has no VM vsock boundary for memory relay")]
+    MemoryUnsupported,
+    /// A memory socket parent directory is invalid: not owned by this user, mode not 0700, or a symlink.
+    #[error("memory socket directory is invalid: {0}")]
+    MemorySocketDirInvalid(String),
+    /// Memory Seam v2 mount policy or token minting failed (fail-closed before boot).
+    #[error("memory token unavailable or denied: {0}")]
+    MemoryToken(String),
     /// A credential was requested in `dispatch.credential_spec`, but this executor
     /// has no valid credential broker configured (`SANDY_CRED_BROKER_URL` / companion vars).
     #[error("credential broker is not available on this host: {0}")]
@@ -1017,6 +1034,42 @@ fn validate_comms_socket(dispatch: &Dispatch) -> Result<Option<PathBuf>, Dispatc
     Ok(Some(sock_path))
 }
 
+fn validate_memory_socket(dispatch: &Dispatch) -> Result<Option<PathBuf>, DispatchError> {
+    let Some(ref sock_str) = dispatch.memory_socket else {
+        return Ok(None);
+    };
+    if sock_str.is_empty() {
+        return Ok(None);
+    }
+    let sock_path = PathBuf::from(sock_str);
+    if !sock_path.is_absolute() {
+        return Err(DispatchError::MemorySocketDirInvalid(
+            "memory socket path must be absolute".to_string(),
+        ));
+    }
+    let parent = sock_path
+        .parent()
+        .ok_or_else(|| DispatchError::MemorySocketDirInvalid("socket path has no parent directory".to_string()))?;
+    sandy_fsutil::validate_private_dir(parent).map_err(DispatchError::MemorySocketDirInvalid)?;
+    tracing::info!(job_id = %dispatch.job_id, memory_socket = %sock_path.display(), "exposing memory relay");
+    Ok(Some(sock_path))
+}
+
+fn validate_executor_memory_policy(
+    spec: &sandy_executor_proto::MemorySpec,
+) -> Result<crate::memory_tokens::MemoryGatewayConfig, DispatchError> {
+    let config = crate::memory_tokens::MemoryGatewayConfig::from_env()
+        .map_err(|e| DispatchError::MemoryToken(e.to_string()))?
+        .ok_or_else(|| {
+            DispatchError::MemoryToken(
+                "no memory gateway configured on this host (SANDY_MEMORY_GATEWAY_URL unset)".to_string(),
+            )
+        })?;
+    crate::memory_tokens::validate_mounts_against_policy(spec, &config.allowed_banks)
+        .map_err(|e| DispatchError::MemoryToken(e.to_string()))?;
+    Ok(config)
+}
+
 /// Handle one [`Dispatch`]: decode its manifest, independently re-check the
 /// isolation class (defense in depth, #269 — never trust the orchestrator's
 /// placement decision alone), launch the sandbox (a trusted process, or
@@ -1161,6 +1214,9 @@ pub fn handle_dispatch(
             if dispatch.comms_socket.is_some() {
                 return Err(DispatchError::CommsUnsupported.into());
             }
+            if dispatch.memory_socket.is_some() || dispatch.memory_spec.is_some() {
+                return Err(DispatchError::MemoryUnsupported.into());
+            }
             let decoded = decode_argv_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
             let timeout_secs = clamp_timeout_secs(decoded.timeout_secs);
             set_deadline_from_timeout_secs(&control, timeout_secs);
@@ -1222,7 +1278,15 @@ pub fn handle_dispatch(
                 None
             };
             let comms_socket = validate_comms_socket(dispatch)?;
+            let memory_socket = validate_memory_socket(dispatch)?;
             let decoded = decode_flake_dispatch_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
+            // Before flake resolution: validate host gateway config and SANDY_MEMORY_ALLOWED_BANKS ceiling
+            // so policy denials or unconfigured hosts fail closed immediately. Minting itself happens after
+            // flake resolution and input staging so slow cold builds do not burn through the token TTL.
+            let memory_gateway_cfg = match dispatch.memory_spec.as_ref() {
+                Some(spec) => Some(validate_executor_memory_policy(spec)?),
+                None => None,
+            };
             // Before flake resolution: an oversized or unencodable spec is refused at once, not after the
             // sequential dispatch loop spent up to FLAKE_RESOLVE_TIMEOUT_SECS on it (CodeRabbit on #632).
             // The manifest's own env first, the plumbing entries last so they always win a key collision
@@ -1279,6 +1343,21 @@ pub fn handle_dispatch(
             let run_inputs: &[Input] = staged.as_ref().map_or(&path_inputs[..], |s| &s.inputs[..]);
             let staging = stage_outputs(&dispatch.outputs, staged.as_ref())?;
             let run_outputs: &[Output] = staging.as_ref().map_or(&path_outputs[..], OutputStaging::run_outputs);
+            let memory_bracket = match (dispatch.memory_spec.as_ref(), memory_gateway_cfg.as_ref()) {
+                (Some(spec), Some(cfg)) => Some(
+                    crate::memory_tokens::MemoryTokenBracket::mint_and_stage(cfg, spec, &dispatch.job_id, timeout_secs)
+                        .map_err(|e| DispatchError::MemoryToken(e.to_string()))?,
+                ),
+                _ => None,
+            };
+            if let Some(bracket) = &memory_bracket {
+                path_secrets.push(bracket.secret_ref());
+            }
+            let vm_grants = Grants {
+                secrets: !path_secrets.is_empty(),
+                agent: grants.agent,
+                shares: grants.shares,
+            };
             let staged_secret_names: Vec<String> = path_secrets.iter().map(|s| s.name.clone()).collect();
             let llm_routes = if allow.is_some() {
                 sandy_egress_proxy::load_llm_routes_from_env(&staged_secret_names)
@@ -1303,6 +1382,9 @@ pub fn handle_dispatch(
             if let Some(ref sock) = comms_socket {
                 backend = backend.with_comms_socket(sock);
             }
+            if let Some(ref sock) = memory_socket {
+                backend = backend.with_memory_socket(sock);
+            }
             let spec = RunSpec {
                 digests: dispatch.digests,
                 egress: allow.as_ref(),
@@ -1315,7 +1397,7 @@ pub fn handle_dispatch(
                 cpu: decoded.cpu,
                 mem: decoded.mem,
                 timeout_secs,
-                grants: &grants,
+                grants: &vm_grants,
                 outcome_file: None,
                 secret_dir: None,
                 control: &control,
@@ -1324,6 +1406,9 @@ pub fn handle_dispatch(
             // template) must outlive `backend.run`'s own read of `template`
             // — held in scope here, across the call, not dropped before it.
             let run = backend.run(&spec);
+            if let Some(bracket) = &memory_bracket {
+                let _ = bracket.revoke();
+            }
             if let Some(bracket) = &credential_bracket {
                 let _ = bracket.revoke();
             }
@@ -1983,6 +2068,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         };
         // A plain reaper (no bus/mount isolation): the exact host state this
@@ -2038,6 +2125,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2086,6 +2175,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         })
     }
@@ -2557,6 +2648,8 @@ mod tests {
             acp: true,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
             ..Default::default()
         };
@@ -2636,6 +2729,8 @@ mod tests {
             acp: true,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
             ..Default::default()
         };
@@ -2655,6 +2750,8 @@ mod tests {
             acp: true,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
             ..Default::default()
         };
@@ -2677,6 +2774,8 @@ mod tests {
         let dispatch = Dispatch {
             job_id: "test-comms-valid".to_string(),
             comms_socket: Some(sock_path.display().to_string()),
+            memory_socket: None,
+            memory_spec: None,
             ..Default::default()
         };
         let validated = validate_comms_socket(&dispatch)?;
@@ -2690,6 +2789,8 @@ mod tests {
         let dispatch_none = Dispatch {
             job_id: "test-comms-none".to_string(),
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             ..Default::default()
         };
         assert_eq!(validate_comms_socket(&dispatch_none)?, None);
@@ -2697,6 +2798,8 @@ mod tests {
         let dispatch_empty = Dispatch {
             job_id: "test-comms-empty".to_string(),
             comms_socket: Some(String::new()),
+            memory_socket: None,
+            memory_spec: None,
             ..Default::default()
         };
         assert_eq!(validate_comms_socket(&dispatch_empty)?, None);
@@ -2721,6 +2824,8 @@ mod tests {
         let dispatch = Dispatch {
             job_id: "test-comms-symlink".to_string(),
             comms_socket: Some(sock_path.display().to_string()),
+            memory_socket: None,
+            memory_spec: None,
             ..Default::default()
         };
         let err = validate_comms_socket(&dispatch).expect_err("symlink parent dir must be refused");
@@ -2741,6 +2846,8 @@ mod tests {
         let dispatch = Dispatch {
             job_id: "test-comms-loose-perm".to_string(),
             comms_socket: Some(sock_path.display().to_string()),
+            memory_socket: None,
+            memory_spec: None,
             ..Default::default()
         };
         let err = validate_comms_socket(&dispatch).expect_err("loose permissions parent dir must be refused");
@@ -2754,10 +2861,51 @@ mod tests {
         let dispatch = Dispatch {
             job_id: "test-comms-relative-path".to_string(),
             comms_socket: Some("relative/path/comms.sock".to_string()),
+            memory_socket: None,
+            memory_spec: None,
             ..Default::default()
         };
         let err = validate_comms_socket(&dispatch).expect_err("relative path must be refused");
         assert!(matches!(err, DispatchError::CommsSocketDirInvalid(msg) if msg.contains("absolute")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_memory_socket_should_accept_private_0700_and_refuse_invalid_paths() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ok_dir = tempfile::tempdir()?;
+        std::fs::set_permissions(ok_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let ok_sock = ok_dir.path().join("memory.sock");
+        let dispatch_ok = Dispatch {
+            job_id: "test-memory-ok".to_string(),
+            memory_socket: Some(ok_sock.display().to_string()),
+            ..Default::default()
+        };
+        assert_eq!(validate_memory_socket(&dispatch_ok)?, Some(ok_sock));
+
+        let loose_dir = tempfile::tempdir()?;
+        std::fs::set_permissions(loose_dir.path(), std::fs::Permissions::from_mode(0o755))?;
+        let dispatch_loose = Dispatch {
+            job_id: "test-memory-loose".to_string(),
+            memory_socket: Some(loose_dir.path().join("memory.sock").display().to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_memory_socket(&dispatch_loose),
+            Err(DispatchError::MemorySocketDirInvalid(_))
+        ));
+
+        let dispatch_rel = Dispatch {
+            job_id: "test-memory-rel".to_string(),
+            memory_socket: Some("relative/memory.sock".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_memory_socket(&dispatch_rel),
+            Err(DispatchError::MemorySocketDirInvalid(_))
+        ));
+        Ok(())
     }
 
     /// A2b (#483): the report the executor sends is `sandy::proxy_receipt_result` in its wire shape, one row per way a
@@ -2838,6 +2986,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2888,6 +3038,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2950,6 +3102,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2996,6 +3150,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3044,6 +3200,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3104,6 +3262,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3163,6 +3323,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: Some(sandy_executor_proto::CredentialSpec {
                 target: "api.github.com".to_string(),
                 capabilities: vec!["read-code".to_string()],
@@ -3212,6 +3374,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: Some(sandy_executor_proto::CredentialSpec {
                 target: "api.github.com".to_string(),
                 capabilities: vec!["admin-delete-all".to_string()],
