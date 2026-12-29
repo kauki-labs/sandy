@@ -1,0 +1,37 @@
+[package]
+name = "sandy-broker-client"
+description = "mTLS client for the credential broker lease API: mint, revalidate and release, shared by sandyd and the egress proxy"
+version = "0.1.1"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/sandy-broker-client"
+keywords = ["sandbox", "security", "mtls", "credentials"]
+categories = ["authentication"]
+
+[lib]
+crate-type = ["rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+reqwest = { workspace = true, features = ["rustls", "json"] }
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+base64.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls.workspace = true

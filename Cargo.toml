@@ -20,6 +20,7 @@ rust-version = "1.88"
 sandy = { path = "crates/sandy", package = "sandy-lib", version = "0.1.1" }
 sandy-api = { path = "crates/sandy-api", version = "0.1.1" }
 sandy-backend = { path = "crates/sandy-backend", version = "0.1.1" }
+sandy-broker-client = { path = "crates/sandy-broker-client", version = "0.1.1" }
 sandy-fsutil = { path = "crates/sandy-fsutil", version = "0.1.1" }
 sandy-proto = { path = "crates/sandy-proto", version = "0.1.1" }
 sandy-control-proto = { path = "crates/sandy-control-proto", version = "0.1.1" }
