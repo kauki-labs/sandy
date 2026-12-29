@@ -8,9 +8,16 @@
 //! The client is async and owns no runtime. It makes exactly one attempt per call: retry policy
 //! belongs to the caller, which knows whether a failure should keep or drop a credential.
 //!
+//! Transport: `https` only, no redirects, no proxy (the environment's `HTTPS_PROXY` is ignored),
+//! and with a configured CA the broker is trusted through that CA alone.
+//!
 //! Secret handling (INV-2): the client key is read once, from a `0600` file, into [`Zeroizing`]
-//! memory and dropped after the TLS identity is built; the lease token is a [`Zeroizing`] string;
-//! `Debug` output redacts both; and no error text carries a broker response body.
+//! memory sized up front so reading it does not leave grown copies, and dropped after the TLS
+//! identity is built; the response body buffer is [`Zeroizing`] and never reallocates; the lease
+//! token is a [`Zeroizing`] string; `Debug` output redacts both; and no error text carries a broker
+//! response body. Not covered: copies inside `reqwest`, `rustls` and `serde_json` (the TLS identity,
+//! the hyper chunk buffers, the parsed JSON value) are outside this crate's control and are not
+//! zeroized.
 
 use std::{
     collections::HashMap,
@@ -27,6 +34,9 @@ use zeroize::Zeroizing;
 /// Longest broker response body read; anything larger is rejected.
 const MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Largest buffer reserved up front for the key file; a real PEM key is far smaller.
+const MAX_KEY_PREALLOC: usize = 64 * 1024;
+
 /// Why a broker call failed. No variant carries a response body, a token or key material.
 #[derive(Debug, thiserror::Error)]
 pub enum BrokerError {
@@ -34,7 +44,7 @@ pub enum BrokerError {
     /// bad broker URL.
     #[error("{0}")]
     Config(String),
-    /// The lease id is empty, `.` or `..`.
+    /// The lease id is empty, `.`, `..` or holds an ASCII control character.
     #[error("invalid lease id: {0}")]
     InvalidLeaseId(&'static str),
     /// The request did not complete: connect, TLS handshake (a certificate the broker rejects
@@ -57,7 +67,7 @@ pub enum BrokerError {
 pub struct ClientConfig {
     /// Broker base URL, for example `https://127.0.0.1:8443`.
     pub url: String,
-    /// CA certificate PEM to trust for the broker, besides the system roots.
+    /// CA certificate PEM that alone is trusted for the broker. `None` trusts the system roots.
     pub ca_path: Option<PathBuf>,
     /// Client certificate PEM.
     pub cert_path: PathBuf,
@@ -158,10 +168,13 @@ impl BrokerClient {
     /// # Errors
     /// [`BrokerError::Config`] when a file is unreadable or invalid, the key is a symlink, not a
     /// regular file, not owned by the current user or readable by group or others, or the URL is
-    /// not a usable base URL.
+    /// not a usable `https` base URL.
     pub fn new(config: &ClientConfig) -> Result<Self, BrokerError> {
         let mut leases_url =
             reqwest::Url::parse(&config.url).map_err(|e| BrokerError::Config(format!("broker url: {e}")))?;
+        if leases_url.scheme() != "https" {
+            return Err(BrokerError::Config("broker url must be https".to_string()));
+        }
         leases_url
             .path_segments_mut()
             .map_err(|()| BrokerError::Config("broker url cannot be a base URL".to_string()))?
@@ -181,13 +194,16 @@ impl BrokerClient {
         let mut builder = reqwest::Client::builder()
             .use_rustls_tls()
             .identity(identity)
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .timeout(config.call_deadline);
         if let Some(ca) = &config.ca_path {
             let ca_pem =
                 std::fs::read(ca).map_err(|e| BrokerError::Config(format!("read CA cert {}: {e}", ca.display())))?;
             let ca_cert = reqwest::Certificate::from_pem(&ca_pem)
                 .map_err(|e| BrokerError::Config(format!("parse CA certificate: {e}")))?;
-            builder = builder.add_root_certificate(ca_cert);
+            builder = builder.tls_certs_only([ca_cert]);
         }
         let http = builder
             .build()
@@ -225,11 +241,18 @@ impl BrokerClient {
         // serde's own message can quote the offending value, so none of it is kept.
         let parsed: CreateLeaseResponse = serde_json::from_slice(&bytes)
             .map_err(|_| BrokerError::Malformed("lease body is not the expected JSON"))?;
-        let fallback = SystemTime::now() + Duration::from_secs(request.ttl_secs.unwrap_or(0));
+        // INV-4: an expiry that is missing, unreadable or out of range is never `now`.
+        let expires_at = match parsed.expires_at.as_ref() {
+            Some(value) => parse_expires_at(value).ok_or(BrokerError::Malformed("lease expires_at is not a time"))?,
+            None => request
+                .ttl_secs
+                .and_then(|ttl| SystemTime::now().checked_add(Duration::from_secs(ttl)))
+                .ok_or(BrokerError::Malformed("lease has no usable expiry"))?,
+        };
         Ok(Lease {
             lease_id: parsed.lease_id,
             token: Zeroizing::new(parsed.token),
-            expires_at: parse_expires_at(parsed.expires_at.as_ref()).unwrap_or(fallback),
+            expires_at,
         })
     }
 
@@ -246,7 +269,7 @@ impl BrokerClient {
                 let bytes = read_capped(response).await?;
                 let parsed: RevalidateResponse = serde_json::from_slice(&bytes)
                     .map_err(|_| BrokerError::Malformed("revalidate body is not the expected JSON"))?;
-                let expires_at = parse_expires_at(Some(&parsed.expires_at))
+                let expires_at = parse_expires_at(&parsed.expires_at)
                     .ok_or(BrokerError::Malformed("revalidate expires_at is not a time"))?;
                 if parsed.state != "active" {
                     return Err(BrokerError::Malformed("revalidate state is not active"));
@@ -289,13 +312,17 @@ impl BrokerClient {
     }
 
     /// `/v1/leases/{id}` with the id as one percent-encoded path segment, so it cannot steer the
-    /// request to another path.
+    /// request to another path. An id with an ASCII control character is refused first: `url`
+    /// drops tab, LF and CR from a segment, so `".\t."` would otherwise become `..`.
     fn lease_url(&self, lease_id: &str) -> Result<reqwest::Url, BrokerError> {
         if lease_id.is_empty() {
             return Err(BrokerError::InvalidLeaseId("empty"));
         }
         if lease_id == "." || lease_id == ".." {
             return Err(BrokerError::InvalidLeaseId("dot segment"));
+        }
+        if lease_id.chars().any(|c| c.is_ascii_control()) {
+            return Err(BrokerError::InvalidLeaseId("control character"));
         }
         let mut url = self.leases_url.clone();
         url.path_segments_mut()
@@ -318,17 +345,19 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Bro
     })
 }
 
-async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, BrokerError> {
-    let mut body = Vec::new();
+/// Read a response body of at most [`MAX_BODY_BYTES`] into a buffer reserved once, so it never
+/// reallocates and leaves no stale copy behind.
+async fn read_capped(mut response: reqwest::Response) -> Result<Zeroizing<Vec<u8>>, BrokerError> {
+    let mut body = Zeroizing::new(Vec::with_capacity(MAX_BODY_BYTES));
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| BrokerError::Transport("read broker response body".to_string()))?
     {
-        body.extend_from_slice(&chunk);
-        if body.len() > MAX_BODY_BYTES {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
             return Err(BrokerError::Malformed("response body too large"));
         }
+        body.extend_from_slice(&chunk);
     }
     Ok(body)
 }
@@ -425,59 +454,75 @@ pub fn read_client_key_0600(path: &Path) -> Result<Zeroizing<Vec<u8>>, BrokerErr
         )));
     }
 
-    let mut bytes = Zeroizing::new(Vec::new());
+    // One byte over the file size, so reading to EOF never has to grow the buffer.
+    let reserve = usize::try_from(meta.len()).map_or(MAX_KEY_PREALLOC, |len| len.min(MAX_KEY_PREALLOC));
+    let mut bytes = Zeroizing::new(Vec::with_capacity(reserve + 1));
     file.read_to_end(&mut bytes)
         .map_err(|e| BrokerError::Config(format!("read client key {}: {e}", path.display())))?;
     Ok(bytes)
 }
 
+/// Digits only: `str::parse` would also take a sign.
+fn digits(b: &[u8]) -> Option<u64> {
+    b.iter().try_fold(0u64, |acc, &c| {
+        c.is_ascii_digit().then(|| acc * 10 + u64::from(c - b'0'))
+    })
+}
+
+fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Epoch seconds from a decimal number or exactly `YYYY-MM-DDTHH:MM:SSZ`. Offsets, fractions,
+/// lowercase letters, a leap second and trailing text are refused rather than guessed at: an
+/// expiry read in the wrong zone would outlive its lease (INV-4).
 fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     if let Ok(secs) = s.parse::<u64>() {
         return Some(secs);
     }
     let b = s.as_bytes();
-    if b.len() < 19
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || (b[10] != b'T' && b[10] != b't')
-        || b[13] != b':'
-        || b[16] != b':'
+    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z'
     {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: i64 = s.get(5..7)?.parse().ok()?;
-    let day: i64 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let min: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
+    let year = digits(&b[0..4])?;
+    let month = digits(&b[5..7])?;
+    let day = digits(&b[8..10])?;
+    let hour = digits(&b[11..13])?;
+    let min = digits(&b[14..16])?;
+    let sec = digits(&b[17..19])?;
+    if year < 1970
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 59
     {
         return None;
     }
+    // Days from 1970-01-01 (Hinnant's days_from_civil, years from March).
     let y = if month <= 2 { year - 1 } else { year };
-    let era = (if y >= 0 { y } else { y - 399 }) / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = (if month > 2 { month - 3 } else { month + 9 }) as u64;
-    let doy = (153 * m + 2) / 5 + (day as u64) - 1;
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = (era * 146097 + (doe as i64)) - 719468;
-    if days < 0 {
-        return None;
-    }
-    Some((days as u64) * 86400 + (hour as u64) * 3600 + (min as u64) * 60 + (sec as u64))
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
 }
 
-/// An absolute expiry from a broker value: epoch seconds, or an RFC 3339 UTC string.
-fn parse_expires_at(val: Option<&serde_json::Value>) -> Option<SystemTime> {
-    let secs = match val? {
+/// An absolute expiry from a broker value: epoch seconds, or an RFC 3339 UTC string. `None` when
+/// the value is not a time or does not fit a `SystemTime`.
+fn parse_expires_at(val: &serde_json::Value) -> Option<SystemTime> {
+    let secs = match val {
         serde_json::Value::Number(n) => n.as_u64()?,
         serde_json::Value::String(s) => parse_rfc3339_secs(s)?,
         _ => return None,
     };
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))
 }

@@ -192,8 +192,25 @@ async fn a_lease_id_cannot_steer_the_request_path() -> anyhow::Result<()> {
     let files = write_files(&pki, &pki.client)?;
     let client = BrokerClient::new(&config(&broker, &files))?;
 
-    for bad in ["", ".", ".."] {
+    // `url` strips ASCII tab, LF and CR from a pushed segment, so each of these would collapse to a
+    // dot segment, an empty segment or another lease if it were not refused first.
+    for bad in [
+        "",
+        ".",
+        "..",
+        "\t",
+        ".\t.",
+        "\n..",
+        "..\r",
+        ".\n",
+        "lease\tid",
+        "lease\nid",
+        "lease\0id",
+        "lease\x7fid",
+    ] {
         let err = client.release(bad).await.expect_err(bad);
+        assert!(matches!(err, BrokerError::InvalidLeaseId(_)), "{bad:?}: {err}");
+        let err = client.revalidate(bad).await.expect_err(bad);
         assert!(matches!(err, BrokerError::InvalidLeaseId(_)), "{bad:?}: {err}");
     }
     // A separator is encoded into one path segment, never a new one.
@@ -351,5 +368,253 @@ fn client_refuses_a_loose_key_at_construction() -> anyhow::Result<()> {
     let err = BrokerClient::new(&cfg).expect_err("loose key");
     assert!(matches!(err, BrokerError::Config(_)), "got {err:?}");
     assert!(!err.to_string().contains(key_slice(&pki.client)));
+    Ok(())
+}
+
+fn lease_with_expiry(expires_at: serde_json::Value) -> Reply {
+    Reply::json(201, json!({"lease_id": "l", "token": TOKEN, "expires_at": expires_at}))
+}
+
+#[tokio::test]
+async fn an_out_of_range_expiry_is_malformed_not_a_panic() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |req| match req.method.as_str() {
+        "POST" if req.body["ttl_secs"] == u64::MAX => Reply::json(201, json!({"lease_id": "l", "token": TOKEN})),
+        "POST" if req.body["target"] == "number" => lease_with_expiry(json!(u64::MAX)),
+        "POST" => lease_with_expiry(json!(u64::MAX.to_string())),
+        _ if req.path.ends_with("/number") => Reply::json(200, json!({"expires_at": u64::MAX, "state": "active"})),
+        _ => Reply::json(200, json!({"expires_at": u64::MAX.to_string(), "state": "active"})),
+    })?;
+    let files = write_files(&pki, &pki.client)?;
+    let client = BrokerClient::new(&config(&broker, &files))?;
+
+    for target in ["number", "string"] {
+        let result = client
+            .mint(&LeaseRequest {
+                target: target.to_string(),
+                ..LeaseRequest::default()
+            })
+            .await;
+        assert!(
+            matches!(result, Err(BrokerError::Malformed(_))),
+            "mint {target}: {result:?}"
+        );
+        let result = client.revalidate(target).await;
+        assert!(
+            matches!(result, Err(BrokerError::Malformed(_))),
+            "revalidate {target}: {result:?}"
+        );
+    }
+    let result = client
+        .mint(&LeaseRequest {
+            ttl_secs: Some(u64::MAX),
+            ..request()
+        })
+        .await;
+    assert!(matches!(result, Err(BrokerError::Malformed(_))), "huge ttl: {result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lease_without_any_expiry_is_malformed() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |_| Reply::json(201, json!({"lease_id": "l", "token": TOKEN})))?;
+    let files = write_files(&pki, &pki.client)?;
+    let client = BrokerClient::new(&config(&broker, &files))?;
+
+    let result = client.mint(&request()).await;
+    assert!(
+        matches!(result, Err(BrokerError::Malformed(_))),
+        "no ttl, no expiry: {result:?}"
+    );
+
+    let lease = client
+        .mint(&LeaseRequest {
+            ttl_secs: Some(300),
+            ..request()
+        })
+        .await
+        .context("ttl alone is enough")?;
+    let remaining = lease.expires_at.duration_since(SystemTime::now())?;
+    assert!(remaining <= Duration::from_secs(300) && remaining > Duration::from_secs(290));
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_strings_other_than_strict_utc_are_refused() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |req| {
+        let stamp = req
+            .path
+            .trim_start_matches("/v1/leases/")
+            .replace("%3A", ":")
+            .replace("%2B", "+");
+        Reply::json(200, json!({"expires_at": stamp, "state": "active"}))
+    })?;
+    let files = write_files(&pki, &pki.client)?;
+    let client = BrokerClient::new(&config(&broker, &files))?;
+
+    for bad in [
+        "2030-01-01T00:00:00+14:00",
+        "2030-01-01T00:00:00-05:00",
+        "2030-01-01T00:00:00.5Z",
+        "2030-01-01T00:00:00Zjunk",
+        "2030-01-01T00:00:00",
+        "2030-01-01t00:00:00z",
+        "2030-02-31T00:00:00Z",
+        "2029-02-29T00:00:00Z",
+        "2030-13-01T00:00:00Z",
+        "2030-04-31T00:00:00Z",
+        "2030-01-01T24:00:00Z",
+        "2030-01-01T00:00:60Z",
+        "+030-01-01T00:00:00Z",
+        "1969-12-31T23:59:59Z",
+    ] {
+        let result = client.revalidate(bad).await;
+        assert!(matches!(result, Err(BrokerError::Malformed(_))), "{bad}: {result:?}");
+    }
+    let leap = client.revalidate("2028-02-29T00:00:00Z").await?;
+    assert_eq!(
+        leap,
+        Revalidation::Active {
+            expires_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_835_395_200)
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn client_refuses_a_plain_http_broker_url() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let files = write_files(&pki, &pki.client)?;
+    let cfg = ClientConfig {
+        url: "http://127.0.0.1:1".to_string(),
+        ca_path: Some(files.ca.clone()),
+        cert_path: files.cert.clone(),
+        key_path: files.key.clone(),
+        call_deadline: Duration::from_secs(1),
+    };
+    let err = BrokerClient::new(&cfg).expect_err("http url");
+    assert!(matches!(err, BrokerError::Config(_)), "got {err:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redirect_is_an_error_and_is_not_followed() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |req| match req.path.as_str() {
+        "/v1/leases/moved" => Reply::redirect(307, "/v1/leases/elsewhere"),
+        "/v1/leases" => Reply::redirect(307, "/v1/leases/elsewhere"),
+        _ => Reply::empty(204),
+    })?;
+    let files = write_files(&pki, &pki.client)?;
+    let client = BrokerClient::new(&config(&broker, &files))?;
+
+    let result = client.release("moved").await;
+    assert!(matches!(result, Err(BrokerError::Status { status: 307 })), "{result:?}");
+    let result = client.mint(&request()).await;
+    assert!(matches!(result, Err(BrokerError::Status { status: 307 })), "{result:?}");
+    assert_eq!(broker.recorded().len(), 2, "the Location was never requested");
+    Ok(())
+}
+
+const CHILD_URL: &str = "BROKER_CHILD_URL";
+const CHILD_CA: &str = "BROKER_CHILD_CA";
+const CHILD_CERT: &str = "BROKER_CHILD_CERT";
+const CHILD_KEY: &str = "BROKER_CHILD_KEY";
+
+/// The client config a child test process is handed through the environment, or `None` in a
+/// normal run, where the child tests are no-ops.
+fn child_config() -> Option<ClientConfig> {
+    let env = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+    Some(ClientConfig {
+        url: std::env::var(CHILD_URL).ok()?,
+        ca_path: Some(env(CHILD_CA)?),
+        cert_path: env(CHILD_CERT)?,
+        key_path: env(CHILD_KEY)?,
+        call_deadline: Duration::from_secs(5),
+    })
+}
+
+/// Run one test of this binary again in a child process with extra environment variables. The
+/// crate forbids `unsafe`, so a test cannot set process environment itself.
+fn run_child(test: &str, ca: &std::path::Path, files: &Files, url: &str, env: &[(&str, &str)]) -> anyhow::Result<()> {
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD_URL, url)
+        .env(CHILD_CA, ca)
+        .env(CHILD_CERT, &files.cert)
+        .env(CHILD_KEY, &files.key)
+        .envs(env.iter().copied())
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "child {test} failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxy_child() -> anyhow::Result<()> {
+    let Some(cfg) = child_config() else { return Ok(()) };
+    BrokerClient::new(&cfg)?
+        .mint(&request())
+        .await
+        .context("mint with HTTPS_PROXY set")?;
+    Ok(())
+}
+
+#[test]
+fn client_ignores_the_proxy_environment() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |_| lease_reply())?;
+    let files = write_files(&pki, &pki.client)?;
+    // Port 1 refuses connections: a client that honours the variable cannot reach the broker.
+    run_child(
+        "proxy_child",
+        &files.ca,
+        &files,
+        &broker.url(),
+        &[
+            ("HTTPS_PROXY", "http://127.0.0.1:1"),
+            ("https_proxy", "http://127.0.0.1:1"),
+            ("ALL_PROXY", "http://127.0.0.1:1"),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn trust_child() -> anyhow::Result<()> {
+    let Some(cfg) = child_config() else { return Ok(()) };
+    let result = BrokerClient::new(&cfg)?.mint(&request()).await;
+    anyhow::ensure!(
+        matches!(result, Err(BrokerError::Transport(_))),
+        "the broker's CA is in the system store but not configured: {result:?}"
+    );
+    Ok(())
+}
+
+/// `ca_path` replaces the system roots. The child sees the broker's real CA in the system store
+/// (`SSL_CERT_FILE`, honoured by the Linux platform verifier) yet is configured with another CA,
+/// so it must refuse the broker. On macOS the platform verifier ignores `SSL_CERT_FILE`, so this
+/// passes there without the fix; the Linux run is the one that proves it.
+#[test]
+fn client_trusts_only_the_configured_ca() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |_| lease_reply())?;
+    let files = write_files(&pki, &pki.client)?;
+    let rogue_ca = files.dir.path().join("rogue-ca.pem");
+    write_mode(&rogue_ca, &pki.rogue_ca_pem, 0o644)?;
+    let system_roots = files.ca.to_str().context("utf-8 path")?;
+    run_child(
+        "trust_child",
+        &rogue_ca,
+        &files,
+        &broker.url(),
+        &[("SSL_CERT_FILE", system_roots)],
+    )?;
+    assert!(broker.recorded().is_empty(), "no request reached the broker");
     Ok(())
 }

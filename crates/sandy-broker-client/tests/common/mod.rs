@@ -33,6 +33,8 @@ pub struct Recorded {
 pub struct Reply {
     pub status: u16,
     pub body: String,
+    /// `Location` header, for redirect replies.
+    pub location: Option<String>,
 }
 
 impl Reply {
@@ -40,6 +42,7 @@ impl Reply {
         Self {
             status,
             body: body.to_string(),
+            location: None,
         }
     }
 
@@ -47,6 +50,15 @@ impl Reply {
         Self {
             status,
             body: String::new(),
+            location: None,
+        }
+    }
+
+    pub fn redirect(status: u16, location: &str) -> Self {
+        Self {
+            status,
+            body: String::new(),
+            location: Some(location.to_string()),
         }
     }
 }
@@ -71,6 +83,8 @@ pub struct Identity {
 /// A trusted CA with a server and a client certificate, and a second CA the broker does not trust.
 pub struct Pki {
     pub ca_pem: String,
+    /// A second private CA that signs nothing the broker presents.
+    pub rogue_ca_pem: String,
     ca_der: CertificateDer<'static>,
     server_cert_der: CertificateDer<'static>,
     server_key_der: PrivateKeyDer<'static>,
@@ -101,7 +115,7 @@ impl Pki {
     pub fn new() -> anyhow::Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (ca_params, ca_key, ca_cert) = new_ca()?;
-        let (rogue_params, rogue_key, _) = new_ca()?;
+        let (rogue_params, rogue_key, rogue_ca) = new_ca()?;
 
         let (server, server_key) = leaf(vec!["localhost".into()], &ca_params, &ca_key)?;
         let (client, client_key) = leaf(vec!["sandy-client".into()], &ca_params, &ca_key)?;
@@ -109,6 +123,7 @@ impl Pki {
 
         Ok(Self {
             ca_pem: der_to_pem("CERTIFICATE", ca_cert.der()),
+            rogue_ca_pem: der_to_pem("CERTIFICATE", rogue_ca.der()),
             ca_der: CertificateDer::from(ca_cert.der().to_vec()),
             server_cert_der: CertificateDer::from(server.der().to_vec()),
             server_key_der: PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
@@ -277,8 +292,13 @@ async fn serve(
     };
     requests.lock().expect("requests lock").push(recorded.clone());
     let reply = handler(&recorded);
+    let location = reply
+        .location
+        .as_ref()
+        .map_or_else(String::new, |l| format!("Location: {l}\r\n"));
     let response = format!(
-        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nConnection: close\r\n{location}Content-Length: \
+         {}\r\n\r\n{}",
         reply.status,
         reply.body.len(),
         reply.body
