@@ -311,6 +311,27 @@ message Dispatch {
   optional CredentialSpec credential_spec = 16;
   // The host comms-mcp socket path, if provided by the caller.
   optional string comms_socket = 17;
+  // The host memory-mcp socket path, if provided by the caller (vsock :5005).
+  optional string memory_socket = 18;
+  // Scoped Memory Seam v2 mount specification for per-run bearer token minting.
+  // Never carries any secret or token bytes on the wire (INV-5, INV-7).
+  optional MemorySpec memory_spec = 19;
+}
+
+// Memory Seam v2 bank mount specification attached to a Dispatch (INV-5).
+// Never carries any token bytes; the host-executor mints a scoped token before boot
+// with trust_stamp forced to "untrusted" and revokes it on exit.
+message MemorySpec {
+  repeated MemoryBankMount mounts = 1;
+  // Extra seconds added beyond the run timeout when minting the per-run token.
+  uint32 ttl_slack_secs = 2;
+}
+
+// One bank mount requested for a sandbox run.
+message MemoryBankMount {
+  string bank = 1;
+  // Mount mode: "ro" (read-only) or "rw" (read-write).
+  string mode = 2;
 }
 
 // A scoped credential specification for a dispatch (INV-5).

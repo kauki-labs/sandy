@@ -18,6 +18,7 @@ mod agent;
 mod comms;
 mod console;
 mod egress_proxy;
+mod memory;
 mod orphans;
 mod qemu;
 mod share;
@@ -42,6 +43,7 @@ pub use console::{
     Markers, PipeTransport, Protocol, ProtocolStep, PtyTransport, ReadEvent, TimeoutPolicy, Transport, parse_exit,
     run_console,
 };
+pub use memory::{MEMORY_VSOCK_PORT, MemoryRelayGuard};
 #[cfg(target_os = "linux")]
 pub use orphans::Procfs;
 #[cfg(target_os = "macos")]

@@ -2654,6 +2654,7 @@ name = "sandy-host-executor"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "reqwest",
  "rustix",
  "sandy-api",
  "sandy-conn",
@@ -2675,6 +2676,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

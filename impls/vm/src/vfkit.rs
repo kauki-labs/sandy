@@ -42,6 +42,7 @@ use crate::{
     comms::{COMMS_VSOCK_PORT, CommsRelayGuard},
     console::{Markers, PtyTransport, run_console},
     egress_proxy::{EGRESS_VSOCK_PORT, EgressLaunch, LLM_VSOCK_PORT, ProxyHandle, console_command},
+    memory::{MEMORY_VSOCK_PORT, MemoryRelayGuard},
     orphans::{BoxRecorder, SweepReport, unrecorded, wipe_staging},
     share::VirtioFsTransport,
 };
@@ -84,6 +85,9 @@ pub struct StagedArgs {
     pub acp_vsock: Option<PathBuf>,
     /// Comms relay mode: the host unix socket vfkit dials when the guest connects to host vsock [`COMMS_VSOCK_PORT`].
     pub comms_vsock: Option<PathBuf>,
+    /// Memory relay mode: the host unix socket vfkit dials when the guest connects to host vsock
+    /// [`MEMORY_VSOCK_PORT`].
+    pub memory_vsock: Option<PathBuf>,
 }
 
 impl StagedArgs {
@@ -98,6 +102,7 @@ impl StagedArgs {
             service_vsock: None,
             acp_vsock: None,
             comms_vsock: None,
+            memory_vsock: None,
         }
     }
 }
@@ -248,6 +253,16 @@ pub fn vfkit_args(topology: &Topology, spec: &RunSpec, staged: &StagedArgs) -> R
         ));
     }
 
+    // Memory relay mode: `listen` makes vfkit connect to the relay's unix socket for each guest
+    // connection to `MEMORY_VSOCK_PORT` (5005).
+    if let Some(socket) = &staged.memory_vsock {
+        args.push("--device".to_string());
+        args.push(format!(
+            "virtio-vsock,port={MEMORY_VSOCK_PORT},socketURL={},listen",
+            socket.display()
+        ));
+    }
+
     Ok(args)
 }
 
@@ -282,6 +297,10 @@ pub struct VfkitBackend {
     comms_socket: Option<PathBuf>,
     /// Set by a comms-relay-mode backend's one run so a second run cannot clobber the live socket.
     comms_used: AtomicBool,
+    /// When set, exposes the guest's memory-mcp client (reaching host vsock :5005) to this host Unix socket path.
+    memory_socket: Option<PathBuf>,
+    /// Set by a memory-relay-mode backend's one run so a second run cannot clobber the live socket.
+    memory_used: AtomicBool,
 }
 
 impl VfkitBackend {
@@ -310,6 +329,8 @@ impl VfkitBackend {
             acp_used: AtomicBool::new(false),
             comms_socket: None,
             comms_used: AtomicBool::new(false),
+            memory_socket: None,
+            memory_used: AtomicBool::new(false),
         }
     }
 
@@ -368,6 +389,16 @@ impl VfkitBackend {
         self.comms_socket = Some(socket.into());
         self
     }
+
+    /// Expose the guest's memory-mcp client (dialing host vsock port [`MEMORY_VSOCK_PORT`]) to the host
+    /// Unix socket `socket`.
+    ///
+    /// The socket's parent directory must be `0700` owned by the current user.
+    #[must_use]
+    pub fn with_memory_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.memory_socket = Some(socket.into());
+        self
+    }
 }
 
 impl VfkitBackend {
@@ -399,6 +430,7 @@ impl VfkitBackend {
         service: Option<&Path>,
         acp: Option<&AgentRun>,
         comms_socket: Option<&Path>,
+        memory: Option<&AgentRun>,
     ) -> Result<Outcome, BackendError> {
         // The shares (secret/input/output, their read-only flags, the #49 secret_dir
         // rule) are staged by `plan_shares` in `run`; here they only become argv. The
@@ -419,6 +451,8 @@ impl VfkitBackend {
         staged.acp_vsock = acp.map(|a| a.socket.clone());
         // Comms relay mode: vfkit dials this host unix socket for guest connections to vsock 5004.
         staged.comms_vsock = comms_socket.map(Path::to_path_buf);
+        // Memory relay mode: vfkit dials this host unix socket for guest connections to vsock 5005.
+        staged.memory_vsock = memory.map(|m| m.socket.clone());
         let args = vfkit_args(topology, spec, &staged)?;
 
         // The proxy belongs to this attempt and starts before vfkit. `ProxyHandle` kills on
@@ -445,8 +479,16 @@ impl VfkitBackend {
             )?),
             _ => None,
         };
-        // The console launches the image's agent around the job (agent mode) and the egress
-        // relay around that (proxy mode).
+        // Bind the host memory relay listener before vfkit spawns. Dropped right after the console ends.
+        let memory_relay = match (&self.memory_socket, memory) {
+            (Some(target_sock), Some(mem_run)) => Some(MemoryRelayGuard::start_unix(
+                target_sock.clone(),
+                mem_run.socket.clone(),
+            )?),
+            _ => None,
+        };
+        // The console launches the image's agent around the job (agent mode), the memory relay
+        // around that (memory mode), and the egress relay outermost (proxy mode).
         let console_command = console_command(
             spec.command,
             spec.env,
@@ -455,6 +497,7 @@ impl VfkitBackend {
                 .zip(proxy.as_ref())
                 .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
             acp.map(|a| (a.program.as_path(), ACP_VSOCK_PORT)),
+            memory.map(|m| (m.program.as_path(), crate::memory::MEMORY_VSOCK_PORT)),
         );
         let console_spec = RunSpec {
             digests: false,
@@ -506,8 +549,9 @@ impl VfkitBackend {
         let markers = Markers::for_run(BOOT_READY_MARKER, run_id);
         let outcome = run_console(&mut transport, &console_spec, &markers);
 
-        // The guest is done: stop connecting, drop comms relay and ACP bridge, check the proxy BEFORE killing it
-        // (our own kill is never a death), then tear the proxy and vfkit down and deregister.
+        // The guest is done: stop connecting, drop memory/comms relays and ACP bridge, check the proxy BEFORE killing
+        // it (our own kill is never a death), then tear the proxy and vfkit down and deregister.
+        drop(memory_relay);
         drop(comms_relay);
         drop(acp_bridge);
         stop.store(true, Ordering::SeqCst);
@@ -650,6 +694,11 @@ fn comms_vsock_socket(base: &Path, run_id: Uuid) -> Result<PathBuf, BackendError
     run_socket(base, run_id, "cm", "comms relay")
 }
 
+/// The run's vfkit memory vsock socket in the private staging base.
+fn memory_vsock_socket(base: &Path, run_id: Uuid) -> Result<PathBuf, BackendError> {
+    run_socket(base, run_id, "mm", "memory relay")
+}
+
 impl VirtualizationBackend for VfkitBackend {
     fn run(&self, spec: &RunSpec) -> Result<Outcome, BackendError> {
         self.run_with(spec, None)
@@ -690,6 +739,11 @@ impl VfkitBackend {
         if self.comms_socket.is_some() && self.comms_used.swap(true, Ordering::SeqCst) {
             return Err(BackendError::Spawn(
                 "this comms-relay backend already ran its one job; build one per sandbox run".to_string(),
+            ));
+        }
+        if self.memory_socket.is_some() && self.memory_used.swap(true, Ordering::SeqCst) {
+            return Err(BackendError::Spawn(
+                "this memory-relay backend already ran its one job; build one per sandbox run".to_string(),
             ));
         }
         if !self.llm_routes.is_empty() && spec.egress.is_none() {
@@ -735,6 +789,19 @@ impl VfkitBackend {
         };
         let comms_staged_socket = match &self.comms_socket {
             Some(_) => Some(comms_vsock_socket(&base, run_id)?),
+            None => None,
+        };
+        let memory = match &self.memory_socket {
+            Some(_) => Some(AgentRun {
+                program: topology.agent_program.clone().ok_or_else(|| {
+                    BackendError::Spawn(
+                        "memory relay mode needs a topology that names its agent (agent_program) to run memory-relay; \
+                         this image carries no sandy-agent"
+                            .to_string(),
+                    )
+                })?,
+                socket: memory_vsock_socket(&base, run_id)?,
+            }),
             None => None,
         };
         // Proxy mode: the relay runs the image's own `sandy-agent`, so the topology must name it.
@@ -805,6 +872,7 @@ impl VfkitBackend {
                 service_prepared.as_deref(),
                 acp.as_ref(),
                 comms_staged_socket.as_deref(),
+                memory.as_ref(),
             )
         });
 
@@ -824,6 +892,7 @@ impl VfkitBackend {
             .into_iter()
             .chain(acp.as_ref().map(|a| a.socket.as_path()))
             .chain(comms_staged_socket.as_deref())
+            .chain(memory.as_ref().map(|m| m.socket.as_path()))
             .chain(egress.as_ref().and_then(EgressLaunch::unix_socket))
             .chain(egress.as_ref().and_then(EgressLaunch::llm_socket))
             .chain(service_prepared.as_deref());
@@ -1177,10 +1246,10 @@ mod tests {
             "5001",
             "--",
         ];
-        let console_only = console_command(&job, &[], None, relay, None);
+        let console_only = console_command(&job, &[], None, relay, None, None);
         assert_eq!(console_only[..5], prefix);
         assert_eq!(console_only[5..], job);
-        let agent_mode = console_command(&job, &[], Some(program), relay, None);
+        let agent_mode = console_command(&job, &[], Some(program), relay, None, None);
         assert_eq!(agent_mode[..5], prefix);
         assert_eq!(
             agent_mode[5..8],
@@ -2028,6 +2097,49 @@ mod tests {
         let pids: Vec<u32> = record.procs.iter().map(|p| p.pid).collect();
         assert_eq!(pids.len(), 2, "the proxy and vfkit: {pids:?}");
         assert!(pids.contains(&proxy_pid), "{pids:?} lacks the proxy {proxy_pid}");
+        Ok(())
+    }
+
+    #[test]
+    fn vfkit_args_should_emit_concurrent_5004_and_5005_vsock_without_nic() -> anyhow::Result<()> {
+        let topology = parse_topology(AARCH64_FIXTURE).context("parse aarch64 fixture")?;
+        let grants = grants();
+        let command = vec!["true".to_string()];
+        let control = sandy::RunControl::new(std::time::Instant::now() + Duration::from_secs(30));
+        let spec = RunSpec {
+            digests: false,
+            egress: None,
+            template: "t",
+            command: &command,
+            inputs: &[],
+            outputs: &[],
+            secrets: &[],
+            env: &[],
+            cpu: None,
+            mem: None,
+            timeout_secs: 30,
+            grants: &grants,
+            outcome_file: None,
+            secret_dir: None,
+            control: &control,
+        };
+        let mut staged = StagedArgs::new(Vec::new());
+        staged.comms_vsock = Some(PathBuf::from("/tmp/cm-1.sock"));
+        staged.memory_vsock = Some(PathBuf::from("/tmp/mm-1.sock"));
+        let args = vfkit_args(&topology, &spec, &staged)?;
+
+        assert!(
+            args.iter()
+                .any(|a| a == "virtio-vsock,port=5004,socketURL=/tmp/cm-1.sock,listen")
+        );
+        assert!(
+            args.iter()
+                .any(|a| a == "virtio-vsock,port=5005,socketURL=/tmp/mm-1.sock,listen")
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("virtio-net")),
+            "vfkit args must never attach a guest NIC: {args:?}"
+        );
         Ok(())
     }
 }
