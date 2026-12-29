@@ -837,6 +837,8 @@ mod tests {
             acp: false,
             acp_socket: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
             credential_spec: None,
         }
     }

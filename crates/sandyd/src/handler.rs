@@ -1126,6 +1126,8 @@ pub async fn handle(
                             acp: submit.acp,
                             acp_socket: None,
                             comms_socket: None,
+                            memory_socket: None,
+                            memory_spec: None,
                             credential_spec,
                         };
                         Some((candidate.host_id, candidate.registration, dispatch, is_broker_mint))

@@ -49,6 +49,7 @@ use crate::{
     comms::CommsRelayGuard,
     console::{Markers, PipeTransport, run_console},
     egress_proxy::{EgressLaunch, ProxyHandle, console_command},
+    memory::MemoryRelayGuard,
     orphans::{BoxRecorder, SweepReport, unrecorded, wipe_staging},
     share::VirtiofsdTransport,
 };
@@ -281,6 +282,8 @@ pub struct QemuBackend {
     acp_socket: Option<PathBuf>,
     /// When set, exposes the guest's comms-mcp client (reaching host vsock :5004) to this host Unix socket path.
     comms_socket: Option<PathBuf>,
+    /// When set, exposes the guest's memory-mcp client (reaching host vsock :5005) to this host Unix socket path.
+    memory_socket: Option<PathBuf>,
 }
 
 impl QemuBackend {
@@ -373,6 +376,17 @@ impl QemuBackend {
         self
     }
 
+    /// Expose the guest's memory-mcp client (dialing host vsock port [`MEMORY_VSOCK_PORT`](crate::MEMORY_VSOCK_PORT))
+    /// to the host Unix socket `socket`.
+    ///
+    /// The socket's parent directory must be `0700` owned by the current user.
+    /// Linux hosts only (vhost-vsock).
+    #[must_use]
+    pub fn with_memory_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.memory_socket = Some(socket.into());
+        self
+    }
+
     /// Lock the instance registry, mapping a poisoned mutex to a typed error
     /// rather than panicking (no `.unwrap()` in library code).
     fn registry(&self) -> Result<MutexGuard<'_, Vec<BoxState>>, BackendError> {
@@ -400,6 +414,7 @@ impl QemuBackend {
         egress: Option<&EgressLaunch<'_>>,
         acp: Option<(&Path, u32)>,
         comms_cid: Option<u32>,
+        memory: Option<(&Path, u32)>,
     ) -> Result<Outcome, BackendError> {
         sandy_fsutil::OwnedDir::open_or_create(inst_dir)
             .map_err(|err| BackendError::Spawn(format!("create instance dir {}: {err}", inst_dir.display())))?;
@@ -411,7 +426,9 @@ impl QemuBackend {
         // wait must still leave a record of it (#666).
         let mut record = BoxRecorder::open(inst_dir).map_err(|err| unrecorded(&err))?;
         let virtiofsds = VirtiofsdTransport.activate_recorded(shares, &mut |pid| record.add(pid))?;
-        self.launch(spec, args, run_id, inst_dir, agent, egress, acp, comms_cid, virtiofsds)
+        self.launch(
+            spec, args, run_id, inst_dir, agent, egress, acp, comms_cid, memory, virtiofsds,
+        )
     }
 
     /// Start the egress proxy (when `egress` is set) beside the already-running
@@ -433,6 +450,7 @@ impl QemuBackend {
         egress: Option<&EgressLaunch<'_>>,
         acp: Option<(&Path, u32)>,
         comms_cid: Option<u32>,
+        memory: Option<(&Path, u32)>,
         mut virtiofsds: Vec<std::process::Child>,
     ) -> Result<Outcome, BackendError> {
         let sock = inst_dir.join("serial.sock");
@@ -481,6 +499,21 @@ impl QemuBackend {
             (Some(host_sock), Some(cid)) => match start_qemu_comms_relay(host_sock.clone(), cid) {
                 Ok(guard) => Some(guard),
                 Err(err) => {
+                    drop(acp_bridge);
+                    drop(proxy);
+                    kill_children(&mut virtiofsds);
+                    return Err(err);
+                }
+            },
+            _ => None,
+        };
+
+        // Start the host memory-mcp vsock relay (:5005) before qemu spawns. Dropped right after the console ends.
+        let memory_relay: Option<MemoryRelayGuard> = match (&self.memory_socket, memory) {
+            (Some(host_sock), Some((_, cid))) => match start_qemu_memory_relay(host_sock.clone(), cid) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    drop(comms_relay);
                     drop(acp_bridge);
                     drop(proxy);
                     kill_children(&mut virtiofsds);
@@ -546,6 +579,7 @@ impl QemuBackend {
                 .zip(proxy.as_ref())
                 .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
             acp.map(|(program, _)| (program, ACP_VSOCK_PORT)),
+            memory.map(|(program, _)| (program, crate::memory::MEMORY_VSOCK_PORT)),
         );
         let console_spec = RunSpec {
             digests: false,
@@ -575,6 +609,7 @@ impl QemuBackend {
         });
 
         let mut outcome = drive_console(console_spec, run_id, &sock, report, self.console_sink.0.clone());
+        drop(memory_relay);
         drop(comms_relay);
         drop(acp_bridge);
         stop.store(true, Ordering::SeqCst);
@@ -875,6 +910,21 @@ fn start_qemu_comms_relay(_host_socket: PathBuf, _cid: u32) -> Result<CommsRelay
     ))
 }
 
+/// Start the host memory-mcp vsock relay listening on host vsock `:5005` and forwarding to `host_socket`.
+#[cfg(target_os = "linux")]
+fn start_qemu_memory_relay(host_socket: PathBuf, cid: u32) -> Result<MemoryRelayGuard, BackendError> {
+    MemoryRelayGuard::start_vsock(host_socket, cid)
+}
+
+/// No host `AF_VSOCK` off Linux: [`QemuBackend::run`] refuses memory relay mode first.
+#[cfg(not(target_os = "linux"))]
+fn start_qemu_memory_relay(_host_socket: PathBuf, _cid: u32) -> Result<MemoryRelayGuard, BackendError> {
+    Err(BackendError::Spawn(
+        "qemu memory relay needs a Linux host: the host receives guest memory-mcp over AF_VSOCK (vhost-vsock)"
+            .to_string(),
+    ))
+}
+
 /// The most recent bytes of a child's stderr to retain for diagnostics (64 KiB).
 const QEMU_STDERR_CAP: usize = 64 * 1024;
 
@@ -1043,6 +1093,12 @@ impl VirtualizationBackend for QemuBackend {
                     .to_string(),
             ));
         }
+        if self.memory_socket.is_some() && !cfg!(target_os = "linux") {
+            return Err(BackendError::Spawn(
+                "qemu memory relay needs a Linux host: the host receives guest memory-mcp over AF_VSOCK (vhost-vsock)"
+                    .to_string(),
+            ));
+        }
         // The eval can take minutes on a cold store: a cancel during it (SIGTERM to `sandy run`, #687) kills it and
         // boots nothing.
         let Some(topology) = eval_topology(spec.template, || spec.control.is_cancelled())? else {
@@ -1063,6 +1119,16 @@ impl VirtualizationBackend for QemuBackend {
                 BackendError::Spawn(
                     "ACP mode needs a topology that names its agent (agent_program) to run acp-bridge; this image \
                      carries no sandy-agent"
+                        .to_string(),
+                )
+            })?),
+            None => None,
+        };
+        let memory_program: Option<PathBuf> = match &self.memory_socket {
+            Some(_) => Some(topology.agent_program.clone().ok_or_else(|| {
+                BackendError::Spawn(
+                    "memory relay mode needs a topology that names its agent (agent_program) to run memory-relay; \
+                     this image carries no sandy-agent"
                         .to_string(),
                 )
             })?),
@@ -1121,15 +1187,18 @@ impl VirtualizationBackend for QemuBackend {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            // Agent mode, ACP mode, comms relay mode, and proxy mode all need the guest to claim a CID.
+            // Agent mode, ACP mode, comms relay mode, memory relay mode, and proxy mode all need the guest to claim a
+            // CID.
             let cid = (agent_program.is_some()
                 || acp_program.is_some()
                 || self.comms_socket.is_some()
+                || self.memory_socket.is_some()
                 || spec.egress.is_some())
             .then(random_agent_cid);
             let agent = agent_program.as_deref().zip(cid);
             let acp = acp_program.as_deref().zip(cid);
             let comms_cid = self.comms_socket.as_ref().map(|_| ()).zip(cid).map(|(_, c)| c);
+            let memory = memory_program.as_deref().zip(cid);
             let egress = spec.egress.zip(relay_program).zip(cid).map(|((policy, program), cid)| {
                 let mut launch = EgressLaunch::new(policy, cid, program);
                 if !self.llm_routes.is_empty() {
@@ -1149,6 +1218,7 @@ impl VirtualizationBackend for QemuBackend {
                     egress.as_ref(),
                     acp,
                     comms_cid,
+                    memory,
                 )
             });
             let collided = cid.is_some() && outcome.as_ref().is_ok_and(cid_in_use);
@@ -1235,6 +1305,17 @@ mod tests {
         let socket_path = PathBuf::from("/tmp/caller/comms.sock");
         let backend = backend.with_comms_socket(&socket_path);
         assert_eq!(backend.comms_socket, Some(socket_path));
+    }
+
+    #[test]
+    fn qemu_backend_should_allow_concurrent_comms_and_memory_sockets() {
+        let comms_path = PathBuf::from("/tmp/caller/comms.sock");
+        let memory_path = PathBuf::from("/tmp/caller/memory.sock");
+        let backend = QemuBackend::new()
+            .with_comms_socket(&comms_path)
+            .with_memory_socket(&memory_path);
+        assert_eq!(backend.comms_socket, Some(comms_path));
+        assert_eq!(backend.memory_socket, Some(memory_path));
     }
 
     /// A console that replays `chunks`, then reports it closed; every write is kept.
@@ -1804,6 +1885,7 @@ mod tests {
             Some(&egress),
             None,
             None,
+            None,
             vec![daemon],
         );
         let Err(BackendError::Spawn(message)) = result else {
@@ -1838,6 +1920,7 @@ mod tests {
             &args,
             Uuid::new_v4(),
             &inst,
+            None,
             None,
             None,
             None,
@@ -1884,6 +1967,7 @@ mod tests {
             &inst,
             None,
             Some(&egress),
+            None,
             None,
             None,
             vec![daemon],
@@ -1937,6 +2021,7 @@ mod tests {
                 &inst,
                 None,
                 Some(&egress),
+                None,
                 None,
                 None,
                 Vec::new(),
@@ -2315,7 +2400,18 @@ exec sleep 30"#,
         let args = vec![qemu.display().to_string()];
 
         // The run fails (the stub never opens the serial socket); only the record matters here.
-        let _ = QemuBackend::new().launch(&spec, &args, Uuid::new_v4(), &inst, None, None, None, vec![daemon]);
+        let _ = QemuBackend::new().launch(
+            &spec,
+            &args,
+            Uuid::new_v4(),
+            &inst,
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec![daemon],
+        );
 
         let seen = std::fs::read(&capture).context("the stub qemu never saw its own pid in the record")?;
         let record: crate::orphans::BoxRecord = serde_json::from_slice(&seen).context("decode the record")?;
@@ -2369,6 +2465,8 @@ exec sleep 30"#,
             &inst,
             None,
             Some(&egress),
+            None,
+            None,
             None,
             vec![daemon],
         );

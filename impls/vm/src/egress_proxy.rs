@@ -355,27 +355,46 @@ pub(crate) fn acp_bridge_argv(program: &Path, port: u32, rest: &[String]) -> Vec
     argv
 }
 
+/// The guest command in memory-relay mode: `sandy-agent memory-relay --vsock-port <port> -- <rest>`.
+pub(crate) fn memory_relay_argv(program: &Path, port: u32, rest: &[String]) -> Vec<String> {
+    let mut argv = vec![
+        program.to_string_lossy().into_owned(),
+        "memory-relay".to_owned(),
+        "--vsock-port".to_owned(),
+        port.to_string(),
+        "--".to_owned(),
+    ];
+    argv.extend(rest.iter().cloned());
+    argv
+}
+
 /// The guest command: the job, optionally behind `acp-bridge`, optionally behind the sandbox agent
-/// in agent mode, and behind the egress relay in proxy mode (outermost, so the relay's proxy and
-/// LLM base-URL variables reach the agent, ACP bridge, and harness).
+/// in agent mode, optionally behind `memory-relay` so `127.0.0.1:5005` is bound before the job
+/// starts, and behind the egress relay in proxy mode (outermost, so the relay's proxy and LLM
+/// base-URL variables reach the agent, ACP bridge, and harness).
 pub(crate) fn console_command<'a>(
     job: &[String],
     env: &[(String, String)],
     agent: Option<&Path>,
     relay: Option<RelayTarget<'a>>,
     acp: Option<(&Path, u32)>,
+    memory: Option<(&Path, u32)>,
 ) -> Vec<String> {
     let job_or_acp = match acp {
         Some((program, port)) => acp_bridge_argv(program, port, job),
         None => job.to_vec(),
     };
-    let inner = match agent {
+    let with_agent = match agent {
         Some(program) => agent_command_argv(program, AGENT_VSOCK_PORT, &job_or_acp, env),
         None => job_or_acp,
     };
+    let with_memory = match memory {
+        Some((program, port)) => memory_relay_argv(program, port, &with_agent),
+        None => with_agent,
+    };
     match relay {
-        Some(target) => egress_relay_argv(target.program, target.port, target.llm_port, &inner),
-        None => inner,
+        Some(target) => egress_relay_argv(target.program, target.port, target.llm_port, &with_memory),
+        None => with_memory,
     }
 }
 
@@ -689,7 +708,7 @@ pub(crate) mod tests {
         let program = Path::new("/p/sandy-agent");
         let job = ["claude-agent-acp".to_owned(), "--stdio".to_owned()];
         let relay = Some((program, 5001, Some(5002)).into());
-        let cmd = console_command(&job, &[], None, relay, Some((program, 5003)));
+        let cmd = console_command(&job, &[], None, relay, Some((program, 5003)), None);
         assert_eq!(
             cmd,
             [
@@ -952,7 +971,7 @@ pub(crate) mod tests {
         ];
         let program = Path::new("/nix/store/a-sandy-agent/bin/sandy-agent");
         assert_eq!(
-            console_command(&job, &[], None, Some((program, 50123).into()), None),
+            console_command(&job, &[], None, Some((program, 50123).into()), None, None),
             [
                 "/nix/store/a-sandy-agent/bin/sandy-agent",
                 "egress-relay",
@@ -972,7 +991,7 @@ pub(crate) mod tests {
         let job = ["sh".to_string(), "-c".to_string(), "env".to_string()];
         let program = Path::new("/nix/store/a-sandy-agent/bin/sandy-agent");
         assert_eq!(
-            console_command(&job, &[], Some(program), Some((program, 50123).into()), None),
+            console_command(&job, &[], Some(program), Some((program, 50123).into()), None, None),
             [
                 "/nix/store/a-sandy-agent/bin/sandy-agent",
                 "egress-relay",
@@ -990,14 +1009,32 @@ pub(crate) mod tests {
         );
         let env = [("SANDY_HISTORY_LINES".to_string(), "250".to_string())];
         assert_eq!(
-            console_command(&job, &env, Some(program), None, None)[..2],
+            console_command(&job, &env, Some(program), None, None, None)[..2],
             ["env", "SANDY_HISTORY_LINES=250"],
             "the job env reaches the agent through the console command"
         );
         assert_eq!(
-            console_command(&job, &[], None, None, None),
+            console_command(&job, &[], None, None, None, None),
             job,
             "no agent, no proxy: the job unchanged"
+        );
+        assert_eq!(
+            console_command(&job, &[], Some(program), None, None, Some((program, 5005))),
+            [
+                "/nix/store/a-sandy-agent/bin/sandy-agent",
+                "memory-relay",
+                "--vsock-port",
+                "5005",
+                "--",
+                "/nix/store/a-sandy-agent/bin/sandy-agent",
+                "--vsock-listen",
+                "5000",
+                "--",
+                "sh",
+                "-c",
+                "env"
+            ],
+            "memory-relay wraps the guest agent and job so 127.0.0.1:5005 is ready before boot"
         );
     }
 

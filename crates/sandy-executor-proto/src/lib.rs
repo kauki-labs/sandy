@@ -38,9 +38,9 @@ pub use prost::Message;
 pub use v1::{
     Arch, AttachStateChanged, Cancel, Capabilities, ContentDigests, CredentialSpec, DataLinkMessage, Dispatch,
     EgressPolicy, EgressReport, EgressRule, EgressState, FileDigest, HostExecutorMessage, Input, InputChunk, InputEnd,
-    IsolationClass, JobResult, OrchestratorMessage, Output, OutputChunk, OutputEnd, Register, RegisterRefused,
-    Registered, RunDigests, SandboxKind, SecretRef, SkipReason, SkippedEntry, TransferError, data_link_message,
-    host_executor_message, orchestrator_message,
+    IsolationClass, JobResult, MemoryBankMount, MemorySpec, OrchestratorMessage, Output, OutputChunk, OutputEnd,
+    Register, RegisterRefused, Registered, RunDigests, SandboxKind, SecretRef, SkipReason, SkippedEntry, TransferError,
+    data_link_message, host_executor_message, orchestrator_message,
 };
 
 /// The most file bytes one `InputChunk` or `OutputChunk` may carry (sandyd.md
@@ -104,6 +104,8 @@ impl std::fmt::Debug for Dispatch {
             )
             .field("credential_spec", &self.credential_spec)
             .field("comms_socket", &self.comms_socket)
+            .field("memory_socket", &self.memory_socket)
+            .field("memory_spec", &self.memory_spec)
             .finish()
     }
 }
@@ -265,6 +267,8 @@ mod tests {
             acp_socket: None,
             credential_spec: None,
             comms_socket: None,
+            memory_socket: None,
+            memory_spec: None,
         };
         let rendered = format!("{dispatch:?}");
 
@@ -387,6 +391,8 @@ mod tests {
                     acp_socket: None,
                     credential_spec: None,
                     comms_socket: None,
+                    memory_socket: None,
+                    memory_spec: None,
                 })),
             },
         )
@@ -421,6 +427,8 @@ mod tests {
                 acp_socket: None,
                 credential_spec: None,
                 comms_socket: Some("/run/sandy/comms/cm-123.sock".to_owned()),
+                memory_socket: None,
+                memory_spec: None,
             })),
         };
         write_frame(&mut write_side, &msg).await?;
@@ -430,6 +438,53 @@ mod tests {
                 assert_eq!(d.comms_socket.as_deref(), Some("/run/sandy/comms/cm-123.sock"));
             }
             other => panic!("expected Dispatch, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dispatch_with_memory_spec_and_socket_should_round_trip() -> anyhow::Result<()> {
+        let (mut write_side, mut read_side) = tokio::io::duplex(4096);
+        let msg = OrchestratorMessage {
+            op: Some(orchestrator_message::Op::Dispatch(Dispatch {
+                job_id: "job-mem".to_owned(),
+                manifest: b"m".to_vec(),
+                manifest_encoding: "flake/v1".to_owned(),
+                backend: SandboxKind::Vm.into(),
+                link_token: vec![0u8; 32],
+                forward_back: "100.64.0.1:9000".to_owned(),
+                required_isolation_class: IsolationClass::Untrusted.into(),
+                memory_socket: Some("/run/sandy/memory/mm-123.sock".to_owned()),
+                memory_spec: Some(MemorySpec {
+                    mounts: vec![
+                        MemoryBankMount {
+                            bank: "org/curated".to_owned(),
+                            mode: "ro".to_owned(),
+                        },
+                        MemoryBankMount {
+                            bank: "sandbox/run-1".to_owned(),
+                            mode: "rw".to_owned(),
+                        },
+                    ],
+                    ttl_slack_secs: 60,
+                }),
+                ..Dispatch::default()
+            })),
+        };
+        write_frame(&mut write_side, &msg).await?;
+        let decoded: OrchestratorMessage = read_frame(&mut read_side).await?.context("read frame")?;
+        match decoded.op {
+            Some(orchestrator_message::Op::Dispatch(d)) => {
+                assert_eq!(d.memory_socket.as_deref(), Some("/run/sandy/memory/mm-123.sock"));
+                let spec = d.memory_spec.context("memory_spec")?;
+                assert_eq!(spec.ttl_slack_secs, 60);
+                assert_eq!(spec.mounts.len(), 2);
+                assert_eq!(spec.mounts[0].bank, "org/curated");
+                assert_eq!(spec.mounts[0].mode, "ro");
+                assert_eq!(spec.mounts[1].bank, "sandbox/run-1");
+                assert_eq!(spec.mounts[1].mode, "rw");
+            }
+            other => anyhow::bail!("expected Dispatch, got {other:?}"),
         }
         Ok(())
     }
