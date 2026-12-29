@@ -6,7 +6,7 @@
 //! Pure: it reads no file and writes no row. A caller runs it before it writes anything, and a refusal leaves no
 //! trace. The reply text names the setting, never a host or port from the request.
 
-use sandy::{AllowList, EgressPresets, IdentityProfile};
+use sandy::{AllowList, EgressPresets, EgressRule, IdentityProfile};
 
 /// Why the effective allow-list could not be computed. The text never carries a host from the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -30,14 +30,32 @@ pub fn effective_allow(
     presets: &EgressPresets,
     requested: Option<&AllowList>,
 ) -> Result<Option<AllowList>, EgressRefusal> {
-    let _ = (profile, presets);
-    Ok(requested.cloned())
+    let Some(preset_name) = profile.and_then(IdentityProfile::egress_preset) else {
+        // No profile, or a profile with no preset: the free-form list is unchanged (D8, INV-7).
+        return Ok(requested.cloned());
+    };
+    let preset = presets.get(preset_name).ok_or(EgressRefusal::UnknownPreset)?;
+    let Some(requested) = requested else {
+        return Ok(Some(AllowList {
+            rules: preset.rules().to_vec(),
+        }));
+    };
+    // Each requested rule must equal a preset entry; the result holds the preset's own entries, once each, in
+    // request order. One rule outside the preset refuses the whole request.
+    let mut rules: Vec<EgressRule> = Vec::with_capacity(requested.rules.len());
+    for rule in &requested.rules {
+        let entry = preset.entry_for(rule).ok_or(EgressRefusal::OutsidePreset)?;
+        if !rules.contains(entry) {
+            rules.push(entry.clone());
+        }
+    }
+    Ok(Some(AllowList { rules }))
 }
 
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
-    use sandy::{EgressRule, IdentityProfiles};
+    use sandy::IdentityProfiles;
 
     use super::*;
 

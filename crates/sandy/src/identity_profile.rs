@@ -24,7 +24,15 @@ const MAX_PROFILES: usize = 1024;
 const MAX_LIST: usize = 256;
 
 /// The keys of a profile entry.
-const FIELDS: &[&str] = &["name", "credential", "targets", "capabilities", "service_secrets"];
+const FIELDS: &[&str] = &[
+    "name",
+    "credential",
+    "targets",
+    "capabilities",
+    "service_secrets",
+    "egress_preset",
+    "delivery",
+];
 
 /// Prefixes of well-known credential formats. A name must never be, or carry, a credential. Mirrors the list in
 /// `crates/sandyd/src/environment.rs`, which checks a request's `profile`; one shared rule is a follow-up.
@@ -195,7 +203,16 @@ impl IdentityProfiles {
     ///
     /// [`IdentityProfileError::Invalid`] for the first profile naming an unknown preset, by position, never by value.
     pub fn check_presets(&self, presets: &EgressPresets) -> Result<(), IdentityProfileError> {
-        let _ = presets;
+        for (index, profile) in self.profiles.iter().enumerate() {
+            if let Some(name) = profile.egress_preset()
+                && presets.get(name).is_none()
+            {
+                return Err(invalid(
+                    &format!("#{index}"),
+                    "egress_preset names no preset in the egress preset registry (SANDY_EGRESS_PRESETS)",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -455,6 +472,24 @@ fn parse_entry(index: usize, entry: &Value) -> Result<IdentityProfile, IdentityP
         }
     }
 
+    let egress_preset = match fields.get("egress_preset") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(preset) if name_ok(preset) && !looks_like_secret(preset) => Some(preset.to_owned()),
+            _ => {
+                return Err(invalid(
+                    &at,
+                    format!("egress_preset must be a preset name of 1 to {MAX_NAME} letters, digits, '-', '_' or '.'"),
+                ));
+            }
+        },
+    };
+    let delivery = match fields.get("delivery").map(Value::as_str) {
+        None | Some(Some("staged")) => Delivery::Staged,
+        Some(Some("proxy")) => Delivery::Proxy,
+        Some(_) => return Err(invalid(&at, "delivery must be \"staged\" or \"proxy\"")),
+    };
+
     Ok(IdentityProfile {
         name: name.to_owned(),
         credential: credential.to_owned(),
@@ -463,8 +498,8 @@ fn parse_entry(index: usize, entry: &Value) -> Result<IdentityProfile, IdentityP
             capabilities,
         },
         service_secrets,
-        egress_preset: None,
-        delivery: Delivery::Staged,
+        egress_preset,
+        delivery,
     })
 }
 

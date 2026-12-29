@@ -5,6 +5,7 @@
 //! See `docs/decisions/operator-egress-policy-and-telemetry.md` decision 2.
 
 use std::{
+    collections::BTreeMap,
     io::Read,
     net::Ipv4Addr,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -19,6 +20,9 @@ use crate::identity_profile::{looks_like_secret, name_ok, strict_json, strings};
 
 /// The registry may not be larger than this, on disk or as text.
 const MAX_BYTES: u64 = 1024 * 1024;
+
+/// The longest preset name. The same bound as a profile name.
+const MAX_NAME: usize = 64;
 
 /// The most presets in a registry.
 const MAX_PRESETS: usize = 1024;
@@ -115,8 +119,35 @@ impl EgressPresets {
     ///
     /// The first problem found, as an [`EgressPresetError`].
     pub fn parse(text: &str) -> Result<Self, EgressPresetError> {
-        let _ = (text, FIELDS, MAX_PRESETS, MAX_BYTES);
-        Err(EgressPresetError::Malformed("not implemented".to_owned()))
+        let malformed = |why: &str| EgressPresetError::Malformed(why.to_owned());
+        if u64::try_from(text.len()).map_or(true, |len| len > MAX_BYTES) {
+            return Err(malformed("the registry is too large (at most 1 MiB)"));
+        }
+        let value = strict_json(text).map_err(EgressPresetError::Malformed)?;
+        let Some(top) = value.as_object() else {
+            return Err(malformed("the top level must be an object"));
+        };
+        if top.len() != 1 || !top.contains_key("presets") {
+            return Err(malformed("the top level must hold only `presets`"));
+        }
+        let Some(entries) = top["presets"].as_array() else {
+            return Err(malformed("`presets` must be an array"));
+        };
+        if entries.len() > MAX_PRESETS {
+            return Err(EgressPresetError::Malformed(format!(
+                "too many presets (at most {MAX_PRESETS})"
+            )));
+        }
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut presets = Vec::with_capacity(entries.len());
+        for (index, entry) in entries.iter().enumerate() {
+            let preset = parse_entry(index, entry)?;
+            if let Some(first) = seen.insert(preset.name.to_ascii_lowercase(), index) {
+                return Err(EgressPresetError::Duplicate { first, second: index });
+            }
+            presets.push(preset);
+        }
+        Ok(Self { presets })
     }
 
     /// Load the registry at `path`: a regular file, mode 0600 or stricter, owned by this user, at most 1 MiB. A
@@ -126,8 +157,46 @@ impl EgressPresets {
     ///
     /// [`EgressPresetError`]: the file is unreadable, unsafe, or does not parse.
     pub fn load(path: &Path) -> Result<Self, EgressPresetError> {
-        let _ = path;
-        Err(EgressPresetError::Malformed("not implemented".to_owned()))
+        let read = |source| EgressPresetError::Read {
+            path: path.to_owned(),
+            source,
+        };
+        let unsafe_file = |reason| EgressPresetError::Unsafe {
+            path: path.to_owned(),
+            reason,
+        };
+        // NONBLOCK: opening a FIFO for reading would otherwise wait for a writer, and the daemon would hang at start.
+        // It has no effect on a regular file, and a FIFO is then refused by the type check below.
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags.bits().cast_signed())
+            .open(path)
+            .map_err(read)?;
+        // Checked on the open handle, so the file cannot change between the check and the read.
+        let meta = file.metadata().map_err(read)?;
+        if !meta.is_file() {
+            return Err(unsafe_file("is not a regular file"));
+        }
+        if meta.uid() != sandy_fsutil::current_uid() {
+            return Err(unsafe_file("is not owned by the daemon user"));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(unsafe_file("is readable or writable by others (mode must be 0600)"));
+        }
+        if meta.len() > MAX_BYTES {
+            return Err(unsafe_file("is larger than 1 MiB"));
+        }
+        let mut text = String::new();
+        // Bounded again: the file may have grown since `metadata`.
+        (&mut file)
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(read)?;
+        Self::parse(&text).map_err(|source| EgressPresetError::InFile {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
     }
 
     /// The preset called `name`.
@@ -137,10 +206,140 @@ impl EgressPresets {
     }
 }
 
-/// `host:port` as one normalised rule, or `None` when it is outside the proxy's grammar.
+/// `host:port` as one normalised rule, or `None` when it is outside the proxy's grammar: a name, an IPv4 address or an
+/// IPv4 network, and a port in 1..=65535. The proxy (`sandy-egress-proxy`, `allow.rs`) enforces the same grammar when a
+/// run starts; this is checked at load so a bad entry stops the daemon instead of a run.
 fn normalise_rule(host: &str, port: u16) -> Option<EgressRule> {
-    let _ = (host, port, Ipv4Addr::LOCALHOST, MAX_EGRESS_HOST_LEN, MAX_EGRESS_RULES);
-    None
+    if port == 0 {
+        return None;
+    }
+    let host = match host.split_once('/') {
+        Some((addr, prefix)) => {
+            let addr = Ipv4Addr::from_str(addr).ok()?;
+            let digits = !prefix.is_empty() && prefix.len() <= 2 && prefix.bytes().all(|b| b.is_ascii_digit());
+            let prefix = prefix.parse::<u32>().ok().filter(|p| digits && *p <= 32)?;
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+            let base = Ipv4Addr::from(u32::from(addr) & mask);
+            if prefix == 32 {
+                base.to_string()
+            } else {
+                format!("{base}/{prefix}")
+            }
+        }
+        None => match Ipv4Addr::from_str(host) {
+            Ok(ip) => ip.to_string(),
+            Err(_) => normalise_name(host)?,
+        },
+    };
+    Some(EgressRule { host, port })
+}
+
+/// A DNS name as the proxy reads it: ASCII labels of letters, digits and inner `-`, lower-cased, one trailing dot
+/// dropped, and not all-numeric at the end (so `1.2.3` is neither a name nor an address).
+fn normalise_name(host: &str) -> Option<String> {
+    if !host.is_ascii() {
+        return None;
+    }
+    let lowered = host.to_ascii_lowercase();
+    let name = lowered.strip_suffix('.').unwrap_or(&lowered);
+    if name.is_empty() || name.len() > MAX_EGRESS_HOST_LEN {
+        return None;
+    }
+    let mut last = "";
+    for label in name.split('.') {
+        let ok = !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !ok {
+            return None;
+        }
+        last = label;
+    }
+    if last.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// One `host:port` entry of a preset.
+fn parse_rule(entry: &str) -> Option<EgressRule> {
+    let (host, port) = entry.rsplit_once(':')?;
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    normalise_rule(host, port.parse().ok()?)
+}
+
+/// How an error names a preset: by name when the name has a safe shape, else by position. A name read from the file
+/// may be a pasted secret, so it is never repeated unless it passes the same checks a valid name does.
+fn label(index: usize, fields: &serde_json::Map<String, Value>) -> String {
+    match fields.get("name").and_then(Value::as_str) {
+        Some(name) if name_ok(name) && !looks_like_secret(name) => format!("preset \"{name}\""),
+        _ => format!("#{index}"),
+    }
+}
+
+fn parse_entry(index: usize, entry: &Value) -> Result<EgressPreset, EgressPresetError> {
+    let Some(fields) = entry.as_object() else {
+        return Err(invalid(&format!("#{index}"), "an entry must be an object"));
+    };
+    let at = label(index, fields);
+    if fields.keys().any(|key| !FIELDS.contains(&key.as_str())) {
+        // The key is not shown: a pasted secret may sit where a key belongs.
+        return Err(invalid(
+            &at,
+            format!("unknown field (expected only {})", FIELDS.join(", ")),
+        ));
+    }
+    let name = fields.get("name").and_then(Value::as_str).unwrap_or_default();
+    if !name_ok(name) || looks_like_secret(name) {
+        return Err(invalid(
+            &at,
+            format!(
+                "name must be 1 to {MAX_NAME} letters, digits, '-', '_' or '.', and must not look like a credential"
+            ),
+        ));
+    }
+    let shape = || {
+        invalid(
+            &at,
+            format!("allow must be 1 to {MAX_EGRESS_RULES} entries of `host:port`, `IPv4:port` or `IPv4/prefix:port`"),
+        )
+    };
+    let raw = fields.get("allow").and_then(strings).ok_or_else(shape)?;
+    if raw.is_empty() || raw.len() > MAX_EGRESS_RULES {
+        return Err(shape());
+    }
+    let mut rules: Vec<EgressRule> = Vec::with_capacity(raw.len());
+    for (position, text) in raw.iter().enumerate() {
+        let rule = parse_rule(text).ok_or_else(|| {
+            invalid(
+                &at,
+                format!(
+                    "entry {position} is not `host:port`, `IPv4:port` or `IPv4/prefix:port` with a port in 1..=65535"
+                ),
+            )
+        })?;
+        if let Some(first) = rules.iter().position(|r| *r == rule) {
+            return Err(invalid(&at, format!("entry {position} repeats entry {first}")));
+        }
+        rules.push(rule);
+    }
+    Ok(EgressPreset {
+        name: name.to_owned(),
+        rules,
+    })
+}
+
+fn invalid(at: &str, reason: impl Into<String>) -> EgressPresetError {
+    EgressPresetError::Invalid {
+        at: at.to_owned(),
+        reason: reason.into(),
+    }
 }
 
 #[cfg(test)]
