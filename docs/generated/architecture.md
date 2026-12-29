@@ -416,7 +416,7 @@ flowchart TB
     4["4: sandy: proxy credential source (fetch, refresh, memory-only, drop)"]
   end
   subgraph W3[Wave 3 · 2 parallel]
-    2["2: broker: revalidate endpoint, supersede on refresh, per-profile lockout"]
+    2["2: broker: revalidate endpoint, supersede on refresh, per-runner lockout"]
     5["5: sandy: proxy /forge route and guest git exports"]
   end
   subgraph W4[Wave 4 · 2 parallel]

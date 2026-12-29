@@ -23,25 +23,25 @@ Grounded deviations from the decision note, found while verifying the code. They
   `SubmitRequest` gains a `profile` field is open item OI-2.
 - **A5. Policy stays `(spiffe_id, target)`.** "A host certificate may request any profile" holds because a profile resolves
   to a `target` plus narrowing in `sandyd`, and the broker rule is per host per target (owner answer). The broker gets
-  run id and profile as audit and lockout fields only.
+  run id and profile as audit and lease-record fields only. The lockout stays per runner (D10).
 
 ## Block index
 
-| #   | Block                                                                    | Runs on           | Depends on | Write-set                                                                                                                                                               | Satisfies                  |
-| --- | ------------------------------------------------------------------------ | ----------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
-| 0   | Broker Rust tests gated in CI                                            | credential-broker | -          | broker:.github/workflows/pr.yaml, broker:flake.nix                                                                                                                      | REQ-6                      |
-| 1   | Broker lease request carries run id, profile, traceparent                | credential-broker | 0          | broker:crates/broker/src/server.rs, broker:crates/broker/src/audit.rs                                                                                                   | REQ-6                      |
-| 2   | Broker revalidate endpoint, supersede, per-profile lockout               | credential-broker | 1          | broker:crates/broker/src/lease_store.rs, broker:crates/broker/src/policy.rs, broker:crates/broker/src/revalidate.rs                                                     | REQ-5, REQ-6               |
-| 3   | Shared broker client crate                                               | sandy             | -          | sandy:crates/sandy-broker-client/, sandy:crates/sandy/src/cred_broker.rs                                                                                                | REQ-2                      |
-| 4   | Proxy credential source                                                  | sandy             | 3          | sandy:crates/sandy-egress-proxy/src/credential.rs, sandy:crates/sandy-egress-proxy/src/llm.rs                                                                           | REQ-1, REQ-2, REQ-4, REQ-5 |
-| 5   | Proxy forge route and guest git exports                                  | sandy             | 4          | sandy:crates/sandy-egress-proxy/src/forge.rs, sandy:impls/agent/src/egress_relay.rs                                                                                     | REQ-3                      |
-| 6   | Profile fields and egress preset registry                                | sandy             | -          | sandy:crates/sandy/src/identity_profile.rs, sandy:crates/sandy/src/egress_preset.rs, sandy:crates/sandyd/src/submit_egress.rs                                           | REQ-7, REQ-8               |
-| 7   | Daemon and executor wiring, opt-in per profile                           | sandy             | 5, 6       | sandy:impls/vm/src/egress_proxy.rs, sandy:crates/sandyd/src/operator_values.rs, sandy:crates/sandy-host-executor/src/dispatch.rs, sandy:crates/sandyd/src/credential.rs | REQ-1, REQ-2, REQ-8, REQ-9 |
-| 8   | Infra: broker enabled, sandy host policy, provider key sources, diagrams | infra             | 1, 2       | infra:k8s/apps/credential-broker/values.yaml, infra:tf/eu-sk-ba5/20-apps-openbao-config/credential-broker.tf, infra:README.md                                           | REQ-2, REQ-11              |
-| 9   | Sandy docs reconciliation                                                | sandy             | 7          | sandy:docs/decisions/credential-broker.md, sandy:docs/architecture/spec.md, sandy:docs/decisions/egress-proxy.md                                                        | REQ-11                     |
-| 10  | Infra: OTLP sandyd producer (gated on pipeline applied)                  | infra             | -          | infra:k8s/apps/telemetry/values.yaml                                                                                                                                    | REQ-10                     |
-| 11  | sandyd run span, capped events, OTLP export                              | sandy             | 7, 10      | sandy:crates/sandyd/src/telemetry.rs                                                                                                                                    | REQ-10                     |
-| 12  | Live end-to-end acceptance                                               | sandy             | 2, 7, 8    | sandy:crates/sandy-cli/src/bin/live_proxy_credential.rs                                                                                                                 | REQ-1, REQ-5               |
+| #   | Block                                                                    | Runs on           | Depends on | Write-set                                                                                                                                                                                                                          | Satisfies                  |
+| --- | ------------------------------------------------------------------------ | ----------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| 0   | Broker Rust tests gated in CI                                            | credential-broker | -          | broker:.github/workflows/pr.yaml, broker:flake.nix                                                                                                                                                                                 | REQ-6                      |
+| 1   | Broker lease request carries run id, profile, traceparent                | credential-broker | 0          | broker:crates/broker/src/server.rs, broker:crates/broker/src/audit.rs                                                                                                                                                              | REQ-6                      |
+| 2   | Broker revalidate endpoint, supersede, per-runner lockout                | credential-broker | 1          | broker:crates/broker/src/server.rs, broker:crates/broker/src/source.rs, broker:crates/broker/src/openbao/lease_store.rs, broker:crates/broker/src/revalidate.rs                                                                    | REQ-5, REQ-6               |
+| 3   | Shared broker client crate                                               | sandy             | -          | sandy:crates/sandy-broker-client/, sandy:crates/sandy/src/cred_broker.rs                                                                                                                                                           | REQ-2                      |
+| 4   | Proxy credential source                                                  | sandy             | 3          | sandy:crates/sandy-egress-proxy/src/credential.rs, sandy:crates/sandy-egress-proxy/src/llm.rs, sandy:crates/sandy-egress-proxy/src/main.rs, sandy:crates/sandy-egress-proxy/src/lib.rs, sandy:crates/sandy-egress-proxy/Cargo.toml | REQ-1, REQ-2, REQ-4, REQ-5 |
+| 5   | Proxy forge route and guest git exports                                  | sandy             | 4          | sandy:crates/sandy-egress-proxy/src/forge.rs, sandy:impls/agent/src/egress_relay.rs                                                                                                                                                | REQ-3                      |
+| 6   | Profile fields and egress preset registry                                | sandy             | -          | sandy:crates/sandy/src/identity_profile.rs, sandy:crates/sandy/src/egress_preset.rs, sandy:crates/sandyd/src/submit_egress.rs                                                                                                      | REQ-7, REQ-8               |
+| 7   | Daemon and executor wiring, opt-in per profile                           | sandy             | 5, 6       | sandy:impls/vm/src/egress_proxy.rs, sandy:crates/sandyd/src/operator_values.rs, sandy:crates/sandy-host-executor/src/dispatch.rs, sandy:crates/sandyd/src/credential.rs                                                            | REQ-1, REQ-2, REQ-8, REQ-9 |
+| 8   | Infra: broker enabled, sandy host policy, provider key sources, diagrams | infra             | 1, 2       | infra:k8s/apps/credential-broker/values.yaml, infra:tf/eu-sk-ba5/20-apps-openbao-config/credential-broker.tf, infra:README.md                                                                                                      | REQ-2, REQ-11              |
+| 9   | Sandy docs reconciliation                                                | sandy             | 7          | sandy:docs/decisions/credential-broker.md, sandy:docs/architecture/spec.md, sandy:docs/decisions/egress-proxy.md                                                                                                                   | REQ-11                     |
+| 10  | Infra: OTLP sandyd producer (gated on pipeline applied)                  | infra             | -          | infra:k8s/apps/telemetry/values.yaml                                                                                                                                                                                               | REQ-10                     |
+| 11  | sandyd run span, capped events, OTLP export                              | sandy             | 7, 10      | sandy:crates/sandyd/src/telemetry.rs                                                                                                                                                                                               | REQ-10                     |
+| 12  | Live end-to-end acceptance                                               | sandy             | 2, 7, 8    | sandy:crates/sandy-cli/src/bin/live_proxy_credential.rs                                                                                                                                                                            | REQ-1, REQ-5               |
 
 Write-sets are disjoint within each wave. `Cargo.lock` and generated files are excluded from write-sets and merge serially
 (see `agent-methodology.md`). Capability gate: Block 11 starts only when the infra OTLP pipeline is applied (Block 10 is the
@@ -72,7 +72,7 @@ both blocks (a marker only; the executor runs the channel). Blocks 1 and 2 share
   `identity-profiles.md`, or empty) and `supersedes` (a lease id owned by the same `spiffe_id` and profile). Header
   `traceparent` (W3C) is accepted next to `x-trace-id`. A body without the new fields behaves as today.
 - The broker mints the new lease first, then releases the superseded one. A failed upstream release of the old lease
-  locks `(spiffe_id, profile)`. An empty profile uses today's per-identity lockout key.
+  locks the runner. The lockout key is `sha256(spiffe_id)`, as today, whatever the profile. A SPIFFE id that contains a NUL byte is refused.
 - `GET /v1/leases/{id}` returns `200 {"lease_id","expires_at","state":"active"}` after re-running policy for
   `(spiffe_id, target)`, the lockout check and the revoked check. It makes no upstream call. `403 {"reason":"runner-locked|policy-denied"}`,
   `404` for an unknown lease or one owned by another identity, `410` for revoked or expired.
@@ -137,13 +137,14 @@ Adversarial (negative) tests:
 | Hostile field values | `run_id` with newline, `profile` of 65 chars, malformed `traceparent` | `400`, nothing in the audit sink, no log line carries the raw value    |
 | Secret in audit      | Mint a lease and scan the audit file                                  | No token, key or certificate bytes appear (assert the scan finds none) |
 
-## Block 2: Broker revalidate endpoint, supersede, per-profile lockout
+## Block 2: Broker revalidate endpoint, supersede, per-runner lockout
 
 **Purpose.** The hinge: the broker can say "this runner may still hold this lease" without an upstream call, and a superseding
 refresh releases the old lease.
 **Architecture.** A `revalidate` module re-runs `decide()` and checks the lockout and revoked flags from the lease record.
-`supersedes` is handled in the mint path after the new lease exists. The lockout key becomes
-`sha256(spiffe_id || 0x00 || profile)`, with the empty profile mapping to today's key.
+`supersedes` is handled in the mint path after the new lease exists. The lockout key stays
+`sha256(spiffe_id)`. `profile` and `run_id` go to the audit line and the lease record only, so locks written
+before this change keep working with no migration. The broker refuses a SPIFFE id that contains a NUL byte (fail closed).
 **Interfaces.** Input: `GET /v1/leases/{id}`, `POST` with `supersedes` · Output: status codes of the contract above · Config surface: none.
 **Satisfies:** REQ-5, REQ-6.
 **Blocked by:** 1
@@ -151,20 +152,22 @@ refresh releases the old lease.
 
 Verification (positive) tests:
 
-| Test                        | Setup / Inject                           | Expected result                                                                |
-| --------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------ |
-| Revalidate without upstream | Active lease, fake upstream counts calls | `200`, upstream call count unchanged                                           |
-| Supersede releases old      | Mint, then mint with `supersedes`        | Old lease revoked upstream once, new lease active                              |
-| Lockout isolation           | Fail a release for profile A             | Profile B on the same identity still mints; profile A gets `403 runner-locked` |
+| Test                        | Setup / Inject                           | Expected result                                                                                             |
+| --------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| Revalidate without upstream | Active lease, fake upstream counts calls | `200`, upstream call count unchanged                                                                        |
+| Supersede releases old      | Mint, then mint with `supersedes`        | Old lease revoked upstream once, new lease active                                                           |
+| Lockout isolation           | Fail a release under profile A           | Profile B and the empty profile for the same runner get `403 runner-locked`; a different runner still mints |
 
 Adversarial (negative) tests:
 
-| Test                         | Setup / Inject                                   | Expected result                                                                   |
-| ---------------------------- | ------------------------------------------------ | --------------------------------------------------------------------------------- |
-| Policy removed after mint    | Delete the rule, then revalidate                 | `403 policy-denied` on the next call                                              |
-| Foreign lease                | Revalidate or supersede another identity's lease | `404`, no state change                                                            |
-| Supersede with wrong profile | `supersedes` names a lease of another profile    | `400`, old lease untouched                                                        |
-| Failed old release           | Fake upstream refuses the revoke                 | `(spiffe_id, profile)` locked, new lease still returned, alert counter increments |
+| Test                         | Setup / Inject                                        | Expected result                                                          |
+| ---------------------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
+| Policy removed after mint    | Delete the rule, then revalidate                      | `403 policy-denied` on the next call                                     |
+| Foreign lease                | Revalidate or supersede another identity's lease      | `404`, no state change                                                   |
+| Supersede with wrong profile | `supersedes` names a lease of another profile         | `400`, old lease untouched                                               |
+| Failed old release           | Fake upstream refuses the revoke                      | The runner is locked, new lease still returned, alert counter increments |
+| NUL byte in SPIFFE id        | Lease request with a SPIFFE id that holds `0x00`      | Refused, no lockout key derived, no state change                         |
+| Legacy lock still blocks     | Seed `lockouts/<sha256(spiffe_id)>` before the change | The runner gets `403 runner-locked` under any profile, with no migration |
 
 ## Block 3: Shared broker client crate
 

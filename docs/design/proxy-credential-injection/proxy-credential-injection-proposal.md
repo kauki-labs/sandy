@@ -25,7 +25,7 @@ the CONNECT proxy and the LLM relay (`egress_relay.rs`). The broker is implement
 - REQ-3: The proxy SHALL strip guest `Authorization` and `Host` headers, inject the credential, forward only to the route's pinned HTTPS upstream, refuse redirects, and for `/forge` allow only methods and paths of the run's targets with GraphQL denied. (MUST)
 - REQ-4: The proxy SHALL keep credentials in memory it zeroizes and MUST NOT write them to disk, argv, environment, logs, spans or the guest share. The runner key stays in its existing `0600` daemon-user file; the proxy reads it once by path, keeps it only in memory it zeroizes and never writes or copies it. (MUST, MUST NOT)
 - REQ-5: Every 300 s the proxy SHALL revalidate each lease with the broker. A refusal SHALL drop the credential at once. A broker error SHALL keep it until its own expiry. When under 600 s remain the proxy SHALL mint a superseding lease and the broker SHALL release the old one. Revalidation SHALL make no upstream call. (MUST)
-- REQ-6: The broker SHALL accept `run_id`, `profile` and `traceparent` on lease requests, record them in its audit, and key its revoke-failed lockout by `(spiffe_id, profile)`. (MUST)
+- REQ-6: The broker SHALL accept `run_id`, `profile` and `traceparent` on lease requests, record them in its audit, and key its revoke-failed lockout by `spiffe_id` alone (per runner, `profile` is audit only). (MUST)
 - REQ-7: When a profile names an egress preset, the run's allow-list SHALL be that preset, a request MAY narrow it, and a request naming a host outside it SHALL be refused before any row is written. (MUST)
 - REQ-8: A profile that does not opt in to `delivery = proxy` SHALL behave exactly as before. (MUST)
 - REQ-9: The CONNECT path SHALL NOT terminate TLS and no guest CA SHALL be added. (MUST NOT)
@@ -65,7 +65,7 @@ runners that are not sandy hosts. It is set aside for sandy because it leaves a 
 ## 5. Data model / history
 
 - Lease: `lease_id`, `spiffe_id`, `target`, `source`, `expires_at`, plus the new `run_id` and `profile` (broker KV, existing record extended).
-- Lockout: `lockouts/<sha256(spiffe_id || 0x00 || profile)>`, empty profile equals today's key.
+- Lockout: `lockouts/<sha256(spiffe_id)>`, unchanged. `profile` and `run_id` are audit and lease-record fields only.
 - Profile (sandy registry): existing fields plus `egress_preset` and `delivery`. Preset registry: names and `host:port` lists, no values.
 - Proxy in-memory state: `route prefix -> lease` with expiry, zeroized on drop. Nothing persists.
 
@@ -115,7 +115,7 @@ What did this design change open up?
 - **The proxy now holds the runner key and live credentials.** Bounded as in section 7. Fixed by INV-2 and the secret scans in every block.
 - **A stale credential after revocation.** The window is at most one revalidation interval plus request time. Fixed by REQ-5; the measured bound is acceptance criterion 2.
 - **Revalidation as a denial-of-service lever.** A hostile job cannot trigger it; the proxy owns the timer. A flood of runs multiplies broker load. Tracked as OI-6 (measure) and bounded by the interval.
-- **Lease churn leaving unreleased tokens.** A failed old-lease release locks `(spiffe_id, profile)` (REQ-6), so churn cannot grow silently. Tested in Block 2.
+- **Lease churn leaving unreleased tokens.** A failed old-lease release locks the runner (REQ-6), so churn cannot grow silently. Tested in Block 2.
 - **Profile names as an injection vector in audit.** Validated by grammar at the broker (Block 1).
 - **Preset drift.** A wrong preset widens every run that uses it. Accepted: one reviewed file, changes through a PR.
 - **Stale docs claiming the broker is unbuilt** would send later agents to rebuild it. Block 9 fixes them.
