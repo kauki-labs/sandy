@@ -1,0 +1,452 @@
+//! The proxy binary with a `credentials` envelope against a fake mTLS broker (Block 4): fetch
+//! before `READY`, no `READY` when the broker fails, injection with the guest header stripped,
+//! release on every terminal path, and a secret-exposure scan.
+
+mod common;
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use common::{FakeBroker, Files, Pki, Recorded, Reply};
+use http_body_util::Full;
+use hyper::{Request, Response, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use rstest::rstest;
+use rustix::process::{Pid, Signal, kill_process};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UnixStream},
+};
+
+/// A token value no other code path produces, so finding it anywhere means it leaked.
+const TOKEN: &str = "tok-CANARY-6f1d0c2a9b";
+
+/// A broker that mints `lease-N` with [`TOKEN`]-`N` for an hour and accepts every release.
+fn minting_broker(pki: &Pki) -> Result<FakeBroker> {
+    let mints = Arc::new(AtomicUsize::new(0));
+    FakeBroker::start(pki, move |req: &Recorded| match req.method.as_str() {
+        "POST" => {
+            let n = mints.fetch_add(1, Ordering::SeqCst) + 1;
+            Reply::json(
+                201,
+                serde_json::json!({
+                    "lease_id": format!("lease-{n}"),
+                    "token": format!("{TOKEN}-{n}"),
+                    "expires_at": epoch_in(3600),
+                }),
+            )
+        }
+        "DELETE" => Reply::empty(204),
+        _ => Reply::empty(500),
+    })
+}
+
+fn epoch_in(secs: u64) -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() + secs)
+        .unwrap_or(secs)
+}
+
+fn policy(broker_url: &str, files: &Files, upstream: &str, prefixes: &[&str]) -> String {
+    let llm_routes: Vec<_> = prefixes
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "prefix": p,
+                "upstream": upstream,
+                "auth_header": "authorization-bearer",
+                "source": "broker",
+            })
+        })
+        .collect();
+    let routes: Vec<_> = prefixes
+        .iter()
+        .map(|p| serde_json::json!({"prefix": p, "source": "kv", "target": format!("{}-key", &p[1..])}))
+        .collect();
+    serde_json::json!({
+        "llm_routes": llm_routes,
+        "credentials": {
+            "broker_url": broker_url,
+            "ca_path": files.ca,
+            "client_cert_path": files.cert,
+            "client_key_path": files.key,
+            "run_id": "run-1",
+            "profile": "dev",
+            "routes": routes,
+        }
+    })
+    .to_string()
+}
+
+struct Spawned {
+    child: Child,
+    sock: PathBuf,
+    stderr_log: PathBuf,
+    run_dir: tempfile::TempDir,
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Spawn the proxy as the backend does: cleared environment plus `PATH` (and `extra_env`),
+/// policy on stdin, stderr to a log file in the run directory's sibling.
+fn spawn(policy: &str, extra_env: &[(&str, &str)], log_dir: &Path) -> Result<Spawned> {
+    spawn_at(policy, extra_env, log_dir, "llm.sock")
+}
+
+fn spawn_at(policy: &str, extra_env: &[(&str, &str)], log_dir: &Path, sock_name: &str) -> Result<Spawned> {
+    let run_dir = tempfile::tempdir()?;
+    let sock = run_dir.path().join(sock_name);
+    let stderr_log = log_dir.join("proxy.stderr");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sandy-egress-proxy"));
+    command.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    for (k, v) in extra_env {
+        command.env(k, v);
+    }
+    let mut child = command
+        .arg("--llm-unix")
+        .arg(&sock)
+        .arg("--allow-insecure-test")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr_log)?)
+        .spawn()
+        .context("spawn proxy")?;
+    child.stdin.take().context("stdin")?.write_all(policy.as_bytes())?;
+    Ok(Spawned {
+        child,
+        sock,
+        stderr_log,
+        run_dir,
+    })
+}
+
+/// The first stdout line, or empty when the proxy exits first.
+fn first_line(child: &mut Child) -> Result<String> {
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().context("stdout")?).read_line(&mut line)?;
+    Ok(line)
+}
+
+fn wait_exit(child: &mut Child, within: Duration) -> Result<ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        anyhow::ensure!(Instant::now() < deadline, "proxy did not exit within {within:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn signal(child: &Child, sig: Signal) -> Result<()> {
+    let pid = Pid::from_child(child);
+    kill_process(pid, sig).context("signal proxy")
+}
+
+fn methods(recorded: &[Recorded]) -> Vec<(String, String)> {
+    recorded.iter().map(|r| (r.method.clone(), r.path.clone())).collect()
+}
+
+/// An upstream that answers with the `authorization` header it received; counts requests.
+async fn echo_upstream() -> Result<(String, Arc<AtomicUsize>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let counter = Arc::clone(&counter);
+            let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let auth: Vec<String> = req
+                    .headers()
+                    .get_all("authorization")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(String::from))
+                    .collect();
+                async move {
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(format!(
+                        "auth:{}",
+                        auth.join(",")
+                    )))))
+                }
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        }
+    });
+    Ok((format!("http://127.0.0.1:{port}"), hits))
+}
+
+async fn guest_request(sock: &Path, path: &str) -> Result<String> {
+    let mut client = UnixStream::connect(sock).await?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer \
+         forged\r\nContent-Length: 0\r\n\r\n"
+    );
+    client.write_all(req.as_bytes()).await?;
+    let mut resp = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut resp)).await??;
+    Ok(String::from_utf8_lossy(&resp).into_owned())
+}
+
+#[tokio::test]
+async fn ready_should_appear_only_after_the_first_lease_arrives() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = minting_broker(&pki)?;
+    let mut proxy = spawn(
+        &policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic"]),
+        &[],
+        files.dir.path(),
+    )?;
+
+    let line = first_line(&mut proxy.child)?;
+    assert_eq!(line, "READY\n");
+    let seen = broker.recorded();
+    assert_eq!(methods(&seen), vec![("POST".into(), "/v1/leases".into())]);
+    let body = &seen[0].body;
+    assert_eq!(body["target"], "anthropic-key");
+    assert_eq!(body["run_id"], "run-1");
+    assert_eq!(body["profile"], "dev");
+    assert_eq!(body["ttl_secs"], 3600);
+    assert!(body.get("supersedes").is_none());
+    Ok(())
+}
+
+#[rstest]
+#[case::refused_403(Some(403))]
+#[case::broker_500(Some(500))]
+#[case::connection_refused(None)]
+#[tokio::test]
+async fn proxy_should_exit_without_ready_when_the_first_fetch_fails(#[case] status: Option<u16>) -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = FakeBroker::start(&pki, move |_| Reply::json(status.unwrap_or(500), serde_json::json!({})))?;
+    let url = match status {
+        Some(_) => broker.url(),
+        None => {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let port = closed.local_addr()?.port();
+            drop(closed);
+            format!("https://localhost:{port}")
+        }
+    };
+    let mut proxy = spawn(
+        &policy(&url, &files, "http://127.0.0.1:9", &["/anthropic"]),
+        &[],
+        files.dir.path(),
+    )?;
+
+    assert_eq!(first_line(&mut proxy.child)?, "", "no READY");
+    let status = wait_exit(&mut proxy.child, Duration::from_secs(20))?;
+    assert_eq!(status.code(), Some(2));
+    assert!(!proxy.sock.exists(), "nothing bound");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_start_failure_after_the_fetch_should_release_the_minted_leases() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = minting_broker(&pki)?;
+    // A socket in a directory that does not exist: the bind fails after both leases are minted.
+    let mut proxy = spawn_at(
+        &policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic", "/openai"]),
+        &[],
+        files.dir.path(),
+        "missing/llm.sock",
+    )?;
+
+    assert_eq!(first_line(&mut proxy.child)?, "", "no READY");
+    assert_eq!(wait_exit(&mut proxy.child, Duration::from_secs(20))?.code(), Some(2));
+    let mut released: Vec<String> = broker
+        .recorded()
+        .into_iter()
+        .filter(|r| r.method == "DELETE")
+        .map(|r| r.path)
+        .collect();
+    released.sort();
+    assert_eq!(released, vec!["/v1/leases/lease-1", "/v1/leases/lease-2"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_guest_authorization_header_should_be_replaced_by_the_broker_token() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = minting_broker(&pki)?;
+    let (upstream, hits) = echo_upstream().await?;
+    let mut proxy = spawn(
+        &policy(&broker.url(), &files, &upstream, &["/openai"]),
+        &[],
+        files.dir.path(),
+    )?;
+    assert_eq!(first_line(&mut proxy.child)?, "READY\n");
+
+    let resp = guest_request(&proxy.sock, "/openai/v1/chat/completions").await?;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(resp.contains(&format!("auth:Bearer {TOKEN}-1")), "{resp}");
+    assert!(!resp.contains("forged"), "guest header reached the upstream: {resp}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[rstest]
+#[case::term(Signal::TERM)]
+#[case::int(Signal::INT)]
+#[case::hup(Signal::HUP)]
+#[tokio::test]
+async fn a_stop_signal_should_release_every_held_lease(#[case] sig: Signal) -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = minting_broker(&pki)?;
+    let mut proxy = spawn(
+        &policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic", "/openai"]),
+        &[],
+        files.dir.path(),
+    )?;
+    assert_eq!(first_line(&mut proxy.child)?, "READY\n");
+
+    signal(&proxy.child, sig)?;
+    let status = wait_exit(&mut proxy.child, Duration::from_secs(20))?;
+    assert!(status.success(), "{status:?}");
+    let mut released: Vec<String> = broker
+        .recorded()
+        .into_iter()
+        .filter(|r| r.method == "DELETE")
+        .map(|r| r.path)
+        .collect();
+    released.sort();
+    assert_eq!(released, vec!["/v1/leases/lease-1", "/v1/leases/lease-2"]);
+    Ok(())
+}
+
+/// Argv and environment of a running process.
+fn process_surface(child: &Child) -> Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut out = std::fs::read(format!("/proc/{}/cmdline", child.id()))?;
+        out.extend(std::fs::read(format!("/proc/{}/environ", child.id()))?);
+        Ok(out)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // `-E` appends the environment to the command line (own processes only).
+        let out = Command::new("ps")
+            .args(["-E", "-ww", "-o", "command=", "-p", &child.id().to_string()])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "ps failed");
+        anyhow::ensure!(!out.stdout.is_empty(), "ps printed nothing for the proxy");
+        Ok(out.stdout)
+    }
+}
+
+/// Every file under `dir`, read as bytes (sockets and unreadable entries skipped).
+fn tree_bytes(dir: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            out.extend(tree_bytes(&path)?);
+        } else if meta.is_file() {
+            out.push((path.clone(), std::fs::read(&path)?));
+        }
+    }
+    Ok(out)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The secret needles: the token prefix and each base64 line of the client key's body.
+fn needles(key_pem: &str) -> Vec<Vec<u8>> {
+    let mut out = vec![TOKEN.as_bytes().to_vec()];
+    out.extend(
+        key_pem
+            .lines()
+            .filter(|l| !l.starts_with("-----") && l.len() >= 16)
+            .map(|l| l.as_bytes().to_vec()),
+    );
+    out
+}
+
+fn leaks(surface: &[u8], needles: &[Vec<u8>]) -> bool {
+    needles.iter().any(|n| contains(surface, n))
+}
+
+#[tokio::test]
+async fn no_token_or_key_bytes_should_reach_env_argv_logs_or_the_run_directory() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let needles = needles(&pki.client.key_pem);
+    let broker = minting_broker(&pki)?;
+    let (upstream, _) = echo_upstream().await?;
+    let log_dir = tempfile::tempdir()?;
+    let mut proxy = spawn(
+        &policy(&broker.url(), &files, &upstream, &["/openai"]),
+        &[("RUST_LOG", "trace")],
+        log_dir.path(),
+    )?;
+    assert_eq!(first_line(&mut proxy.child)?, "READY\n");
+
+    // Use the credential, so the injection path runs and logs what it logs.
+    let resp = guest_request(&proxy.sock, "/openai/v1/models").await?;
+    assert!(resp.contains(&format!("{TOKEN}-1")), "the token was injected: {resp}");
+
+    let surface = process_surface(&proxy.child)?;
+    assert!(!leaks(&surface, &needles), "secret in argv or environment");
+
+    let run_files = tree_bytes(proxy.run_dir.path())?;
+
+    signal(&proxy.child, Signal::TERM)?;
+    assert!(wait_exit(&mut proxy.child, Duration::from_secs(20))?.success());
+
+    let mut log = Vec::new();
+    std::fs::File::open(&proxy.stderr_log)?.read_to_end(&mut log)?;
+    assert!(!log.is_empty(), "trace logging produced output to scan");
+    assert!(!leaks(&log, &needles), "secret in the proxy log");
+    for (path, bytes) in run_files.iter().chain(tree_bytes(proxy.run_dir.path())?.iter()) {
+        assert!(
+            !leaks(bytes, &needles),
+            "secret in run directory file {}",
+            path.display()
+        );
+    }
+
+    // Positive control: the same scanner finds a planted canary in each surface kind.
+    let planted = proxy.run_dir.path().join("planted");
+    std::fs::write(&planted, format!("x{TOKEN}-1y"))?;
+    assert!(
+        tree_bytes(proxy.run_dir.path())?
+            .iter()
+            .any(|(_, b)| leaks(b, &needles)),
+        "scanner must find a planted token"
+    );
+    let mut key_log = log.clone();
+    key_log.extend_from_slice(pki.client.key_pem.as_bytes());
+    assert!(leaks(&key_log, &needles), "scanner must find planted key bytes");
+    Ok(())
+}
