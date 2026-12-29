@@ -142,8 +142,8 @@ reads a request only because the guest addressed it as the endpoint.
 - **Renewal fails:** as decision 38. The old token stays until it expires; the credential path fails then.
 - **Release fails:** the broker marks the runner revoke-failed and denies it new leases, retries, and alerts (REQ-7).
   If `sandyd` is one runner, a single failed release stops every run on the host, so the identity must not be per host.
-  A per-run identity is already ending when its release fails, so the lockout protects nothing there; per profile is the
-  useful middle. This is an open point for the broker, owner decision 3 below.
+  A per-run identity is already ending when its release fails, so the lockout protects nothing there; per runner is the
+  rule: the profile is caller-asserted, so a per-profile lock could be dodged. This is an open point for the broker, owner decision 3 below.
 - **Lease record lost:** the token still expires by its own lifetime; the broker reports an orphan.
 - **`sandyd` crashes:** a lease ends at its TTL, and the broker's explicit revoke of the runner certificate revokes the
   runner's leases (broker acceptance 4 and 5). Nothing in the broker spec revokes on certificate expiry. A GitHub

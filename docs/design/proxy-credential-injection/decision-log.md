@@ -4,17 +4,17 @@ The anti-re-litigation record. Each decision uses MADR fields (see `references/m
 
 ## Verified facts
 
-| Fact                                                             | How verified                               | Consequence                           |
-| ---------------------------------------------------------------- | ------------------------------------------ | ------------------------------------- |
-| Sandy's proxy already injects LLM keys from host files           | `llm.rs:368-486`                           | D1 extends an existing mechanism      |
-| A mode B broker client exists in sandy                           | `cred_broker.rs:354`                       | D4 extracts it instead of rewriting   |
-| Broker policy is `(spiffe_id, target)` with no profile dimension | `policy.rs:5-13,105`                       | D5 keeps policy and adds audit fields |
-| Broker lockout is per identity                                   | `lease_store.rs:30-35`                     | D6 changes the lockout key            |
-| The broker has no no-upstream revalidate call                    | `server.rs:436-440`                        | D3 adds one, it is the hinge          |
-| llm-gateway requestors are static                                | `external-secret.yaml:19-20`               | D7 defers gateway issuance            |
-| Job submit has no submitter class                                | `environment_store.rs:147`, `audit.rs:179` | D8 gates presets by profile only      |
-| Sandy has no OpenTelemetry dependency                            | no `opentelemetry` in any `Cargo.toml`     | D9 adds one, last wave                |
-| Broker Rust tests run in no CI step                              | `flake.nix:46`, `pr.yaml`                  | D2 gates them first                   |
+| Fact                                                             | How verified                               | Consequence                            |
+| ---------------------------------------------------------------- | ------------------------------------------ | -------------------------------------- |
+| Sandy's proxy already injects LLM keys from host files           | `llm.rs:368-486`                           | D1 extends an existing mechanism       |
+| A mode B broker client exists in sandy                           | `cred_broker.rs:354`                       | D4 extracts it instead of rewriting    |
+| Broker policy is `(spiffe_id, target)` with no profile dimension | `policy.rs:5-13,105`                       | D5 keeps policy and adds audit fields  |
+| Broker lockout is per identity                                   | `lease_store.rs:30-35`                     | D10 keeps the lockout key (D6 dropped) |
+| The broker has no no-upstream revalidate call                    | `server.rs:436-440`                        | D3 adds one, it is the hinge           |
+| llm-gateway requestors are static                                | `external-secret.yaml:19-20`               | D7 defers gateway issuance             |
+| Job submit has no submitter class                                | `environment_store.rs:147`, `audit.rs:179` | D8 gates presets by profile only       |
+| Sandy has no OpenTelemetry dependency                            | no `opentelemetry` in any `Cargo.toml`     | D9 adds one, last wave                 |
+| Broker Rust tests run in no CI step                              | `flake.nix:46`, `pr.yaml`                  | D2 gates them first                    |
 
 ## Decisions
 
@@ -55,7 +55,7 @@ The anti-re-litigation record. Each decision uses MADR fields (see `references/m
 
 ### D6: Lockout key is `(spiffe_id, profile)`, empty profile equals the legacy key
 
-- **Status:** Proposed
+- **Status:** Superseded 2026-12-30 by the owner (see D10)
 - **Why:** one failed release on a host certificate must not stop every run on the host (note, follow-ups).
 - **Grounding:** `lease_store.rs:30-35`.
 - **Confirmation:** Block 2 "lockout isolation" test.
@@ -80,6 +80,13 @@ The anti-re-litigation record. Each decision uses MADR fields (see `references/m
 - **Why:** the pipeline is proposed, sandy has no exporter, and the rest of the package does not need it.
 - **Grounding:** `docs/design/otlp-tempo/README.md` ("NOT an applied change").
 - **Confirmation:** Block 11 does not start before Block 10 and the observed gate.
+
+### D10: Lockout is per runner, profile is audit only
+
+- **Status:** Accepted (owner, 2026-12-30). Supersedes D6.
+- **Why:** the caller asserts the profile and policy does not include it (A5: one certificate may request any profile). A per-profile lock could be dodged by changing the string. The lockout key stays `sha256(spiffe_id)`. `profile` and `run_id` go to the audit line and the lease record only. Locks written before the change keep working with no migration. A SPIFFE id that contains a NUL byte is refused by the broker (fail closed).
+- **Grounding:** `lease_store.rs:30-35`, amendment A5.
+- **Confirmation:** Block 2 tests: "lockout isolation" (a lock under profile A refuses profile B and the empty profile, a different runner is unaffected), "NUL byte in SPIFFE id", "legacy lock still blocks".
 
 ## Considered and set aside
 

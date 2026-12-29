@@ -13,21 +13,21 @@
   count as live proof (sandy INV-S9: a live scenario is never counted green from a fake).
 - **Fault-injection catalogue:**
 
-| Block | Inject                                                       | Must observe                                              |
-| ----- | ------------------------------------------------------------ | --------------------------------------------------------- |
-| 0     | A failing broker test                                        | CI job red                                                |
-| 1     | Hostile `run_id`, `profile`, `traceparent`                   | `400`, no raw value in logs or audit                      |
-| 2     | Policy rule removed, failed old-lease release, foreign lease | `403`, lockout for `(spiffe_id, profile)` only, `404`     |
-| 3     | Handshake rejection, `Debug` print                           | Typed error, redacted output                              |
-| 4     | Broker down at start, `403` mid-run, `500` mid-run           | No `READY`, credential dropped, kept until expiry         |
-| 5     | Other repo, GraphQL, path tricks, redirect                   | `403` or `400`, upstream untouched, redirect not followed |
-| 6     | Host outside preset, bad registry file                       | Refusal before any row, daemon start refused              |
-| 7     | Broker refusal at start, CONNECT TLS probe                   | Infra fault band 3, no TLS termination                    |
-| 8     | Unknown host certificate, key material in state              | Handshake rejected, grep empty                            |
-| 9     | Stale-claim sweep                                            | No stale text                                             |
-| 10    | Forged producer stamp, oversize body                         | Token's own stamp, rejected                               |
-| 11    | 10,000 distinct denied names, collector down                 | 64 events plus overflow, outcome unchanged                |
-| 12    | Revocation mid-run, guest hunt, revoked runner retry         | Request fails within one refresh, nothing found, refused  |
+| Block | Inject                                                       | Must observe                                                                  |
+| ----- | ------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| 0     | A failing broker test                                        | CI job red                                                                    |
+| 1     | Hostile `run_id`, `profile`, `traceparent`                   | `400`, no raw value in logs or audit                                          |
+| 2     | Policy rule removed, failed old-lease release, foreign lease | `403`, lockout for the runner under any profile, a NUL-byte id refused, `404` |
+| 3     | Handshake rejection, `Debug` print                           | Typed error, redacted output                                                  |
+| 4     | Broker down at start, `403` mid-run, `500` mid-run           | No `READY`, credential dropped, kept until expiry                             |
+| 5     | Other repo, GraphQL, path tricks, redirect                   | `403` or `400`, upstream untouched, redirect not followed                     |
+| 6     | Host outside preset, bad registry file                       | Refusal before any row, daemon start refused                                  |
+| 7     | Broker refusal at start, CONNECT TLS probe                   | Infra fault band 3, no TLS termination                                        |
+| 8     | Unknown host certificate, key material in state              | Handshake rejected, grep empty                                                |
+| 9     | Stale-claim sweep                                            | No stale text                                                                 |
+| 10    | Forged producer stamp, oversize body                         | Token's own stamp, rejected                                                   |
+| 11    | 10,000 distinct denied names, collector down                 | 64 events plus overflow, outcome unchanged                                    |
+| 12    | Revocation mid-run, guest hunt, revoked runner retry         | Request fails within one refresh, nothing found, refused                      |
 
 ## Acceptance gate
 

@@ -97,8 +97,8 @@ of mTLS: it would drop the per-fetch policy and revocation path the broker desig
   profile. The run id and profile ride in the request body. The broker accepts a `traceparent` header.
 - infra: the llm-gateway acts as the `/llm` upstream. The broker issues a gateway requestor key for the profile (mode B).
   Today the gateway routes by client key, so only the issuing path is new.
-- Revoke-failed lockout (`credential-broker.md` section 5): because one certificate serves a host, lock per profile, not
-  per host, so one failed release does not stop every run.
+- Revoke-failed lockout (`credential-broker.md` section 5): the lock is per runner (`sha256(spiffe_id)`); the profile is
+  caller-asserted and goes to audit only (owner, 2026-12-30).
 
 ## 2. Operator-owned egress presets, no approvals
 
