@@ -37,6 +37,7 @@ pub mod peer_cred;
 pub mod profiles;
 pub mod store;
 pub mod stub_trust_root;
+pub mod submit_egress;
 #[cfg(test)]
 mod test_support;
 
