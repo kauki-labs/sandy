@@ -110,6 +110,17 @@ fn spawn(policy: &str, extra_env: &[(&str, &str)], log_dir: &Path) -> Result<Spa
 }
 
 fn spawn_at(policy: &str, extra_env: &[(&str, &str)], log_dir: &Path, sock_name: &str) -> Result<Spawned> {
+    spawn_with(policy, extra_env, log_dir, sock_name, &[])
+}
+
+/// [`spawn_at`] with `extra_args` before the LLM listener flags (for example a CONNECT listener).
+fn spawn_with(
+    policy: &str,
+    extra_env: &[(&str, &str)],
+    log_dir: &Path,
+    sock_name: &str,
+    extra_args: &[&std::ffi::OsStr],
+) -> Result<Spawned> {
     let run_dir = tempfile::tempdir()?;
     let sock = run_dir.path().join(sock_name);
     let stderr_log = log_dir.join("proxy.stderr");
@@ -130,6 +141,7 @@ fn spawn_at(policy: &str, extra_env: &[(&str, &str)], log_dir: &Path, sock_name:
         command.env(k, v);
     }
     let mut child = command
+        .args(extra_args)
         .arg("--llm-unix")
         .arg(&sock)
         .arg("--allow-insecure-test")
@@ -785,3 +797,70 @@ async fn no_token_or_key_bytes_should_reach_env_argv_logs_or_the_run_directory()
     assert!(leaks(&key_log, &needles), "scanner must find planted key bytes");
     Ok(())
 }
+
+/// Block 7 (REQ-9, INV-3): with credentials held, the CONNECT listener is still an opaque byte copy. A TLS
+/// `ClientHello` sent through the tunnel reaches the upstream byte for byte, the proxy answers it with nothing of its
+/// own (no `ServerHello`, so no TLS termination), and no credential is injected on that path.
+#[tokio::test]
+async fn the_connect_path_stays_an_opaque_copy_with_credentials_held() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = minting_broker(&pki)?;
+    // An upstream that records every byte it gets and answers with a fixed marker.
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let port = upstream.local_addr()?.port();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = upstream.accept().await {
+            let mut seen = vec![0_u8; CLIENT_HELLO.len()];
+            if stream.read_exact(&mut seen).await.is_ok() {
+                let _ = stream.write_all(b"upstream-says-hi").await;
+            }
+            let _ = seen_tx.send(seen);
+        }
+    });
+    let mut policy: serde_json::Value =
+        serde_json::from_str(&policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic"]))?;
+    policy["allow"] = serde_json::json!({"rules": [{"host": "127.0.0.1", "port": port}]});
+    let connect_dir = tempfile::tempdir()?;
+    let connect_sock = connect_dir.path().join("connect.sock");
+    let mut proxy = spawn_with(
+        &policy.to_string(),
+        &[],
+        files.dir.path(),
+        "llm.sock",
+        &[std::ffi::OsStr::new("--unix"), connect_sock.as_os_str()],
+    )?;
+    expect_ready(&mut proxy)?;
+
+    let mut client = UnixStream::connect(&connect_sock).await?;
+    client
+        .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
+        .await?;
+    client.write_all(CLIENT_HELLO).await?;
+    let seen = tokio::time::timeout(Duration::from_secs(10), seen_rx).await??;
+    assert_eq!(seen, CLIENT_HELLO, "the ClientHello reached the upstream unchanged");
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut reply)).await;
+    let text = String::from_utf8_lossy(&reply);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(head, body)| {
+            assert!(head.starts_with("HTTP/1.1 200"), "tunnel established: {head}");
+            body
+        })
+        .context("a CONNECT reply head")?;
+    assert_eq!(
+        body, "upstream-says-hi",
+        "only the upstream's bytes come back, no TLS record of the proxy's own"
+    );
+    assert!(!text.contains(TOKEN), "no credential on the CONNECT path");
+
+    signal(&proxy.child, Signal::TERM)?;
+    expect_clean_exit(&mut proxy)
+}
+
+/// The first bytes of a TLS 1.2 `ClientHello` record: what a guest's TLS client sends first through a tunnel.
+const CLIENT_HELLO: &[u8] = &[
+    0x16, 0x03, 0x01, 0x00, 0x2f, 0x01, 0x00, 0x00, 0x2b, 0x03, 0x03, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
+];
