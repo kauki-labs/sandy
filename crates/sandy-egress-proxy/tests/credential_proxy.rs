@@ -118,6 +118,14 @@ fn spawn_at(policy: &str, extra_env: &[(&str, &str)], log_dir: &Path, sock_name:
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
+    // The host's root store, which the upstream client loads: a host has one in /etc/ssl, the
+    // nix build sandbox has none, so the fake PKI's CA stands in for it.
+    if let Some(ca) = serde_json::from_str::<serde_json::Value>(policy)
+        .ok()
+        .and_then(|p| p["credentials"]["ca_path"].as_str().map(String::from))
+    {
+        command.env("SSL_CERT_FILE", ca);
+    }
     for (k, v) in extra_env {
         command.env(k, v);
     }
@@ -405,6 +413,36 @@ async fn a_stop_signal_should_release_every_held_lease(#[case] sig: Signal) -> R
     Ok(())
 }
 
+/// The nix build sandbox's condition: an env-cleared proxy on a host with no root store. The
+/// upstream client cannot be built, so the proxy exits without READY, releases what it minted,
+/// and says why.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_host_without_a_root_store_should_exit_without_ready_and_say_so() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = minting_broker(&pki)?;
+    let empty = files.dir.path().join("no-roots.pem");
+    std::fs::write(&empty, "")?;
+    let empty = empty.to_str().context("utf-8 path")?.to_owned();
+    let mut proxy = spawn(
+        &policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic"]),
+        &[("SSL_CERT_FILE", &empty)],
+        files.dir.path(),
+    )?;
+
+    assert_eq!(first_line(&mut proxy.child)?, "", "no READY");
+    assert_eq!(wait_exit(&mut proxy.child, Duration::from_secs(20))?.code(), Some(2));
+    let stderr = std::fs::read_to_string(&proxy.stderr_log)?;
+    assert!(
+        stderr.contains("root store"),
+        "the error names the missing root store: {stderr}"
+    );
+    let released = broker.recorded().iter().filter(|r| r.method == "DELETE").count();
+    assert_eq!(released, 1, "the minted lease is released");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_failed_release_should_log_no_lease_id() -> Result<()> {
     let pki = Pki::new()?;
@@ -472,7 +510,7 @@ async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
     // A parent that starts the proxy and is then killed without stopping it, as the backend's
     // SIGKILL leaves things.
     let mut parent = Command::new("/bin/sh");
-    parent.env_clear();
+    parent.env_clear().env("SSL_CERT_FILE", &files.ca);
     if let Some(path) = std::env::var_os("PATH") {
         parent.env("PATH", path);
     }

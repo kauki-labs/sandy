@@ -566,7 +566,20 @@ impl LlmProxy {
         let client = reqwest::Client::builder()
             .redirect(RedirectPolicy::none())
             .build()
-            .map_err(|e| LlmProxyError::UpstreamError(format!("building reqwest client: {e}")))?;
+            .map_err(|e| {
+                // reqwest's own text is only "builder error"; the cause is in the source chain.
+                // Upstreams are verified against the host's root store, which the proxy loads from
+                // the system paths or `SSL_CERT_FILE`; without one it cannot start.
+                let mut text =
+                    format!("building the upstream HTTPS client (needs a system root store or SSL_CERT_FILE): {e}");
+                let mut source = Error::source(&e);
+                while let Some(cause) = source {
+                    text.push_str(": ");
+                    text.push_str(&cause.to_string());
+                    source = cause.source();
+                }
+                LlmProxyError::UpstreamError(text)
+            })?;
 
         Ok(Self {
             routes: resolved,
