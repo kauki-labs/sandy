@@ -71,8 +71,33 @@ pub use sandy::BrokerConfig;
 pub fn proxy_credential_spec(
     profile: &sandy::IdentityProfile,
 ) -> Result<sandy_executor_proto::ProxyCredentialSpec, String> {
-    let _ = profile;
-    Err("not wired yet".to_owned())
+    let scope = profile.scope();
+    let repos: Vec<String> = scope.targets.iter().map(|target| target.0.clone()).collect();
+    let permissions: HashMap<String, String> = sandy::render_github_permissions(&scope.capabilities)
+        .into_iter()
+        .collect();
+    // The proxy's own check of the forge envelope, run here so a profile it would refuse never reaches a host.
+    let forge = sandy_egress_proxy::forge::ForgeConfig {
+        targets: repos.clone(),
+        git_upstream: None,
+        api_upstream: None,
+    };
+    let lease = sandy_egress_proxy::credential::CredentialScope {
+        repositories: Some(repos.iter().map(|repo| sandy::bare_repo(repo)).collect()),
+        permissions: Some(permissions.clone()),
+    };
+    sandy_egress_proxy::forge::ForgeScope::new(&forge, &lease).map_err(|e| {
+        format!(
+            "a profile with delivery = proxy needs targets the forge route serves, one GitHub owner's <owner>/<repo>: \
+             {e}"
+        )
+    })?;
+    Ok(sandy_executor_proto::ProxyCredentialSpec {
+        target: profile.credential().to_owned(),
+        repos,
+        permissions,
+        profile: profile.name().to_owned(),
+    })
 }
 
 /// A credential resolver backed by [`sandy::BrokerCredentialProvider`].
@@ -671,7 +696,7 @@ mod tests {
             "delivery": "proxy",
         }]})
         .to_string();
-        let profiles = sandy::IdentityProfiles::parse_unenforced(&text).context("profiles")?;
+        let profiles = sandy::IdentityProfiles::parse(&text).context("profiles")?;
         Ok(profiles.resolve("agent").context("agent")?.clone())
     }
 

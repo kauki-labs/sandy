@@ -242,14 +242,15 @@ async fn main() {
         }
     };
     // #973: an environment has no egress boundary, and the launch driver re-resolves its profile on every provision
-    // and resume. One whose profile gained an `egress_preset` since it was created would run unbounded.
+    // and resume. One whose profile gained an `egress_preset` since it was created would run unbounded, and one whose
+    // profile gained `delivery = proxy` (Block 7) would stage the token the proxy should hold.
     match sandyd::environment::count_preset_bound(&environments) {
         Ok(0) => {}
         Ok(count) => {
             tracing::error!(
                 count,
-                "environments name a profile with an egress_preset in SANDY_PROFILES, which environments do not \
-                 enforce; delete them or remove the preset; refusing to start"
+                "environments name a profile with an egress_preset or delivery = proxy in SANDY_PROFILES, which \
+                 environments do not enforce; delete them or change the profile; refusing to start"
             );
             std::process::exit(1);
         }

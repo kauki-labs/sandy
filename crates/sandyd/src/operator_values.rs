@@ -8,52 +8,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use sandy_egress_proxy::{LlmAuthHeader, LlmRouteConfig};
+use sandy_egress_proxy::LlmRouteConfig;
+/// The well-known LLM routes: one table, the egress proxy's own, so the key-file routes a profile without
+/// `delivery = proxy` keeps (REQ-8) cannot drift from what the proxy serves.
+pub use sandy_egress_proxy::{WELL_KNOWN_LLM_ROUTES, WellKnownLlmRoute};
 use zeroize::Zeroizing;
 
 /// The environment variable naming the operator secrets directory.
 pub const OPERATOR_SECRETS_DIR_ENV: &str = "SANDY_OPERATOR_SECRETS_DIR";
-
-/// A well-known LLM provider route mapping.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WellKnownLlmRoute {
-    /// The secret name in `SecretStore` (e.g. `ANTHROPIC_API_KEY`).
-    pub secret_name: &'static str,
-    /// The URL prefix inside the microVM (e.g. `/anthropic`).
-    pub prefix: &'static str,
-    /// The static upstream URL (e.g. `https://api.anthropic.com`).
-    pub upstream: &'static str,
-    /// The authentication header type expected by the upstream.
-    pub auth_header: LlmAuthHeader,
-}
-
-/// The well-known LLM routes supported by `sandyd`.
-pub const WELL_KNOWN_LLM_ROUTES: &[WellKnownLlmRoute] = &[
-    WellKnownLlmRoute {
-        secret_name: "ANTHROPIC_API_KEY",
-        prefix: "/anthropic",
-        upstream: "https://api.anthropic.com",
-        auth_header: LlmAuthHeader::XApiKey,
-    },
-    WellKnownLlmRoute {
-        secret_name: "OPENAI_API_KEY",
-        prefix: "/openai",
-        upstream: "https://api.openai.com",
-        auth_header: LlmAuthHeader::AuthorizationBearer,
-    },
-    WellKnownLlmRoute {
-        secret_name: "GEMINI_API_KEY",
-        prefix: "/gemini",
-        upstream: "https://generativelanguage.googleapis.com",
-        auth_header: LlmAuthHeader::XGoogApiKey,
-    },
-    WellKnownLlmRoute {
-        secret_name: "OPENROUTER_API_KEY",
-        prefix: "/openrouter",
-        upstream: "https://openrouter.ai",
-        auth_header: LlmAuthHeader::AuthorizationBearer,
-    },
-];
 
 /// Builds host-side LLM route configurations for `sandy-egress-proxy` from the operator `SecretStore`
 /// (or store directory), strictly verifying that no LLM secret is staged to the guest secrets share (INV-1).

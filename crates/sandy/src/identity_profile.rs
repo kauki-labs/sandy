@@ -158,19 +158,6 @@ impl IdentityProfiles {
     ///
     /// The first problem found, as an [`IdentityProfileError`].
     pub fn parse(text: &str) -> Result<Self, IdentityProfileError> {
-        let profiles = Self::parse_unenforced(text)?;
-        profiles.reject_unenforced_settings()?;
-        Ok(profiles)
-    }
-
-    /// Parse like [`Self::parse`] but accept `delivery = "proxy"`, which nothing enforces yet. For tests of the
-    /// parser; the daemon must use [`Self::parse`].
-    ///
-    /// # Errors
-    ///
-    /// The first problem found, as an [`IdentityProfileError`].
-    #[doc(hidden)]
-    pub fn parse_unenforced(text: &str) -> Result<Self, IdentityProfileError> {
         if text.len() > MAX_REGISTRY_BYTES {
             return Err(IdentityProfileError::Malformed(format!(
                 "the registry is too large (at most {MAX_REGISTRY_BYTES} bytes)"
@@ -207,21 +194,6 @@ impl IdentityProfiles {
             profiles.push(profile);
         }
         Ok(Self { profiles })
-    }
-
-    /// Refuse a profile that sets a field no code enforces yet, so the operator's setting cannot fail open
-    /// (`delivery = "proxy"` would still stage the raw token). `egress_preset` is enforced since sandy#973.
-    /// REMOVE this guard, and its call in [`Self::parse`], when sandy#954 (proxy delivery) lands.
-    fn reject_unenforced_settings(&self) -> Result<(), IdentityProfileError> {
-        for (index, profile) in self.profiles.iter().enumerate() {
-            if profile.delivery == Delivery::Proxy {
-                return Err(invalid(
-                    &format!("#{index}"),
-                    "delivery is not enforced yet; remove it or leave it \"staged\"",
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Check that every `egress_preset` a profile names exists in `presets`. The daemon runs it at start, so a profile
@@ -991,7 +963,7 @@ mod tests {
     #[test]
     fn a_profile_names_an_egress_preset_and_a_delivery() -> anyhow::Result<()> {
         let text = with_fields(&json!({"egress_preset": "forge", "delivery": "proxy"}));
-        let profiles = IdentityProfiles::parse_unenforced(&text).context("parse")?;
+        let profiles = IdentityProfiles::parse(&text).context("parse")?;
         let dev = profiles.resolve("dev").context("resolve dev")?;
         assert_eq!(dev.egress_preset(), Some("forge"));
         assert_eq!(dev.delivery(), Delivery::Proxy);
@@ -1050,13 +1022,12 @@ mod tests {
     fn a_profile_naming_an_unknown_preset_fails_the_check_without_naming_it() -> anyhow::Result<()> {
         let presets =
             EgressPresets::parse(r#"{"presets":[{"name":"forge","allow":["github.com:443"]}]}"#).context("presets")?;
-        let ok = IdentityProfiles::parse_unenforced(&with_fields(&json!({"egress_preset": "forge"}))).context("ok")?;
+        let ok = IdentityProfiles::parse(&with_fields(&json!({"egress_preset": "forge"}))).context("ok")?;
         ok.check_presets(&presets).context("known preset")?;
         let none = IdentityProfiles::parse(VALID).context("none")?;
         none.check_presets(&presets).context("no preset named")?;
 
-        let missing = IdentityProfiles::parse_unenforced(&with_fields(&json!({"egress_preset": "nowhere"})))
-            .context("missing")?;
+        let missing = IdentityProfiles::parse(&with_fields(&json!({"egress_preset": "nowhere"}))).context("missing")?;
         let err = missing.check_presets(&presets).err().context("must refuse")?;
         assert!(
             matches!(&err, IdentityProfileError::Invalid { at, .. } if at == "#0"),

@@ -299,6 +299,45 @@ fn apply_profile_egress(submit: &mut SubmitRequest, registry: &JobRegistry) -> O
     }
 }
 
+/// Resolve a `delivery = proxy` profile's lease for the host egress proxy (Block 7, INV-1). Runs after
+/// [`apply_profile_egress`], which checked the profile name. A run with such a profile gets an egress policy even when
+/// its profile names no preset (deny-all), so the proxy that holds the lease always runs, and it may not also name a
+/// `credential`, which would stage a token. `Ok(None)` for no profile or the default delivery: unchanged (INV-7).
+fn proxy_delivery(
+    submit: &mut SubmitRequest,
+    registry: &JobRegistry,
+) -> Result<Option<sandy_executor_proto::ProxyCredentialSpec>, String> {
+    let Some((profiles, _)) = registry.profiles() else {
+        return Ok(None);
+    };
+    let Some(profile) = submit.profile.as_deref().and_then(|name| profiles.resolve(name).ok()) else {
+        return Ok(None);
+    };
+    if profile.delivery() != sandy::Delivery::Proxy {
+        return Ok(None);
+    }
+    if submit.credential.is_some() {
+        return Err(
+            "the profile's delivery = proxy has the host egress proxy hold its credential; a Submit with it names no \
+             `credential`"
+                .to_owned(),
+        );
+    }
+    let spec = crate::credential::proxy_credential_spec(profile)?;
+    submit
+        .egress
+        .get_or_insert_with(|| sandy_control_proto::EgressPolicy { rules: Vec::new() });
+    Ok(Some(spec))
+}
+
+/// The refusal for a `delivery = proxy` profile run with no host to place on.
+fn proxy_placement_refusal() -> String {
+    "no registered host declares egress_proxy and broker_credential_mint with the required isolation class and sandbox \
+     kind; this Submit's profile has delivery = proxy, so the host egress proxy leases its credential with the host's \
+     runner certificate"
+        .to_owned()
+}
+
 /// `policy` as an [`sandy::AllowList`]. [`egress_policy_refusal`] has checked every port already.
 fn to_allow_list(policy: &sandy_control_proto::EgressPolicy) -> Result<sandy::AllowList, String> {
     let rules = policy
@@ -808,6 +847,16 @@ pub async fn handle(
                     result: Some(control_response::Result::Error(ControlError { message })),
                 });
             }
+            // Block 7: resolved before every check below reads `submit.egress`, which it may set.
+            let proxy_credentials = match proxy_delivery(&mut submit, registry) {
+                Ok(spec) => spec,
+                Err(message) => {
+                    return Ok(ControlResponse {
+                        request_id: request.request_id,
+                        result: Some(control_response::Result::Error(ControlError { message })),
+                    });
+                }
+            };
             // A1 (#483): a policy runs the guest behind the egress proxy, so only a VM job can honor it; a process job
             // shares the host network. Refused here, with no side effect, not after the row exists and the executor
             // refuses the dispatch (CodeRabbit on #818).
@@ -920,6 +969,19 @@ pub async fn handle(
             let (path_inputs, path_outputs, path_secrets) = to_dispatch_path_fields(&submit);
             let placeable = if forward_back_addr.is_none() {
                 false
+            } else if proxy_credentials.is_some() {
+                // The host's egress proxy leases with the host's runner certificate (Block 7).
+                host_registry
+                    .pick_host_broker_mint(
+                        required_isolation_class.into(),
+                        required_sandbox_kind.into(),
+                        other_path_needs,
+                        egress_policy,
+                        wants_digests,
+                        submit.acp,
+                        rooted,
+                    )
+                    .is_some()
             } else if credential_request.is_some() {
                 // If a host declares broker_credential_mint, it can mint directly without requiring
                 // shares_submitter_filesystem (INV-5). Otherwise fall back to legacy shares_submitter_filesystem path
@@ -965,6 +1027,8 @@ pub async fn handle(
                  — no remote placement is reachable at all, regardless of what hosts are registered; set it, then \
                  register a host-executor"
                     .to_owned()
+            } else if proxy_credentials.is_some() {
+                proxy_placement_refusal()
             } else if credential_request.is_some() {
                 credential_placement_refusal()
             } else if submit.acp {
@@ -1067,7 +1131,19 @@ pub async fn handle(
             // `send_dispatch` call happens after, once the job is durably
             // recorded.
             let dispatch_plan = forward_back_addr.and_then(|forward_back| {
-                let (candidate, is_broker_mint) = if credential_request.is_some() {
+                let (candidate, is_broker_mint) = if proxy_credentials.is_some() {
+                    // A broker-capable host, but nothing is minted on it: its egress proxy leases (Block 7).
+                    let cand = host_registry.pick_host_broker_mint(
+                        required_isolation_class.into(),
+                        required_sandbox_kind.into(),
+                        other_path_needs,
+                        egress_policy,
+                        wants_digests,
+                        submit.acp,
+                        rooted,
+                    )?;
+                    (cand, false)
+                } else if credential_request.is_some() {
                     if let Some(cand) = host_registry.pick_host_broker_mint(
                         required_isolation_class.into(),
                         required_sandbox_kind.into(),
@@ -1202,7 +1278,7 @@ pub async fn handle(
                             memory_socket: None,
                             memory_spec: None,
                             credential_spec,
-                            proxy_credentials: None,
+                            proxy_credentials: proxy_credentials.clone(),
                         };
                         Some((candidate.host_id, candidate.registration, dispatch, is_broker_mint))
                     }
@@ -1231,7 +1307,9 @@ pub async fn handle(
             // a minted link exactly this way) — never insert a `flake/v1` job
             // that would then sit `Pending` forever with no local fallback
             // and no distinct status a caller could ever notice.
-            let dispatch_plan_reason = if credential_request.is_some() {
+            let dispatch_plan_reason = if proxy_credentials.is_some() {
+                proxy_placement_refusal()
+            } else if credential_request.is_some() {
                 credential_placement_refusal()
             } else if submit.acp {
                 acp_placement_refusal()
@@ -4916,7 +4994,7 @@ mod tests {
     ]}"#;
 
     fn registry_with_proxy_profiles() -> anyhow::Result<Arc<JobRegistry>> {
-        let profiles = sandy::IdentityProfiles::parse_unenforced(PROXY_PROFILES).context("profiles")?;
+        let profiles = sandy::IdentityProfiles::parse(PROXY_PROFILES).context("profiles")?;
         let presets = sandy::EgressPresets::parse(FORGE_PRESET).context("presets")?;
         Ok(Arc::new(
             JobRegistry::new()
