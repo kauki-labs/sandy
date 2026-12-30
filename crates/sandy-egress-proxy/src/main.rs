@@ -417,6 +417,24 @@ async fn serve_listeners(
     Ok(())
 }
 
+/// How often a credentialed proxy checks that the process that launched it is still there.
+const PARENT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Resolves once the proxy's parent is gone: `getppid()` no longer names the process that
+/// launched it, because the parent exited and the proxy was reparented.
+///
+/// Polled rather than `PR_SET_PDEATHSIG`: that is Linux-only, and it fires when the spawning
+/// *thread* exits, which would release a live run's credentials. Polling works the same on macOS.
+async fn parent_gone(launcher: Option<rustix::process::Pid>) {
+    let mut ticks = tokio::time::interval(PARENT_POLL);
+    loop {
+        ticks.tick().await;
+        if rustix::process::getppid() != launcher {
+            return;
+        }
+    }
+}
+
 /// The pending stop: [`stop_signal`] over handlers installed before the fetch.
 type StopSignal = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -450,6 +468,7 @@ async fn serve(
     policy: Policy,
     llm_proxy: Option<Arc<LlmProxy>>,
     credentials: Option<(Arc<CredentialSource<BrokerClient>>, StopSignal)>,
+    launcher: Option<rustix::process::Pid>,
 ) -> Result<(), String> {
     let bound_connect = match &config.connect_listen {
         Some(listen) => Some(BoundListener::bind(listen)?),
@@ -477,6 +496,8 @@ async fn serve(
 
     let outcome = tokio::select! {
         () = &mut stop => Ok(()),
+        // An orphan (the backend's SIGKILL took the parent, or it died): release and exit.
+        () = parent_gone(launcher) => Err("parent process exited; credentials released".to_string()),
         // Revocation can no longer be seen once the timer stops: fail closed.
         joined = &mut refresh => Err(match joined {
             Ok(()) => "credential refresh stopped".to_string(),
@@ -494,6 +515,8 @@ async fn serve(
 /// Parse, fetch credentials, build the LLM proxy and serve. Credentials are released on every
 /// path out of here once fetched.
 async fn run() -> Result<(), String> {
+    // Read first, so a parent that dies during start-up is still noticed.
+    let launcher = rustix::process::getppid();
     let config = parse_args(std::env::args().skip(1))?;
     let ParsedPolicy {
         policy,
@@ -528,7 +551,7 @@ async fn run() -> Result<(), String> {
             None
         };
         let credentialed = source.clone().zip(stop);
-        serve(config, policy, llm_proxy, credentialed).await
+        serve(config, policy, llm_proxy, credentialed, launcher).await
     }
     .await;
 
