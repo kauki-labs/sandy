@@ -208,6 +208,31 @@ pub(crate) fn validate_profile_name(profile: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How many environments not yet `Deleted` name a profile bound by an `egress_preset` (#973). An environment runs
+/// behind no egress boundary, and the launch driver re-resolves the profile on every provision and resume, so the
+/// daemon refuses to start while any exists: profiles are read once at start, so this is the only way a live
+/// environment's profile gains a preset. A row whose spec does not decode, or whose profile is gone, is left to the
+/// driver, which fails it.
+///
+/// # Errors
+/// [`EnvironmentStoreError`] if the store cannot be read.
+pub fn count_preset_bound(store: &EnvironmentStore) -> Result<usize, EnvironmentStoreError> {
+    let Some(profiles) = store.profiles() else {
+        return Ok(0);
+    };
+    Ok(store
+        .list()?
+        .iter()
+        .filter(|row| row.state != EnvironmentState::Deleted)
+        .filter_map(|row| EnvironmentSpec::decode(row.spec.as_slice()).ok())
+        .filter(|spec| {
+            profiles
+                .resolve(&spec.profile)
+                .is_ok_and(|profile| profile.egress_preset().is_some())
+        })
+        .count())
+}
+
 fn validate_spec(spec: &EnvironmentSpec) -> Result<(), String> {
     validate_profile_name(&spec.profile)?;
     if !spec.size.is_empty() && !token_ok(&spec.size, MAX_SIZE) {
@@ -1207,6 +1232,31 @@ mod tests {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         assert!(row.is_none(), "a refused create must write no row");
+        Ok(())
+    }
+
+    /// #973: an environment created before its profile gained a preset is counted, so the daemon refuses to start
+    /// instead of reprovisioning it with open egress. A deleted one is not counted.
+    #[test]
+    fn a_live_environment_whose_profile_gained_a_preset_is_counted() -> Result<()> {
+        let text = r#"{"profiles":[
+            {"name":"harness","credential":"c","targets":["o/r"],"capabilities":["read_code"],"egress_preset":"forge"},
+            {"name":"other","credential":"c","targets":["o/r"],"capabilities":["read_code"]}
+        ]}"#;
+        let profiles = sandy::IdentityProfiles::parse(text).context("profiles")?;
+        let s = EnvironmentStore::open_in_memory()?.with_profiles(Arc::new(profiles));
+        assert_eq!(count_preset_bound(&s)?, 0);
+        let bound = ephemeral().encode_to_vec();
+        let free = EnvironmentSpec {
+            profile: "other".to_owned(),
+            ..ephemeral()
+        }
+        .encode_to_vec();
+        s.create_for("k1", "env-1", &bound, SPEC_ENCODING, true)?;
+        s.create_for("k2", "env-2", &free, SPEC_ENCODING, true)?;
+        assert_eq!(count_preset_bound(&s)?, 1);
+        s.delete("env-1")?;
+        assert_eq!(count_preset_bound(&s)?, 0);
         Ok(())
     }
 

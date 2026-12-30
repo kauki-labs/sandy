@@ -267,9 +267,15 @@ fn apply_profile_egress(submit: &mut SubmitRequest, registry: &JobRegistry) -> O
     let Ok(profile) = profiles.resolve(name) else {
         return Some("the profile is not in the registry".to_owned());
     };
-    // The rules must be well formed before they are compared with the preset: the same check the free-form path runs.
-    if let Some(message) = egress_policy_refusal(submit) {
-        return Some(message);
+    // The rules must be well formed before they are compared with the preset: the same check the free-form path runs,
+    // with a fixed text, since its own message repeats the host.
+    if egress_policy_refusal(submit).is_some() {
+        return Some(format!(
+            "egress has a malformed rule for a profile run: at most {} rules, each a host of at most {} bytes and a \
+             TCP port in 1..=65535",
+            sandy_api::egress::MAX_EGRESS_RULES,
+            sandy_api::egress::MAX_EGRESS_HOST_LEN
+        ));
     }
     let requested = match submit.egress.as_ref().map(to_allow_list).transpose() {
         Ok(requested) => requested,
@@ -4738,9 +4744,17 @@ mod tests {
     }
 
     async fn run_profile_submit(registry: Arc<JobRegistry>, request: ControlRequest) -> anyhow::Result<ProfileRun> {
+        run_profile_submit_on(registry, request, egress_host(true)).await
+    }
+
+    async fn run_profile_submit_on(
+        registry: Arc<JobRegistry>,
+        request: ControlRequest,
+        capabilities: sandy_executor_proto::Capabilities,
+    ) -> anyhow::Result<ProfileRun> {
         let peer_ip: std::net::IpAddr = "100.64.0.7".parse().context("peer ip literal")?;
         let (store, host_registry) = (new_store(), new_host_registry());
-        let mut dispatch_rx = register_test_host(&host_registry, "host", peer_ip, egress_host(true));
+        let mut dispatch_rx = register_test_host(&host_registry, "host", peer_ip, capabilities);
         let forward_back: std::net::SocketAddr = "100.64.0.1:9000".parse().context("forward_back literal")?;
         let response = handle(
             &store,
@@ -4837,7 +4851,39 @@ mod tests {
             submit.manifest = b"m".to_vec();
         }
         let run = run_profile_submit(registry_with_presets()?, request).await?;
-        assert_profile_refused("process job", &run, "egress", &[])
+        assert_profile_refused("process job", &run, "Vm", &[])
+    }
+
+    /// #973: a preset run needs a host that enforces egress, like any policy: with none, it is refused, never run
+    /// unfiltered.
+    #[tokio::test]
+    async fn a_preset_profile_with_no_egress_proxy_host_is_refused() -> anyhow::Result<()> {
+        let request = submit_req_with_profile(Some("harness"), None);
+        let run = run_profile_submit_on(registry_with_presets()?, request, egress_host(false)).await?;
+        assert_profile_refused("no egress_proxy host", &run, "egress_proxy", &[])
+    }
+
+    /// #973: an empty request narrows the preset to deny-all, which stays a policy, not "no policy".
+    #[tokio::test]
+    async fn a_profile_run_with_an_empty_allow_list_denies_all() -> anyhow::Result<()> {
+        let run = run_profile_submit(
+            registry_with_presets()?,
+            submit_req_with_profile(Some("harness"), Some(&[])),
+        )
+        .await?;
+        assert_eq!(dispatched_rules(&run)?, Some(Vec::new()));
+        Ok(())
+    }
+
+    /// #973: a malformed rule on a profile run is refused with no row, and the reply holds no host.
+    #[tokio::test]
+    async fn a_malformed_rule_on_a_profile_run_is_refused_without_echoing_the_host() -> anyhow::Result<()> {
+        for rule in [("evil.example", 0), ("evil.example", 70_000)] {
+            let request = submit_req_with_profile(Some("harness"), Some(&[rule]));
+            let run = run_profile_submit(registry_with_presets()?, request).await?;
+            assert_profile_refused("malformed", &run, "egress", &["evil.example"])?;
+        }
+        Ok(())
     }
 
     /// D8: a job with no profile keeps its free-form allow-list, even on a daemon with presets.

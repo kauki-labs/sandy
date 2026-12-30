@@ -112,7 +112,25 @@ fn a_valid_registry_naming_every_profile_preset_starts_the_daemon() -> Result<()
     let (dir, profiles) = setup()?;
     let presets = dir.path().join("presets.json");
     write_private(&presets, &presets_text(PRESET), 0o600)?;
-    let mut child = spawn(dir.path(), &profiles, Some(&presets))?;
+    assert_starts(dir.path(), &profiles, Some(&presets))
+}
+
+/// INV-7: a daemon whose profiles name no preset needs no preset registry.
+#[test]
+fn profiles_without_presets_start_with_no_registry_set() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let profiles = dir.path().join("profiles.json");
+    write_private(
+        &profiles,
+        r#"{"profiles":[{"name":"harness","credential":"c","targets":["o/r"],"capabilities":["read_code"]}]}"#,
+        0o600,
+    )?;
+    assert_starts(dir.path(), &profiles, None)
+}
+
+/// sandyd logs that it listens within the bound and is still running.
+fn assert_starts(dir: &Path, profiles: &Path, presets: Option<&Path>) -> Result<()> {
+    let mut child = spawn(dir, profiles, presets)?;
     let stdout = child.stdout.take().context("stdout")?;
     let (tx, rx) = mpsc::channel();
     // A reader thread: a line that never comes fails on the timeout instead of hanging the run.

@@ -241,6 +241,23 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // #973: an environment has no egress boundary, and the launch driver re-resolves its profile on every provision
+    // and resume. One whose profile gained an `egress_preset` since it was created would run unbounded.
+    match sandyd::environment::count_preset_bound(&environments) {
+        Ok(0) => {}
+        Ok(count) => {
+            tracing::error!(
+                count,
+                "environments name a profile with an egress_preset in SANDY_PROFILES, which environments do not \
+                 enforce; delete them or remove the preset; refusing to start"
+            );
+            std::process::exit(1);
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "could not read the environment store; refusing to start");
+            std::process::exit(1);
+        }
+    }
 
     // `var(..).ok()` would read a non-UTF-8 value as unset and silently take the default.
     let retention_setting = |name: &str| match std::env::var(name) {

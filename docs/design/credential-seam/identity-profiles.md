@@ -37,6 +37,14 @@ does not repeat the name. A change to the file takes effect at the next restart.
 - `targets`, `capabilities`: the `Scope` of the minted credential. The repository allow-list is `targets`.
 - `service_secrets`: the secret names exported to the service process. The default is the empty list.
   The service reads only these names (#632). The secret directory stays root-only (`0700`).
+- `egress_preset` (optional, #973): the name of a preset in the `SANDY_EGRESS_PRESETS` registry
+  (`{"presets":[{"name","allow":["host:port",...]}]}`, same file rules as `SANDY_PROFILES`). sandyd refuses to start
+  when a profile names a preset the registry does not hold, or when the variable is unset and a profile names one. A
+  job Submit with `profile` set runs behind that preset; its `egress` may only narrow it, and a rule outside it refuses
+  the Submit before any row. A Submit with no `profile` keeps its free-form `egress`. Environments enforce no egress
+  yet: a create naming such a profile is refused, and sandyd refuses to start while a live environment's profile names
+  one.
+- `delivery` (optional): `staged` (the default). `proxy` is refused until #954 lands.
 
 ## Specification
 
