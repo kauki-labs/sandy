@@ -384,6 +384,70 @@ async fn a_stop_signal_should_release_every_held_lease(#[case] sig: Signal) -> R
     Ok(())
 }
 
+#[tokio::test]
+async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = minting_broker(&pki)?;
+    let dir = tempfile::tempdir()?;
+    let policy_file = dir.path().join("policy.json");
+    std::fs::write(
+        &policy_file,
+        policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic"]),
+    )?;
+    let out = dir.path().join("proxy.out");
+    let sock = dir.path().join("llm.sock");
+
+    // A parent that starts the proxy and is then killed without stopping it, as the backend's
+    // SIGKILL leaves things.
+    let mut parent = Command::new("/bin/sh");
+    parent.env_clear();
+    if let Some(path) = std::env::var_os("PATH") {
+        parent.env("PATH", path);
+    }
+    let mut parent = parent
+        .arg("-c")
+        .arg(r#""$0" --llm-unix "$1" --allow-insecure-test < "$2" > "$3" 2>/dev/null & echo $!; wait"#)
+        .arg(env!("CARGO_BIN_EXE_sandy-egress-proxy"))
+        .arg(&sock)
+        .arg(&policy_file)
+        .arg(&out)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let pid: i32 = first_line(&mut parent)?.trim().parse().context("proxy pid")?;
+    let proxy = Pid::from_raw(pid).context("proxy pid is positive")?;
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !std::fs::read_to_string(&out).unwrap_or_default().contains("READY") {
+        anyhow::ensure!(Instant::now() < deadline, "proxy never wrote READY");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    parent.kill()?;
+    parent.wait()?;
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let released = broker.recorded().iter().any(|r| r.method == "DELETE");
+        let gone = rustix::process::test_kill_process(proxy).is_err();
+        if released && gone {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = kill_process(proxy, Signal::KILL);
+            anyhow::bail!("orphan: released={released} exited={gone}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let released: Vec<String> = broker
+        .recorded()
+        .into_iter()
+        .filter(|r| r.method == "DELETE")
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(released, vec!["/v1/leases/lease-1"]);
+    Ok(())
+}
+
 /// Argv and environment of a running process.
 fn process_surface(child: &Child) -> Result<Vec<u8>> {
     #[cfg(target_os = "linux")]
@@ -494,6 +558,9 @@ async fn no_token_or_key_bytes_should_reach_env_argv_logs_or_the_run_directory()
     std::fs::File::open(&proxy.stderr_log)?.read_to_end(&mut log)?;
     assert!(!log.is_empty(), "trace logging produced output to scan");
     assert!(!leaks(&log, &needles), "secret in the proxy log");
+    // Telemetry rule: logs name the route prefix, never a lease id.
+    assert!(!contains(&log, b"lease-1"), "lease id in the proxy log");
+    assert!(contains(&log, b"/openai"), "the log names the route prefix");
     for (path, bytes) in run_files.iter().chain(tree_bytes(proxy.run_dir.path())?.iter()) {
         assert!(
             !leaks(bytes, &needles),

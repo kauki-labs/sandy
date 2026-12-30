@@ -50,6 +50,12 @@ pub const REMINT_BELOW: Duration = Duration::from_secs(600);
 /// cannot stretch a credential past what was asked for.
 pub const LEASE_TTL: Duration = Duration::from_secs(3600);
 
+/// Longest a run holds credentials: past it every lease is released and the proxy exits.
+///
+/// Bounds the lease chain of a proxy whose stop never arrives (an orphan the backend killed the
+/// parent of without a stop signal), so it cannot re-mint for ever.
+pub const MAX_RUN: Duration = Duration::from_secs(12 * 3600);
+
 /// Wall-clock deadline for one broker call.
 ///
 /// Keeps a hung broker from stalling start-up, a refresh, or the release on shutdown.
@@ -508,10 +514,10 @@ where
 
     /// One refresh step: revalidate each held lease, drop refused and expired ones, and replace a
     /// lease with under [`REMINT_BELOW`] left.
-    pub async fn refresh(&self) {
+    pub async fn refresh(&self) -> RefreshOutcome {
         let released = self.gate.lock().await;
         if *released {
-            return;
+            return RefreshOutcome::Continue;
         }
         for (prefix, lease_id, deadline) in self.set.snapshot() {
             if deadline.remaining(self.set.clock.as_ref()).is_zero() {
@@ -542,6 +548,7 @@ where
             }
             self.remint_if_due(&prefix, &lease_id).await;
         }
+        RefreshOutcome::Continue
     }
 
     /// Mint a superseding lease for `prefix` when its lease has under [`REMINT_BELOW`] left.
@@ -612,6 +619,15 @@ where
             self.release_one(&prefix, &h.lease_id).await;
         }
     }
+}
+
+/// What a refresh step leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// Keep refreshing.
+    Continue,
+    /// The run reached [`MAX_RUN`]: every lease is released and nothing more is minted.
+    RunCeiling,
 }
 
 /// Call [`CredentialSource::refresh`] every [`REFRESH_INTERVAL`], starting one interval from now.
@@ -1279,6 +1295,106 @@ mod fake_broker {
 
         source.release_all().await;
         assert_eq!(broker.releases(), vec!["lease-2".to_string()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_superseding_mint_should_release_the_old_lease() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let c = Arc::clone(&clock);
+        let broker = FakeBroker::with_mint(
+            &clock,
+            Box::new(move |_, n| match n {
+                1 => Ok(Lease {
+                    lease_id: "lease-1".into(),
+                    token: Zeroizing::new("tok-1".into()),
+                    expires_at: c.at(Duration::from_secs(500)),
+                }),
+                _ => Err(BrokerError::Status { status: 403 }),
+            }),
+        );
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        source.refresh().await;
+        source.release_all().await;
+        assert_eq!(broker.releases(), vec!["lease-1".to_string()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_expired_route_should_be_minted_again_once_the_broker_recovers() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let c = Arc::clone(&clock);
+        let broker = FakeBroker::with_mint(
+            &clock,
+            Box::new(move |_, n| match n {
+                2 => Err(BrokerError::Status { status: 500 }),
+                _ => Ok(Lease {
+                    lease_id: format!("lease-{n}"),
+                    token: Zeroizing::new(format!("tok-{n}")),
+                    expires_at: c.at(Duration::from_secs(900)),
+                }),
+            }),
+        );
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        // The broker is down: revalidations fail, and so does the re-mint at 300 s left.
+        for _ in 0..2 {
+            clock.advance(REFRESH_INTERVAL);
+            broker.answer(Err(BrokerError::Status { status: 500 }));
+            source.refresh().await;
+        }
+        assert_eq!(broker.mints(), 2);
+        clock.advance(REFRESH_INTERVAL);
+        assert_eq!(token(&source, "/anthropic"), None, "expired");
+
+        // Healthy again: the next tick mints a fresh lease (no supersedes: the old one ended).
+        source.refresh().await;
+        assert_eq!(token(&source, "/anthropic").as_deref(), Some("tok-3"));
+        assert_eq!(
+            broker.calls().last(),
+            Some(&Call::Mint {
+                target: "anthropic-key".into(),
+                supersedes: None
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_run_ceiling_should_end_every_credential_and_release_it() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = FakeBroker::minting(&clock, LEASE_TTL);
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        let mut elapsed = Duration::ZERO;
+        while elapsed + REFRESH_INTERVAL < MAX_RUN {
+            clock.advance(REFRESH_INTERVAL);
+            elapsed += REFRESH_INTERVAL;
+            assert_eq!(source.refresh().await, RefreshOutcome::Continue);
+        }
+        assert!(token(&source, "/anthropic").is_some(), "healthy until the ceiling");
+
+        clock.advance(MAX_RUN - elapsed);
+        assert_eq!(token(&source, "/anthropic"), None, "no credential past the ceiling");
+        assert_eq!(source.refresh().await, RefreshOutcome::RunCeiling);
+        assert_eq!(broker.releases().len(), 1, "the live lease is released");
+        let calls = broker.calls().len();
+        assert_eq!(source.refresh().await, RefreshOutcome::RunCeiling);
+        assert_eq!(broker.calls().len(), calls, "nothing minted after the ceiling");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_refresh_should_return_at_the_run_ceiling() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = FakeBroker::minting(&clock, LEASE_TTL);
+        let source = Arc::new(fetched(&broker, &clock, &one_route()).await?);
+        clock.advance(MAX_RUN);
+        let task = tokio::spawn(run_refresh(Arc::clone(&source)));
+
+        tokio::time::sleep(REFRESH_INTERVAL + Duration::from_secs(1)).await;
+        assert!(task.is_finished(), "the timer stops at the ceiling");
         Ok(())
     }
 
