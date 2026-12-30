@@ -1315,6 +1315,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
                 cred_capabilities: cred_capability,
                 egress: submit_egress,
                 acp,
+                profile: None,
             })
         }
         DaemonOp::Cancel { job_id } => {

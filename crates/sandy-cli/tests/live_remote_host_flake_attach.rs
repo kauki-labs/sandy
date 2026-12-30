@@ -182,6 +182,7 @@ async fn submit_flake(
             cred_capabilities: Vec::new(),
             egress: None,
             acp: false,
+            profile: None,
         }),
     )
     .await

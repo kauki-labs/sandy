@@ -1859,6 +1859,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         )
     }
@@ -1948,6 +1949,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         )
     }
@@ -3359,6 +3361,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         );
 
@@ -3414,6 +3417,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         );
 
@@ -3465,6 +3469,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         );
 
@@ -3578,6 +3583,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         )
     }
@@ -3923,6 +3929,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         );
         let (dispatch, job, _registry) = place_and_read(request, capabilities, peer_ip).await?;
@@ -4629,6 +4636,186 @@ mod tests {
         Ok(())
     }
 
+    /// Profiles for the preset tests (#973): `harness` is bound by the `forge` preset, `plain` names none.
+    const PRESET_PROFILES: &str = r#"{"profiles":[
+        {"name":"harness","credential":"c","targets":["o/r"],"capabilities":["read_code"],"egress_preset":"forge"},
+        {"name":"plain","credential":"c","targets":["o/r"],"capabilities":["read_code"]}
+    ]}"#;
+    const FORGE_PRESET: &str = r#"{"presets":[{"name":"forge","allow":["github.com:443","api.github.com:443"]}]}"#;
+
+    fn registry_with_presets() -> anyhow::Result<Arc<JobRegistry>> {
+        let profiles = sandy::IdentityProfiles::parse(PRESET_PROFILES).context("profiles")?;
+        let presets = sandy::EgressPresets::parse(FORGE_PRESET).context("presets")?;
+        Ok(Arc::new(
+            JobRegistry::new()
+                .context("registry")?
+                .with_profiles(Arc::new(profiles), Arc::new(presets)),
+        ))
+    }
+
+    /// A flake/v1 Submit naming `profile` (or none) and `egress` (see [`submit_req_with_egress`]).
+    fn submit_req_with_profile(profile: Option<&str>, egress: Option<&[(&str, u32)]>) -> ControlRequest {
+        let mut request = submit_req_with_egress(1, egress);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.profile = profile.map(str::to_owned);
+        }
+        request
+    }
+
+    /// The outcome of one Submit on an `egress_proxy` host: the reply, the `Dispatch` if one reached the host, and the
+    /// store, to count rows.
+    struct ProfileRun {
+        response: ControlResponse,
+        dispatch: Option<Dispatch>,
+        store: Arc<JobStore>,
+    }
+
+    async fn run_profile_submit(registry: Arc<JobRegistry>, request: ControlRequest) -> anyhow::Result<ProfileRun> {
+        let peer_ip: std::net::IpAddr = "100.64.0.7".parse().context("peer ip literal")?;
+        let (store, host_registry) = (new_store(), new_host_registry());
+        let mut dispatch_rx = register_test_host(&host_registry, "host", peer_ip, egress_host(true));
+        let forward_back: std::net::SocketAddr = "100.64.0.1:9000".parse().context("forward_back literal")?;
+        let response = handle(
+            &store,
+            &registry,
+            &host_registry,
+            Some(forward_back),
+            test_session(),
+            request,
+        )
+        .await?;
+        let dispatch = if matches!(response.result, Some(control_response::Result::Submit(_))) {
+            Some(
+                tokio::time::timeout(std::time::Duration::from_secs(5), dispatch_rx.recv())
+                    .await
+                    .context("timed out waiting for the dispatch")?
+                    .context("the host's dispatch channel closed")?,
+            )
+        } else {
+            dispatch_rx.try_recv().ok()
+        };
+        Ok(ProfileRun {
+            response,
+            dispatch,
+            store,
+        })
+    }
+
+    fn dispatched_rules(run: &ProfileRun) -> anyhow::Result<Option<Vec<(String, u32)>>> {
+        let dispatch = run
+            .dispatch
+            .as_ref()
+            .with_context(|| format!("expected a dispatch, got {:?}", run.response.result))?;
+        Ok(dispatch
+            .egress
+            .as_ref()
+            .map(|policy| policy.rules.iter().map(|r| (r.host.clone(), r.port)).collect()))
+    }
+
+    fn rules(list: &[(&str, u32)]) -> Option<Vec<(String, u32)>> {
+        Some(list.iter().map(|(h, p)| ((*h).to_owned(), *p)).collect())
+    }
+
+    /// A refusal whose text holds `needle` and none of `never`, with no dispatch and no store row.
+    fn assert_profile_refused(what: &str, run: &ProfileRun, needle: &str, never: &[&str]) -> anyhow::Result<()> {
+        match &run.response.result {
+            Some(control_response::Result::Error(e)) => {
+                assert!(e.message.contains(needle), "{what}: must name {needle}: {}", e.message);
+                for value in never {
+                    assert!(!e.message.contains(value), "{what}: echoed {value}: {}", e.message);
+                }
+            }
+            other => anyhow::bail!("{what}: expected a refusal, got {other:?}"),
+        }
+        assert!(run.dispatch.is_none(), "{what}: nothing was dispatched");
+        assert!(run.store.list()?.is_empty(), "{what}: a refused Submit leaves no row");
+        Ok(())
+    }
+
+    /// #973: a profile run with no request allow-list runs behind its preset.
+    #[tokio::test]
+    async fn a_profile_run_with_no_allow_list_gets_its_preset() -> anyhow::Result<()> {
+        let run = run_profile_submit(registry_with_presets()?, submit_req_with_profile(Some("harness"), None)).await?;
+        assert_eq!(
+            dispatched_rules(&run)?,
+            rules(&[("github.com", 443), ("api.github.com", 443)])
+        );
+        Ok(())
+    }
+
+    /// #973: a request naming a subset of the preset narrows it.
+    #[tokio::test]
+    async fn a_profile_run_naming_a_subset_narrows_the_preset() -> anyhow::Result<()> {
+        let request = submit_req_with_profile(Some("harness"), Some(&[("API.github.com", 443)]));
+        let run = run_profile_submit(registry_with_presets()?, request).await?;
+        assert_eq!(dispatched_rules(&run)?, rules(&[("api.github.com", 443)]));
+        Ok(())
+    }
+
+    /// #973: a host outside the preset refuses the Submit before any row, and the reply holds no host.
+    #[tokio::test]
+    async fn a_profile_run_naming_a_host_outside_the_preset_is_refused_with_no_row() -> anyhow::Result<()> {
+        let request = submit_req_with_profile(Some("harness"), Some(&[("github.com", 443), ("evil.example", 443)]));
+        let run = run_profile_submit(registry_with_presets()?, request).await?;
+        assert_profile_refused("outside", &run, "egress_preset", &["evil.example"])
+    }
+
+    /// #973: a preset run is an egress job even with no `egress` field, so a process manifest is refused, never run
+    /// on the host network unfiltered.
+    #[tokio::test]
+    async fn a_preset_profile_on_a_process_job_is_refused() -> anyhow::Result<()> {
+        let mut request = submit_req_with_profile(Some("harness"), None);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.manifest_encoding = "argv/v1".to_owned();
+            submit.manifest = b"m".to_vec();
+        }
+        let run = run_profile_submit(registry_with_presets()?, request).await?;
+        assert_profile_refused("process job", &run, "egress", &[])
+    }
+
+    /// D8: a job with no profile keeps its free-form allow-list, even on a daemon with presets.
+    #[tokio::test]
+    async fn a_profile_less_job_keeps_its_free_form_allow_list() -> anyhow::Result<()> {
+        let request = submit_req_with_profile(None, Some(&[("evil.example", 443)]));
+        let run = run_profile_submit(registry_with_presets()?, request).await?;
+        assert_eq!(dispatched_rules(&run)?, rules(&[("evil.example", 443)]));
+        let run = run_profile_submit(registry_with_presets()?, submit_req_with_profile(None, None)).await?;
+        assert_eq!(dispatched_rules(&run)?, None);
+        Ok(())
+    }
+
+    /// A profile with no preset keeps the free-form allow-list too (INV-7).
+    #[tokio::test]
+    async fn a_profile_without_a_preset_keeps_its_free_form_allow_list() -> anyhow::Result<()> {
+        let request = submit_req_with_profile(Some("plain"), Some(&[("evil.example", 443)]));
+        let run = run_profile_submit(registry_with_presets()?, request).await?;
+        assert_eq!(dispatched_rules(&run)?, rules(&[("evil.example", 443)]));
+        Ok(())
+    }
+
+    /// #973: an unknown, credential-shaped or empty profile is refused with no row, and the name is never echoed.
+    #[tokio::test]
+    async fn a_bad_profile_name_is_refused_with_no_row_and_never_echoed() -> anyhow::Result<()> {
+        for name in [
+            "no-such-profile",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "",
+            "has space",
+        ] {
+            let run = run_profile_submit(registry_with_presets()?, submit_req_with_profile(Some(name), None)).await?;
+            let never: &[&str] = if name.is_empty() { &[] } else { &[name] };
+            assert_profile_refused(name, &run, "profile", never)?;
+        }
+        Ok(())
+    }
+
+    /// #973: a daemon with no profile registry refuses a Submit naming a profile, naming the setting.
+    #[tokio::test]
+    async fn a_profile_on_a_daemon_without_profiles_is_refused() -> anyhow::Result<()> {
+        let run = run_profile_submit(new_registry(), submit_req_with_profile(Some("harness"), None)).await?;
+        assert_profile_refused("no registry", &run, "SANDY_PROFILES", &["harness"])
+    }
+
     /// A DNS name of exactly `len` bytes whose labels the proxy accepts: three 63-byte labels and a last one that makes
     /// up the rest (only `len` of 253 is used, so the last label is 61 bytes).
     fn valid_host_of_len(len: usize) -> String {
@@ -5186,6 +5373,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         )
     }
@@ -5518,6 +5706,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         )
     }
@@ -5539,6 +5728,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         )
     }
@@ -5560,6 +5750,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         )
     }
@@ -5777,6 +5968,7 @@ mod tests {
                 cred_capabilities: Vec::new(),
                 egress: None,
                 acp: false,
+                profile: None,
             }),
         )
     }

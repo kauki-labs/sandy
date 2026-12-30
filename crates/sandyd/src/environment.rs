@@ -1177,6 +1177,25 @@ mod tests {
         Ok(())
     }
 
+    /// #973: an environment applies no egress boundary, so a profile bound by a preset is refused rather than run with
+    /// open egress. The reply names the field, not the preset.
+    #[tokio::test]
+    async fn a_profile_with_an_egress_preset_is_refused_for_an_environment() -> Result<()> {
+        let text = r#"{"profiles":[{"name":"harness","credential":"c","targets":["o/r"],"capabilities":["read_code"],"egress_preset":"forge-secret"}]}"#;
+        let profiles = sandy::IdentityProfiles::parse(text).context("profiles")?;
+        let s = Arc::new(EnvironmentStore::open_in_memory()?.with_profiles(Arc::new(profiles)));
+        let message = refusal_message(&s, create_op("k", "harness")).await?;
+        assert!(
+            message.contains("egress_preset") && !message.contains("forge-secret"),
+            "{message}"
+        );
+        let row = blocking(&s, |s| s.get_by_request_id("k"))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(row.is_none(), "a refused create must write no row");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn without_a_registry_every_create_is_refused_naming_the_setting() -> Result<()> {
         let s = Arc::new(EnvironmentStore::open_in_memory()?);

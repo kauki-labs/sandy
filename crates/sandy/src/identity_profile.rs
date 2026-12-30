@@ -163,8 +163,8 @@ impl IdentityProfiles {
         Ok(profiles)
     }
 
-    /// Parse like [`Self::parse`] but accept `delivery = "proxy"` and `egress_preset`, which nothing enforces yet.
-    /// For tests of the parser, the preset registry and `effective_allow`; the daemon must use [`Self::parse`].
+    /// Parse like [`Self::parse`] but accept `delivery = "proxy"`, which nothing enforces yet. For tests of the
+    /// parser; the daemon must use [`Self::parse`].
     ///
     /// # Errors
     ///
@@ -210,20 +210,15 @@ impl IdentityProfiles {
     }
 
     /// Refuse a profile that sets a field no code enforces yet, so the operator's setting cannot fail open
-    /// (`delivery = "proxy"` would still stage the raw token, a preset would not narrow egress).
-    /// REMOVE this guard, and its call in [`Self::parse`], when sandy#973 (preset wiring) and sandy#954
-    /// (proxy delivery) land.
+    /// (`delivery = "proxy"` would still stage the raw token). `egress_preset` is enforced since sandy#973.
+    /// REMOVE this guard, and its call in [`Self::parse`], when sandy#954 (proxy delivery) lands.
     fn reject_unenforced_settings(&self) -> Result<(), IdentityProfileError> {
         for (index, profile) in self.profiles.iter().enumerate() {
-            let at = format!("#{index}");
             if profile.delivery == Delivery::Proxy {
                 return Err(invalid(
-                    &at,
+                    &format!("#{index}"),
                     "delivery is not enforced yet; remove it or leave it \"staged\"",
                 ));
-            }
-            if profile.egress_preset.is_some() {
-                return Err(invalid(&at, "egress_preset is not enforced yet; remove it"));
             }
         }
         Ok(())
@@ -1042,18 +1037,10 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_setting_an_egress_preset_is_refused_until_it_is_enforced() -> anyhow::Result<()> {
-        let err = refused(&with_fields(&json!({"egress_preset": "forge"})))?;
-        assert!(
-            matches!(&err, IdentityProfileError::Invalid { at, .. } if at == "#0"),
-            "{err}"
-        );
-        let text = err.to_string();
-        assert!(
-            text.contains("egress_preset") && text.contains("not enforced"),
-            "{text}"
-        );
-        assert!(!text.contains("forge"), "{text}");
+    fn a_profile_setting_an_egress_preset_is_accepted_now_it_is_enforced() -> anyhow::Result<()> {
+        // sandyd checks the preset at start and applies it at Submit (#973).
+        let profiles = IdentityProfiles::parse(&with_fields(&json!({"egress_preset": "forge"}))).context("parse")?;
+        assert_eq!(profiles.resolve("dev")?.egress_preset(), Some("forge"));
         Ok(())
     }
 

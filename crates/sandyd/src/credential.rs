@@ -969,6 +969,7 @@ mod tests {
                 cred_capabilities,
                 egress: None,
                 acp: false,
+                profile: None,
             })),
         }
     }
