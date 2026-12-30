@@ -316,6 +316,25 @@ message Dispatch {
   // Scoped Memory Seam v2 mount specification for per-run bearer token minting.
   // Never carries any secret or token bytes on the wire (INV-5, INV-7).
   optional MemorySpec memory_spec = 19;
+  // A `delivery = proxy` identity profile's credential (proxy credential injection, Block 7): the host's egress
+  // proxy fetches and holds the lease, and nothing is staged into the guest (INV-1). A separate field, not a flag on
+  // `credential_spec`: an executor that predates it drops the field and stages no token. Set only with `egress` and
+  // a `Vm` backend, never with `credential_spec`. Never carries a secret on the wire.
+  optional ProxyCredentialSpec proxy_credentials = 20;
+}
+
+// What the host egress proxy leases for a `delivery = proxy` profile run. sandyd resolves it from the profile; the
+// executor adds the broker URL and its own certificate and key paths. Names only, never a secret.
+message ProxyCredentialSpec {
+  // The broker target to mint for: the profile's `credential`.
+  string target = 1;
+  // `<owner>/<repo>` of each repository the run may reach; one owner.
+  repeated string repos = 2;
+  // GitHub App permissions to narrow the lease to, always explicit (`metadata`, and `contents` and `pull_requests` as
+  // the profile's capabilities grant). The proxy's write gate is `contents = write`.
+  map<string, string> permissions = 3;
+  // The profile name, forwarded to the broker as an audit field only.
+  string profile = 4;
 }
 
 // Memory Seam v2 bank mount specification attached to a Dispatch (INV-5).

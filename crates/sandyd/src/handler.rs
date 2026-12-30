@@ -1202,6 +1202,7 @@ pub async fn handle(
                             memory_socket: None,
                             memory_spec: None,
                             credential_spec,
+                            proxy_credentials: None,
                         };
                         Some((candidate.host_id, candidate.registration, dispatch, is_broker_mint))
                     }

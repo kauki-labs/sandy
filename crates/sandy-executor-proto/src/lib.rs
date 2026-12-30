@@ -39,8 +39,8 @@ pub use v1::{
     Arch, AttachStateChanged, Cancel, Capabilities, ContentDigests, CredentialSpec, DataLinkMessage, Dispatch,
     EgressPolicy, EgressReport, EgressRule, EgressState, FileDigest, HostExecutorMessage, Input, InputChunk, InputEnd,
     IsolationClass, JobResult, MemoryBankMount, MemorySpec, OrchestratorMessage, Output, OutputChunk, OutputEnd,
-    Register, RegisterRefused, Registered, RunDigests, SandboxKind, SecretRef, SkipReason, SkippedEntry, TransferError,
-    data_link_message, host_executor_message, orchestrator_message,
+    ProxyCredentialSpec, Register, RegisterRefused, Registered, RunDigests, SandboxKind, SecretRef, SkipReason,
+    SkippedEntry, TransferError, data_link_message, host_executor_message, orchestrator_message,
 };
 
 /// The most file bytes one `InputChunk` or `OutputChunk` may carry (sandyd.md
@@ -106,6 +106,7 @@ impl std::fmt::Debug for Dispatch {
             .field("comms_socket", &self.comms_socket)
             .field("memory_socket", &self.memory_socket)
             .field("memory_spec", &self.memory_spec)
+            .field("proxy_credentials", &self.proxy_credentials)
             .finish()
     }
 }
@@ -265,6 +266,7 @@ mod tests {
             egress: None,
             acp: false,
             acp_socket: None,
+            proxy_credentials: None,
             credential_spec: None,
             comms_socket: None,
             memory_socket: None,
@@ -389,6 +391,7 @@ mod tests {
                     egress: None,
                     acp: false,
                     acp_socket: None,
+                    proxy_credentials: None,
                     credential_spec: None,
                     comms_socket: None,
                     memory_socket: None,
@@ -425,6 +428,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 acp_socket: None,
+                proxy_credentials: None,
                 credential_spec: None,
                 comms_socket: Some("/run/sandy/comms/cm-123.sock".to_owned()),
                 memory_socket: None,
@@ -705,6 +709,40 @@ mod tests {
         assert_eq!(spec.target, "api.github.com");
         assert_eq!(spec.capabilities, vec!["read-code", "write-code"]);
         assert_eq!(spec.repos, vec!["sandy"]);
+        Ok(())
+    }
+
+    /// Block 7: a `delivery = proxy` dispatch's spec crosses the wire with its explicit permissions and profile.
+    #[tokio::test]
+    async fn a_dispatch_carrying_proxy_credentials_round_trips_through_the_frame_codec() -> anyhow::Result<()> {
+        let (mut write_side, mut read_side) = tokio::io::duplex(4096);
+        let spec = ProxyCredentialSpec {
+            target: "github-main".to_owned(),
+            repos: vec!["acme/widget".to_owned()],
+            permissions: [("contents", "write"), ("metadata", "read")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+            profile: "dev".to_owned(),
+        };
+        let message = OrchestratorMessage {
+            op: Some(orchestrator_message::Op::Dispatch(Dispatch {
+                job_id: "job-proxy-1".to_owned(),
+                backend: SandboxKind::Vm.into(),
+                egress: Some(EgressPolicy { rules: Vec::new() }),
+                proxy_credentials: Some(spec.clone()),
+                ..Dispatch::default()
+            })),
+        };
+        write_frame(&mut write_side, &message).await?;
+        let decoded: OrchestratorMessage = read_frame(&mut read_side)
+            .await?
+            .context("expected a frame, got a clean close")?;
+        let Some(orchestrator_message::Op::Dispatch(dispatch)) = decoded.op else {
+            anyhow::bail!("not a dispatch op");
+        };
+        assert_eq!(dispatch.proxy_credentials, Some(spec));
+        assert_eq!(dispatch.credential_spec, None);
         Ok(())
     }
 

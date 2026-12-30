@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Dispatch.proxy_credentials` (`ProxyCredentialSpec`): a `delivery = proxy` profile's broker target, repositories, explicit permissions and profile name; the host egress proxy holds the lease and nothing is staged ([#954](https://github.com/kauki-labs/sandy/issues/954))
+
 ## [0.1.1](https://github.com/kauki-labs/sandy/releases/tag/sandy-executor-proto-v0.1.1) - 2026-10-27
 
 ### Added
