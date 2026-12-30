@@ -146,6 +146,27 @@ fn first_line(child: &mut Child) -> Result<String> {
     Ok(line)
 }
 
+/// Assert the proxy exits 0, showing its stderr when it does not.
+fn expect_clean_exit(proxy: &mut Spawned) -> Result<()> {
+    let status = wait_exit(&mut proxy.child, Duration::from_secs(20))?;
+    if !status.success() {
+        let stderr = std::fs::read_to_string(&proxy.stderr_log).unwrap_or_default();
+        anyhow::bail!("expected a clean exit, got {status:?}; proxy stderr:\n{stderr}");
+    }
+    Ok(())
+}
+
+/// Assert the proxy's first line is `READY`, showing its stderr when it is not.
+fn expect_ready(proxy: &mut Spawned) -> Result<()> {
+    let line = first_line(&mut proxy.child)?;
+    if line != "READY\n" {
+        let _ = wait_exit(&mut proxy.child, Duration::from_secs(5));
+        let stderr = std::fs::read_to_string(&proxy.stderr_log).unwrap_or_default();
+        anyhow::bail!("expected READY, got {line:?}; proxy stderr:\n{stderr}");
+    }
+    Ok(())
+}
+
 fn wait_exit(child: &mut Child, within: Duration) -> Result<ExitStatus> {
     let deadline = Instant::now() + within;
     loop {
@@ -302,7 +323,7 @@ async fn the_guest_authorization_header_should_be_replaced_by_the_broker_token()
         &[],
         files.dir.path(),
     )?;
-    assert_eq!(first_line(&mut proxy.child)?, "READY\n");
+    expect_ready(&mut proxy)?;
 
     let resp = guest_request(&proxy.sock, "/openai/v1/chat/completions").await?;
     assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
@@ -343,7 +364,7 @@ async fn a_stop_during_the_fetch_should_release_and_exit_without_ready() -> Resu
 
     signal(&proxy.child, Signal::TERM)?;
     assert_eq!(first_line(&mut proxy.child)?, "", "no READY after a stop");
-    assert!(wait_exit(&mut proxy.child, Duration::from_secs(20))?.success());
+    expect_clean_exit(&mut proxy)?;
     let released: Vec<String> = broker
         .recorded()
         .into_iter()
@@ -368,7 +389,7 @@ async fn a_stop_signal_should_release_every_held_lease(#[case] sig: Signal) -> R
         &[],
         files.dir.path(),
     )?;
-    assert_eq!(first_line(&mut proxy.child)?, "READY\n");
+    expect_ready(&mut proxy)?;
 
     signal(&proxy.child, sig)?;
     let status = wait_exit(&mut proxy.child, Duration::from_secs(20))?;
@@ -385,6 +406,55 @@ async fn a_stop_signal_should_release_every_held_lease(#[case] sig: Signal) -> R
 }
 
 #[tokio::test]
+async fn a_failed_release_should_log_no_lease_id() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = minting_broker(&pki)?;
+    let log_dir = tempfile::tempdir()?;
+    let mut proxy = spawn(
+        &policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic"]),
+        &[("RUST_LOG", "debug")],
+        log_dir.path(),
+    )?;
+    expect_ready(&mut proxy)?;
+
+    // The broker goes away: the release on stop fails with a transport error.
+    drop(broker);
+    signal(&proxy.child, Signal::TERM)?;
+    wait_exit(&mut proxy.child, Duration::from_secs(30))?;
+
+    let log = std::fs::read_to_string(&proxy.stderr_log)?;
+    assert!(log.contains("release failed"), "the failed release is logged: {log}");
+    assert!(!log.contains("lease-1"), "lease id in the proxy log: {log}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn max_run_secs_should_release_and_exit_2_naming_the_ceiling() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let broker = minting_broker(&pki)?;
+    let mut envelope: serde_json::Value =
+        serde_json::from_str(&policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic"]))?;
+    envelope["credentials"]["max_run_secs"] = serde_json::json!(2);
+    let mut proxy = spawn(&envelope.to_string(), &[], files.dir.path())?;
+    expect_ready(&mut proxy)?;
+
+    let status = wait_exit(&mut proxy.child, Duration::from_secs(20))?;
+    assert_eq!(status.code(), Some(2));
+    let released: Vec<String> = broker
+        .recorded()
+        .into_iter()
+        .filter(|r| r.method == "DELETE")
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(released, vec!["/v1/leases/lease-1"]);
+    let log = std::fs::read_to_string(&proxy.stderr_log)?;
+    assert!(log.contains("max_run_secs"), "the exit names the ceiling: {log}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
     let pki = Pki::new()?;
     let files = common::write_files(&pki, &pki.client)?;
@@ -396,6 +466,7 @@ async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
         policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic"]),
     )?;
     let out = dir.path().join("proxy.out");
+    let err = dir.path().join("proxy.err");
     let sock = dir.path().join("llm.sock");
 
     // A parent that starts the proxy and is then killed without stopping it, as the backend's
@@ -407,11 +478,12 @@ async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
     }
     let mut parent = parent
         .arg("-c")
-        .arg(r#""$0" --llm-unix "$1" --allow-insecure-test < "$2" > "$3" 2>/dev/null & echo $!; wait"#)
+        .arg(r#""$0" --llm-unix "$1" --allow-insecure-test < "$2" > "$3" 2>"$4" & echo $!; wait"#)
         .arg(env!("CARGO_BIN_EXE_sandy-egress-proxy"))
         .arg(&sock)
         .arg(&policy_file)
         .arg(&out)
+        .arg(&err)
         .stdout(Stdio::piped())
         .spawn()?;
     let pid: i32 = first_line(&mut parent)?.trim().parse().context("proxy pid")?;
@@ -419,7 +491,12 @@ async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while !std::fs::read_to_string(&out).unwrap_or_default().contains("READY") {
-        anyhow::ensure!(Instant::now() < deadline, "proxy never wrote READY");
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "proxy never wrote READY; stdout: {:?}; stderr:\n{}",
+            std::fs::read_to_string(&out).unwrap_or_default(),
+            std::fs::read_to_string(&err).unwrap_or_default()
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     parent.kill()?;
@@ -516,7 +593,7 @@ async fn no_token_or_key_bytes_should_reach_env_argv_logs_or_the_run_directory()
         &[("RUST_LOG", "trace")],
         log_dir.path(),
     )?;
-    assert_eq!(first_line(&mut proxy.child)?, "READY\n");
+    expect_ready(&mut proxy)?;
 
     // Use the credential, so the injection path runs and logs what it logs.
     let resp = guest_request(&proxy.sock, "/openai/v1/models").await?;
@@ -552,7 +629,7 @@ async fn no_token_or_key_bytes_should_reach_env_argv_logs_or_the_run_directory()
     let run_files = tree_bytes(proxy.run_dir.path())?;
 
     signal(&proxy.child, Signal::TERM)?;
-    assert!(wait_exit(&mut proxy.child, Duration::from_secs(20))?.success());
+    expect_clean_exit(&mut proxy)?;
 
     let mut log = Vec::new();
     std::fs::File::open(&proxy.stderr_log)?.read_to_end(&mut log)?;

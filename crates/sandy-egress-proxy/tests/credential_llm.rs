@@ -164,6 +164,7 @@ async fn harness(ttl: Duration) -> Result<Harness> {
         client_key_path: "/nonexistent".into(),
         run_id: "run-1".into(),
         profile: None,
+        max_run_secs: None,
         routes: vec![CredentialRoute {
             prefix: "/anthropic".into(),
             source: "kv".into(),

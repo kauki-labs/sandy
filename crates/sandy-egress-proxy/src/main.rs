@@ -20,7 +20,7 @@ use sandy_api::egress::AllowList;
 use sandy_broker_client::BrokerClient;
 use sandy_egress_proxy::{
     Policy,
-    credential::{self, CredentialSource, CredentialsConfig, SystemClock, normalize_prefix},
+    credential::{self, CredentialSource, CredentialsConfig, Ended, SystemClock, normalize_prefix},
     llm::{LlmProxy, LlmRoute},
 };
 use serde::Deserialize;
@@ -490,25 +490,43 @@ async fn serve(
     if (&mut stop).now_or_never().is_some() {
         return Ok(());
     }
-    let mut refresh = tokio::spawn(credential::run_refresh(Arc::clone(&source)));
+    /// Why the credentialed run stopped.
+    enum Stop {
+        Signal,
+        ParentGone,
+    }
+    let stop = async move {
+        tokio::select! {
+            () = stop => Stop::Signal,
+            // An orphan (the backend's SIGKILL took the parent, or it died): release and exit.
+            () = parent_gone(launcher) => Stop::ParentGone,
+        }
+    };
+    // Its own task, so a panic in a refresh is seen here (fail closed) and not a process abort.
+    let mut refresh = tokio::spawn(credential::run_until(Arc::clone(&source), stop));
 
     ready().map_err(|e| format!("writing READY: {e}"))?;
 
     let outcome = tokio::select! {
-        () = &mut stop => Ok(()),
-        // An orphan (the backend's SIGKILL took the parent, or it died): release and exit.
-        () = parent_gone(launcher) => Err("parent process exited; credentials released".to_string()),
-        // Revocation can no longer be seen once the timer stops: fail closed.
-        joined = &mut refresh => Err(match joined {
-            Ok(()) => "credential refresh stopped".to_string(),
-            Err(e) => format!("credential refresh failed: {e}"),
-        }),
+        joined = &mut refresh => match joined {
+            Ok(Ended::Stopped(Stop::Signal)) => Ok(()),
+            Ok(Ended::Stopped(Stop::ParentGone)) => Err("parent process exited; credentials released".to_string()),
+            Ok(Ended::RunCeiling) => Err(format!(
+                "run ceiling of {} s reached (credentials.max_run_secs); credentials released",
+                source.max_run_secs().unwrap_or_default()
+            )),
+            // Revocation can no longer be seen once the timer stops: fail closed.
+            Err(e) => Err(format!("credential refresh failed: {e}")),
+        },
         served = serve_listeners(bound_connect, bound_llm, policy, llm_proxy) => served,
     };
-    // Released before the timer task is cancelled: `release_all` waits out a refresh in flight,
-    // so a superseding lease it is minting is released rather than dropped unseen.
+    // `run_until` released on its own paths; this covers a panic and the listeners ending.
+    // Polling a finished `JoinHandle` again would panic: cancel and reap it only while it runs.
+    if !refresh.is_finished() {
+        refresh.abort();
+        let _ = refresh.await;
+    }
     source.release_all().await;
-    refresh.abort();
     outcome
 }
 
@@ -671,6 +689,22 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::absent("", None)]
+    #[case::set(r#", "max_run_secs": 7200"#, Some(7200))]
+    fn parses_an_optional_max_run_secs(#[case] field: &str, #[case] expected: Option<u64>) -> anyhow::Result<()> {
+        let creds = credentials_json(&format!(
+            r#"[{{"prefix": "/anthropic", "source": "kv", "target": "t"}}]{field}"#
+        ));
+        let json = format!(r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {creds}}}"#);
+        let parsed = parse_policy_json(&json).map_err(anyhow::Error::msg)?;
+        let creds = parsed
+            .credentials
+            .ok_or_else(|| anyhow::anyhow!("credentials parsed"))?;
+        assert_eq!(creds.max_run_secs, expected);
+        Ok(())
+    }
+
+    #[rstest::rstest]
     #[case::unknown_credentials_field(
         format!(r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {{"token": "x"}}}}"#)
     )]
@@ -683,6 +717,14 @@ mod tests {
     #[case::prefix_mismatch(format!(
         r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,
         credentials_json(r#"[{"prefix": "/openai", "source": "kv", "target": "t"}]"#)
+    ))]
+    #[case::max_run_secs_not_a_number(format!(
+        r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,
+        credentials_json(r#"[{"prefix": "/anthropic", "source": "kv", "target": "t"}], "max_run_secs": "12h""#)
+    ))]
+    #[case::max_run_secs_zero(format!(
+        r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,
+        credentials_json(r#"[{"prefix": "/anthropic", "source": "kv", "target": "t"}], "max_run_secs": 0"#)
     ))]
     #[case::empty_credentials_routes(format!(
         r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,

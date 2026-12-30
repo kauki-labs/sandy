@@ -52,12 +52,6 @@ pub const REMINT_BELOW: Duration = Duration::from_secs(600);
 /// cannot stretch a credential past what was asked for.
 pub const LEASE_TTL: Duration = Duration::from_secs(3600);
 
-/// Longest a run holds credentials: past it every lease is released and the proxy exits.
-///
-/// Bounds the lease chain of a proxy whose stop never arrives (an orphan the backend killed the
-/// parent of without a stop signal), so it cannot re-mint for ever.
-pub const MAX_RUN: Duration = Duration::from_secs(12 * 3600);
-
 /// Wall-clock deadline for one broker call.
 ///
 /// Keeps a hung broker from stalling start-up, a refresh, or the release on shutdown.
@@ -82,6 +76,12 @@ pub struct CredentialsConfig {
     pub profile: Option<String>,
     /// One lease per route.
     pub routes: Vec<CredentialRoute>,
+    /// Longest the run holds credentials, in seconds; absent means no ceiling.
+    ///
+    /// The backend sets it for runs with a known end. An attached interactive session has none,
+    /// and the parent-death exit guards an orphan instead.
+    #[serde(default)]
+    pub max_run_secs: Option<u64>,
 }
 
 /// One credentialed route: which proxy prefix gets a lease for which broker target.
@@ -123,6 +123,9 @@ impl CredentialsConfig {
         }
         if self.routes.is_empty() {
             return Err(CredentialError::Config("credentials.routes is empty"));
+        }
+        if self.max_run_secs == Some(0) {
+            return Err(CredentialError::Config("credentials.max_run_secs must be positive"));
         }
         let mut seen = HashSet::new();
         for route in &self.routes {
@@ -305,8 +308,8 @@ impl Deadline {
 pub struct CredentialSet {
     held: RwLock<HashMap<String, Held>>,
     clock: Arc<dyn Clock + Send + Sync>,
-    /// [`MAX_RUN`] after the fetch: no lease is held past it.
-    run_end: Deadline,
+    /// `credentials.max_run_secs` after the fetch, when set: no lease is held past it.
+    run_end: Option<Deadline>,
 }
 
 impl std::fmt::Debug for CredentialSet {
@@ -373,8 +376,8 @@ impl CredentialSet {
         let deadline = Deadline {
             mono: self.clock.mono() + remaining,
             wall: wall_now + remaining,
-        }
-        .min(self.run_end);
+        };
+        let deadline = self.run_end.map_or(deadline, |end| deadline.min(end));
         (!deadline.remaining(self.clock.as_ref()).is_zero()).then_some(deadline)
     }
 
@@ -423,6 +426,7 @@ pub struct CredentialSource<B> {
     routes: Vec<CredentialRoute>,
     run_id: String,
     profile: Option<String>,
+    max_run_secs: Option<u64>,
     /// Serializes refresh and release.
     gate: tokio::sync::Mutex<Gate>,
 }
@@ -468,15 +472,16 @@ where
             broker,
             set: Arc::new(CredentialSet {
                 held: RwLock::new(HashMap::new()),
-                run_end: Deadline {
-                    mono: clock.mono() + MAX_RUN,
-                    wall: clock.wall() + MAX_RUN,
-                },
+                run_end: config.max_run_secs.map(|secs| Deadline {
+                    mono: clock.mono() + Duration::from_secs(secs),
+                    wall: clock.wall() + Duration::from_secs(secs),
+                }),
                 clock,
             }),
             routes: config.routes.clone(),
             run_id: config.run_id.clone(),
             profile: config.profile.clone(),
+            max_run_secs: config.max_run_secs,
             gate: tokio::sync::Mutex::new(Gate::default()),
         };
         for route in &source.routes {
@@ -528,6 +533,11 @@ where
         }
     }
 
+    /// The run ceiling from the envelope, in seconds.
+    pub fn max_run_secs(&self) -> Option<u64> {
+        self.max_run_secs
+    }
+
     /// The credentials the request path reads.
     pub fn credentials(&self) -> Arc<CredentialSet> {
         Arc::clone(&self.set)
@@ -544,16 +554,17 @@ where
                 RefreshOutcome::Continue
             };
         }
-        if self.set.run_end.remaining(self.set.clock.as_ref()).is_zero() {
+        if self.ceiling_left() == Some(Duration::ZERO) {
             tracing::warn!("credential run ceiling reached; releasing every lease");
             gate.ceiling = true;
             self.release_locked(&mut gate).await;
             return RefreshOutcome::RunCeiling;
         }
+        let mut tried = BTreeSet::new();
         for (prefix, lease_id, deadline) in self.set.snapshot() {
             if deadline.remaining(self.set.clock.as_ref()).is_zero() {
-                self.set.drop_lease(&prefix, &lease_id);
-                tracing::warn!(prefix, "credential expired; dropped, minting afresh");
+                tracing::warn!(prefix, "credential expired; releasing, then minting afresh");
+                self.retire(&prefix, &lease_id).await;
                 gate.pending.insert(prefix);
                 continue;
             }
@@ -561,8 +572,8 @@ where
                 Ok(Revalidation::Active { expires_at }) => match self.set.deadline_for(expires_at) {
                     Some(broker_deadline) => self.set.shorten(&prefix, &lease_id, broker_deadline),
                     None => {
-                        self.set.drop_lease(&prefix, &lease_id);
-                        tracing::warn!(prefix, "broker reports the lease ended; dropped, minting afresh");
+                        tracing::warn!(prefix, "broker reports the lease ended; releasing, then minting afresh");
+                        self.retire(&prefix, &lease_id).await;
                         gate.pending.insert(prefix);
                         continue;
                     }
@@ -580,16 +591,33 @@ where
                 }
             }
             if self.remint_if_due(&prefix, &lease_id).await == Remint::Retry {
+                // Already one mint this tick: the plain mint waits for the next one.
+                tried.insert(prefix.clone());
                 gate.pending.insert(prefix);
             }
         }
-        let pending: Vec<String> = gate.pending.iter().cloned().collect();
+        // At most one mint per route per tick, so a hung broker costs one call deadline per route.
+        let pending: Vec<String> = gate.pending.difference(&tried).cloned().collect();
         for prefix in pending {
             if self.mint_afresh(&prefix).await != Remint::Retry {
                 gate.pending.remove(&prefix);
             }
         }
         RefreshOutcome::Continue
+    }
+
+    /// Release a lease that ran out, then forget it. Its token is already unusable (the request
+    /// path checks the deadline), so it stays in the map until the `DELETE` is sent: a refresh
+    /// cancelled mid-release leaves it for `release_all` (a second `DELETE` answers 404, which
+    /// counts as released) instead of running beside the fresh lease minted next.
+    async fn retire(&self, prefix: &str, lease_id: &str) {
+        self.release_one(prefix, lease_id).await;
+        self.set.drop_lease(prefix, lease_id);
+    }
+
+    /// Time left before `credentials.max_run_secs`, or `None` when the run has no ceiling.
+    fn ceiling_left(&self) -> Option<Duration> {
+        self.set.run_end.map(|end| end.remaining(self.set.clock.as_ref()))
     }
 
     /// A plain mint for a route whose lease ran out.
@@ -720,12 +748,40 @@ enum Remint {
 pub enum RefreshOutcome {
     /// Keep refreshing.
     Continue,
-    /// The run reached [`MAX_RUN`]: every lease is released and nothing more is minted.
+    /// The run reached `credentials.max_run_secs`: every lease is released and nothing more is
+    /// minted.
     RunCeiling,
 }
 
+/// How [`run_until`] ended. Every lease is released either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended<T> {
+    /// The stop future resolved first.
+    Stopped(T),
+    /// The run reached `credentials.max_run_secs`.
+    RunCeiling,
+}
+
+/// Refresh until `stop` resolves or the run ceiling is reached, then release every lease.
+pub async fn run_until<B, S>(source: Arc<CredentialSource<B>>, stop: S) -> Ended<S::Output>
+where
+    B: LeaseBroker + Sync,
+    S: Future,
+{
+    // A stop drops the refresh future at its current await, so the release does not wait out a
+    // hung broker. A superseding mint cut off this way may leave its new lease at the broker until
+    // its TTL; the lease the proxy held is released below.
+    let ended = tokio::select! {
+        out = stop => Ended::Stopped(out),
+        () = run_refresh(Arc::clone(&source)) => Ended::RunCeiling,
+    };
+    source.release_all().await;
+    ended
+}
+
 /// Call [`CredentialSource::refresh`] every [`REFRESH_INTERVAL`], starting one interval from now.
-/// Returns at the run ceiling ([`MAX_RUN`]), after the release; otherwise runs until dropped.
+/// Returns at the run ceiling (`credentials.max_run_secs`), after the release, without waiting for
+/// the next tick; otherwise runs until dropped.
 pub async fn run_refresh<B>(source: Arc<CredentialSource<B>>)
 where
     B: LeaseBroker + Sync,
@@ -734,7 +790,15 @@ where
     // A refresh slower than the interval is not followed by a burst of catch-up refreshes.
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        ticks.tick().await;
+        match source.ceiling_left() {
+            Some(left) => tokio::select! {
+                _ = ticks.tick() => {},
+                () = tokio::time::sleep(left) => {},
+            },
+            None => {
+                ticks.tick().await;
+            }
+        }
         if source.refresh().await == RefreshOutcome::RunCeiling {
             return;
         }
@@ -811,6 +875,8 @@ mod fake_broker {
         mint: MintScript,
         revalidations: Mutex<VecDeque<Result<Revalidation, BrokerError>>>,
         calls: Mutex<Vec<Call>>,
+        /// Revalidations never answer, as a hung broker.
+        hang: std::sync::atomic::AtomicBool,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -842,6 +908,7 @@ mod fake_broker {
                 mint,
                 revalidations: Mutex::new(VecDeque::new()),
                 calls: Mutex::new(Vec::new()),
+                hang: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -905,7 +972,13 @@ mod fake_broker {
                 .unwrap_or(Ok(Revalidation::Active {
                     expires_at: self.clock.at(Duration::from_secs(86_400)),
                 }));
-            async move { answer }
+            let hang = self.hang.load(std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                answer
+            }
         }
 
         fn release(&self, lease_id: &str) -> impl Future<Output = Result<(), BrokerError>> + Send {
@@ -935,6 +1008,7 @@ mod fake_broker {
             run_id: "run-1".to_string(),
             profile: Some("dev".to_string()),
             routes,
+            max_run_secs: None,
         }
     }
 
@@ -1467,21 +1541,59 @@ mod fake_broker {
         Ok(())
     }
 
+    /// A broker that mints `lease-N`/`tok-N`, failing mint `n` with the error `fail(n)` returns.
+    fn scripted(
+        clock: &Arc<FakeClock>,
+        ttl: Duration,
+        fail: impl Fn(u32) -> Option<BrokerError> + Send + Sync + 'static,
+    ) -> Arc<FakeBroker> {
+        let c = Arc::clone(clock);
+        FakeBroker::with_mint(
+            clock,
+            Box::new(move |_, n| match fail(n) {
+                Some(err) => Err(err),
+                None => Ok(Lease {
+                    lease_id: format!("lease-{n}"),
+                    token: Zeroizing::new(format!("tok-{n}")),
+                    expires_at: c.at(ttl),
+                }),
+            }),
+        )
+    }
+
     #[tokio::test]
-    async fn the_run_ceiling_should_end_every_credential_and_release_it() -> anyhow::Result<()> {
+    async fn without_max_run_secs_a_run_should_hold_credentials_for_48h() -> anyhow::Result<()> {
         let clock = FakeClock::new();
         let broker = FakeBroker::minting(&clock, LEASE_TTL);
         let source = fetched(&broker, &clock, &one_route()).await?;
 
-        let mut elapsed = Duration::ZERO;
-        while elapsed + REFRESH_INTERVAL < MAX_RUN {
+        for _ in 0..(48 * 3600 / REFRESH_INTERVAL.as_secs()) {
             clock.advance(REFRESH_INTERVAL);
-            elapsed += REFRESH_INTERVAL;
+            assert_eq!(source.refresh().await, RefreshOutcome::Continue);
+            assert!(
+                token(&source, "/anthropic").is_some(),
+                "no ceiling without max_run_secs"
+            );
+        }
+        assert!(broker.releases().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn max_run_secs_should_end_every_credential_and_release_it() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = FakeBroker::minting(&clock, LEASE_TTL);
+        let mut cfg = one_route();
+        cfg.max_run_secs = Some(7200);
+        let source = fetched(&broker, &clock, &cfg).await?;
+
+        for _ in 0..(7200 / REFRESH_INTERVAL.as_secs() - 1) {
+            clock.advance(REFRESH_INTERVAL);
             assert_eq!(source.refresh().await, RefreshOutcome::Continue);
         }
         assert!(token(&source, "/anthropic").is_some(), "healthy until the ceiling");
 
-        clock.advance(MAX_RUN - elapsed);
+        clock.advance(REFRESH_INTERVAL);
         assert_eq!(token(&source, "/anthropic"), None, "no credential past the ceiling");
         assert_eq!(source.refresh().await, RefreshOutcome::RunCeiling);
         assert_eq!(broker.releases().len(), 1, "the live lease is released");
@@ -1491,16 +1603,144 @@ mod fake_broker {
         Ok(())
     }
 
+    #[rstest]
+    #[case::zero(Some(0))]
+    #[tokio::test]
+    async fn fetch_should_refuse_a_zero_max_run_secs(#[case] max: Option<u64>) -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = FakeBroker::minting(&clock, LEASE_TTL);
+        let mut cfg = one_route();
+        cfg.max_run_secs = max;
+        let result = fetched(&broker, &clock, &cfg).await;
+        assert!(matches!(result, Err(CredentialError::Config(_))), "{result:?}");
+        assert_eq!(broker.mints(), 0);
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn run_refresh_should_return_at_the_run_ceiling() -> anyhow::Result<()> {
+    async fn run_until_should_return_at_the_ceiling_without_waiting_for_a_tick() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = FakeBroker::minting(&clock, LEASE_TTL);
+        let mut cfg = one_route();
+        cfg.max_run_secs = Some(30);
+        let source = Arc::new(fetched(&broker, &clock, &cfg).await?);
+        clock.advance(Duration::from_secs(30));
+        let task = tokio::spawn(run_until(Arc::clone(&source), std::future::pending::<()>()));
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(task.is_finished(), "the ceiling, not the next 300 s tick, ends the run");
+        assert_eq!(task.await?, Ended::RunCeiling);
+        assert_eq!(broker.releases(), vec!["lease-1".to_string()]);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_should_preempt_a_hanging_refresh_and_release_at_once() -> anyhow::Result<()> {
         let clock = FakeClock::new();
         let broker = FakeBroker::minting(&clock, LEASE_TTL);
         let source = Arc::new(fetched(&broker, &clock, &one_route()).await?);
-        clock.advance(MAX_RUN);
-        let task = tokio::spawn(run_refresh(Arc::clone(&source)));
+        broker.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(run_until(Arc::clone(&source), stop_rx));
 
         tokio::time::sleep(REFRESH_INTERVAL + Duration::from_secs(1)).await;
-        assert!(task.is_finished(), "the timer stops at the ceiling");
+        assert_eq!(broker.revalidates(), 1, "a refresh is hanging on the broker");
+        let _ = stop_tx.send(());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(task.is_finished(), "the stop does not wait for the hanging refresh");
+        assert!(matches!(task.await?, Ended::Stopped(_)));
+        assert_eq!(broker.releases(), vec!["lease-1".to_string()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_supersede_should_never_mint_again() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = scripted(&clock, Duration::from_secs(500), |n| {
+            (n >= 2).then_some(BrokerError::Status { status: 403 })
+        });
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        source.refresh().await;
+        assert_eq!(broker.mints(), 2);
+        for _ in 0..6 {
+            clock.advance(REFRESH_INTERVAL);
+            source.refresh().await;
+        }
+        assert_eq!(broker.mints(), 2, "a refusal is final");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_plain_mint_should_never_mint_again() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        // Mint 2 (supersede at 300 s left) fails with a broker error; mint 3 (afresh) is refused.
+        let broker = scripted(&clock, Duration::from_secs(900), |n| match n {
+            1 => None,
+            2 => Some(BrokerError::Status { status: 500 }),
+            _ => Some(BrokerError::Status { status: 403 }),
+        });
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        for _ in 0..3 {
+            clock.advance(REFRESH_INTERVAL);
+            source.refresh().await;
+        }
+        assert_eq!(broker.mints(), 3, "the afresh mint ran and was refused");
+        for _ in 0..6 {
+            clock.advance(REFRESH_INTERVAL);
+            source.refresh().await;
+        }
+        assert_eq!(broker.mints(), 3, "a refusal is final");
+        assert_eq!(token(&source, "/anthropic"), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_expired_lease_should_be_released_before_the_fresh_mint() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        // The broker grants 7200 s, the proxy caps at 3600 s; the supersede at 3300 s fails.
+        let broker = scripted(&clock, Duration::from_secs(7200), |n| {
+            (n == 2).then_some(BrokerError::Status { status: 500 })
+        });
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        for _ in 0..12 {
+            clock.advance(REFRESH_INTERVAL);
+            source.refresh().await;
+        }
+        let calls = broker.calls();
+        let released = calls
+            .iter()
+            .position(|c| *c == Call::Release("lease-1".into()))
+            .ok_or_else(|| anyhow::anyhow!("no DELETE for the expired lease: {calls:?}"))?;
+        let afresh = calls
+            .iter()
+            .rposition(|c| matches!(c, Call::Mint { supersedes: None, .. }))
+            .ok_or_else(|| anyhow::anyhow!("no fresh mint: {calls:?}"))?;
+        assert!(released < afresh, "DELETE before the fresh mint: {calls:?}");
+        assert_eq!(token(&source, "/anthropic").as_deref(), Some("tok-3"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_malformed_supersede_reply_should_send_no_delete() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = scripted(&clock, Duration::from_secs(500), |n| {
+            (n == 2).then_some(BrokerError::Malformed("lease body is not the expected JSON"))
+        });
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        source.refresh().await;
+        assert!(
+            broker.releases().is_empty(),
+            "the broker already released the old lease"
+        );
+        assert_eq!(broker.mints(), 2, "one mint per route per tick: the plain mint waits");
+        clock.advance(REFRESH_INTERVAL);
+        source.refresh().await;
+        assert!(broker.releases().is_empty());
+        assert_eq!(broker.mints(), 3, "the plain mint runs on the next tick");
         Ok(())
     }
 
