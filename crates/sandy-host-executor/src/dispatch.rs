@@ -330,12 +330,14 @@ pub fn proxy_credentials_from(
         ));
     }
     // The same re-check the staged path gives capabilities: only what a profile's capabilities render to.
-    let known = |(key, level): (&String, &String)| {
-        matches!(key.as_str(), "metadata" | "contents" | "pull_requests") && matches!(level.as_str(), "read" | "write")
+    let known = |(key, level): (&String, &String)| match key.as_str() {
+        "metadata" => level == "read",
+        "contents" | "pull_requests" => matches!(level.as_str(), "read" | "write"),
+        _ => false,
     };
     if !spec.permissions.iter().all(known) {
         return Err(DispatchError::ProxyCredentialsInvalid(
-            "the spec's permissions may name only metadata, contents and pull_requests, at read or write",
+            "the spec's permissions may name only metadata at read, and contents and pull_requests at read or write",
         ));
     }
     let config = BrokerConfig::from_get(&get)
@@ -3742,7 +3744,12 @@ mod tests {
     fn a_proxy_spec_with_a_permission_no_capability_renders_is_refused() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let env = broker_env(dir.path())?;
-        for (key, level) in [("administration", "write"), ("contents", "admin"), ("metadata", "")] {
+        for (key, level) in [
+            ("administration", "write"),
+            ("contents", "admin"),
+            ("metadata", ""),
+            ("metadata", "write"),
+        ] {
             let mut spec = proxy_spec();
             spec.permissions.insert(key.to_owned(), level.to_owned());
             let refused = proxy_credentials_from(&spec, "job-1", |k| env.get(k).cloned());
