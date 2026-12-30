@@ -669,7 +669,11 @@ impl LlmProxy {
         match route.auth_header {
             LlmAuthHeader::XApiKey => {
                 let val = match HeaderValue::from_str(secret.as_str()) {
-                    Ok(v) => v,
+                    Ok(mut v) => {
+                        // Kept out of `Debug` output and HPACK indexing.
+                        v.set_sensitive(true);
+                        v
+                    }
                     Err(_) => {
                         return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid secret header value");
                     }
@@ -679,7 +683,11 @@ impl LlmProxy {
             LlmAuthHeader::AuthorizationBearer => {
                 let bearer = Zeroizing::new(format!("Bearer {}", secret.as_str()));
                 let val = match HeaderValue::from_str(&bearer) {
-                    Ok(v) => v,
+                    Ok(mut v) => {
+                        // Kept out of `Debug` output and HPACK indexing.
+                        v.set_sensitive(true);
+                        v
+                    }
                     Err(_) => {
                         return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid secret header value");
                     }
@@ -688,7 +696,11 @@ impl LlmProxy {
             }
             LlmAuthHeader::XGoogApiKey => {
                 let val = match HeaderValue::from_str(secret.as_str()) {
-                    Ok(v) => v,
+                    Ok(mut v) => {
+                        // Kept out of `Debug` output and HPACK indexing.
+                        v.set_sensitive(true);
+                        v
+                    }
                     Err(_) => {
                         return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid secret header value");
                     }
