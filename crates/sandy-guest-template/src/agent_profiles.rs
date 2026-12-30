@@ -6,7 +6,12 @@
 //! egress ceiling verification, and pre-realised topology loading operate solely on the catalog's
 //! declared metadata.
 
-use std::{collections::BTreeMap, io::Write as _, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::Write as _,
+    net::Ipv4Addr,
+    path::{Component, Path},
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -248,6 +253,97 @@ fn is_valid_profile_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+fn percent_decode(raw: &str, selector: &str) -> Result<String, ProfileError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ProfileError::InvalidSelector {
+                    selector: selector.to_owned(),
+                    reason: format!("truncated percent-escape in {raw:?}"),
+                });
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(h), Some(l)) => {
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                }
+                _ => {
+                    return Err(ProfileError::InvalidSelector {
+                        selector: selector.to_owned(),
+                        reason: format!("invalid percent-escape in {raw:?}"),
+                    });
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ProfileError::InvalidSelector {
+        selector: selector.to_owned(),
+        reason: format!("percent-decoded value in {raw:?} is not valid UTF-8"),
+    })
+}
+
+fn parse_ipv4_cidr(raw: &str) -> Option<(u32, u32)> {
+    let (addr_str, prefix_len) = match raw.split_once('/') {
+        Some((a, p)) => (a, p.parse::<u8>().ok().filter(|p| *p <= 32)?),
+        None => (raw, 32),
+    };
+    let addr: Ipv4Addr = addr_str.parse().ok()?;
+    let mask = if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix_len))
+    };
+    Some((u32::from(addr) & mask, mask))
+}
+
+fn host_matches_rule(req_host: &str, allow_host: &str) -> bool {
+    if let Ok(req_ip) = req_host.parse::<Ipv4Addr>() {
+        if let Some((net_base, mask)) = parse_ipv4_cidr(allow_host) {
+            return (u32::from(req_ip) & mask) == net_base;
+        }
+        return false;
+    }
+    let req_norm = req_host.trim_end_matches('.');
+    let allow_norm = allow_host.trim_end_matches('.');
+    !req_norm.is_empty() && req_norm.eq_ignore_ascii_case(allow_norm)
+}
+
+fn validate_nix_store_path(profile_name: &str, field: &str, value: &str) -> Result<(), ProfileError> {
+    if value.is_empty() || value.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+        return Err(ProfileError::TopologyInvalid {
+            profile: profile_name.to_owned(),
+            reason: format!("topology field {field:?} contains empty or control characters"),
+        });
+    }
+    let Some(rest) = value.strip_prefix("/nix/store/") else {
+        return Err(ProfileError::TopologyInvalid {
+            profile: profile_name.to_owned(),
+            reason: format!("topology field {field:?} ({value:?}) must stay under /nix/store/"),
+        });
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(ProfileError::TopologyInvalid {
+            profile: profile_name.to_owned(),
+            reason: format!("topology field {field:?} ({value:?}) has empty store path entry"),
+        });
+    }
+    if Path::new(value).components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ProfileError::TopologyInvalid {
+            profile: profile_name.to_owned(),
+            reason: format!("topology field {field:?} ({value:?}) must not contain '..' traversal"),
+        });
+    }
+    Ok(())
+}
+
 /// Parse a `FlakeManifestV1::flake` string into a [`ProfileSelector`] if it starts with `profile:`.
 ///
 /// Returns `Ok(None)` for ordinary flake references without the `profile:` prefix.
@@ -265,42 +361,43 @@ pub fn parse_profile_ref(raw: &str) -> Result<Option<ProfileSelector>, ProfileEr
         });
     }
     if let Some(query) = rest.strip_prefix('?') {
-        if query.is_empty() {
-            return Err(ProfileError::InvalidSelector {
-                selector: raw.to_owned(),
-                reason: "descriptor query after '?' must contain at least one predicate".to_owned(),
-            });
-        }
         let mut harness: Option<String> = None;
         let mut capabilities: Vec<String> = Vec::new();
         let mut tier: Option<String> = None;
         let mut model: Option<String> = None;
+        let mut predicate_count = 0usize;
 
         for pair in query.split('&') {
-            let Some((key, value)) = pair.split_once('=') else {
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((raw_key, raw_value)) = pair.split_once('=') else {
                 return Err(ProfileError::InvalidSelector {
                     selector: raw.to_owned(),
                     reason: format!("query token {pair:?} must be key=value"),
                 });
             };
+            let key = percent_decode(raw_key, raw)?;
+            let value = percent_decode(raw_value, raw)?;
             if value.is_empty() {
                 return Err(ProfileError::InvalidSelector {
                     selector: raw.to_owned(),
                     reason: format!("empty value for query key {key:?}"),
                 });
             }
-            match key {
+            predicate_count += 1;
+            match key.as_str() {
                 "harness" => {
-                    if harness.replace(value.to_owned()).is_some() {
+                    if harness.replace(value).is_some() {
                         return Err(ProfileError::InvalidSelector {
                             selector: raw.to_owned(),
                             reason: "duplicate 'harness' query key".to_owned(),
                         });
                     }
                 }
-                "capability" | "cap" => capabilities.push(value.to_owned()),
+                "capability" | "cap" => capabilities.push(value),
                 "tier" => {
-                    if tier.replace(value.to_owned()).is_some() {
+                    if tier.replace(value).is_some() {
                         return Err(ProfileError::InvalidSelector {
                             selector: raw.to_owned(),
                             reason: "duplicate 'tier' query key".to_owned(),
@@ -308,7 +405,7 @@ pub fn parse_profile_ref(raw: &str) -> Result<Option<ProfileSelector>, ProfileEr
                     }
                 }
                 "model" => {
-                    if model.replace(value.to_owned()).is_some() {
+                    if model.replace(value).is_some() {
                         return Err(ProfileError::InvalidSelector {
                             selector: raw.to_owned(),
                             reason: "duplicate 'model' query key".to_owned(),
@@ -324,6 +421,12 @@ pub fn parse_profile_ref(raw: &str) -> Result<Option<ProfileSelector>, ProfileEr
                     });
                 }
             }
+        }
+        if predicate_count == 0 {
+            return Err(ProfileError::InvalidSelector {
+                selector: raw.to_owned(),
+                reason: "descriptor query after '?' must contain at least one predicate".to_owned(),
+            });
         }
         return Ok(Some(ProfileSelector::ByDescriptor {
             harness,
@@ -489,7 +592,7 @@ pub fn verify_egress_ceiling(
         let (req_host, req_port) = parse_host_port(entry)?;
         let permitted = rules
             .iter()
-            .any(|(allow_host, allow_port)| *allow_port == req_port && allow_host.eq_ignore_ascii_case(req_host));
+            .any(|(allow_host, allow_port)| *allow_port == req_port && host_matches_rule(req_host, allow_host));
         if !permitted {
             blocked.push(entry.clone());
         }
@@ -525,30 +628,50 @@ pub fn materialize_profile_topology(
         });
     };
 
-    for field in ["kernel", "initrd", "agent_program", "hypervisor"] {
-        let ok = obj
+    for field in ["kernel", "initrd", "agent_program"] {
+        let val = obj
             .get(field)
             .and_then(serde_json::Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if !ok {
-            return Err(ProfileError::TopologyInvalid {
+            .ok_or_else(|| ProfileError::TopologyInvalid {
                 profile: profile.name.clone(),
-                reason: format!("missing or empty required topology field {field:?}"),
-            });
-        }
+                reason: format!("missing or non-string required topology field {field:?}"),
+            })?;
+        validate_nix_store_path(&profile.name, field, val)?;
     }
-    let has_erofs = obj
+    let erofs = obj
         .get("store")
         .and_then(|s| s.get("erofs_image"))
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-    if !has_erofs {
-        return Err(ProfileError::TopologyInvalid {
+        .ok_or_else(|| ProfileError::TopologyInvalid {
             profile: profile.name.clone(),
-            reason: "missing or empty required topology field \"store.erofs_image\"".to_owned(),
-        });
+            reason: "missing or non-string required topology field \"store.erofs_image\"".to_owned(),
+        })?;
+    validate_nix_store_path(&profile.name, "store.erofs_image", erofs)?;
+    if let Some(shares) = obj.get("shares") {
+        let share_arr = shares.as_array().ok_or_else(|| ProfileError::TopologyInvalid {
+            profile: profile.name.clone(),
+            reason: "topology field \"shares\" must be an array".to_owned(),
+        })?;
+        for (idx, share) in share_arr.iter().enumerate() {
+            let host =
+                share
+                    .get("host")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| ProfileError::TopologyInvalid {
+                        profile: profile.name.clone(),
+                        reason: format!("topology shares[{idx}].host must be a string"),
+                    })?;
+            validate_nix_store_path(&profile.name, &format!("shares[{idx}].host"), host)?;
+        }
     }
-    let found_hv = obj.get("hypervisor").and_then(serde_json::Value::as_str).unwrap_or("");
+    let found_hv = obj
+        .get("hypervisor")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProfileError::TopologyInvalid {
+            profile: profile.name.clone(),
+            reason: "missing or empty required topology field \"hypervisor\"".to_owned(),
+        })?;
     if found_hv != expected_hypervisor {
         return Err(ProfileError::TopologyInvalid {
             profile: profile.name.clone(),
@@ -783,6 +906,100 @@ mod agent_profile_catalog_tests {
         assert!(matches!(
             materialize_profile_topology(beta, "x86_64-linux", "qemu"),
             Err(ProfileError::TopologyMissing { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_profile_topology_should_reject_non_nix_store_paths_and_traversal() -> anyhow::Result<()> {
+        let catalog = AgentProfileCatalog::from_json(SAMPLE_CATALOG)?;
+        let base = catalog.select(&ProfileSelector::ByName("alpha".to_owned()))?;
+
+        // 1. Host path outside /nix/store/ must be refused.
+        let mut outside = base.clone();
+        outside.resolved_topologies.insert(
+            "x86_64-linux".to_owned(),
+            serde_json::json!({
+                "kernel": "/etc/shadow",
+                "initrd": "/nix/store/bbb-initrd/initrd",
+                "store": { "erofs_image": "/nix/store/ccc-store.erofs" },
+                "hypervisor": "qemu",
+                "agent_program": "/nix/store/ddd-sandy-agent/bin/sandy-agent"
+            }),
+        );
+        assert!(matches!(
+            materialize_profile_topology(&outside, "x86_64-linux", "qemu"),
+            Err(ProfileError::TopologyInvalid { .. })
+        ));
+
+        // 2. Traversal out of /nix/store/ via `..` must be refused.
+        let mut traversal = base.clone();
+        traversal.resolved_topologies.insert(
+            "x86_64-linux".to_owned(),
+            serde_json::json!({
+                "kernel": "/nix/store/aaa/../../etc/passwd",
+                "initrd": "/nix/store/bbb-initrd/initrd",
+                "store": { "erofs_image": "/nix/store/ccc-store.erofs" },
+                "hypervisor": "qemu",
+                "agent_program": "/nix/store/ddd-sandy-agent/bin/sandy-agent"
+            }),
+        );
+        assert!(matches!(
+            materialize_profile_topology(&traversal, "x86_64-linux", "qemu"),
+            Err(ProfileError::TopologyInvalid { .. })
+        ));
+
+        // 3. Untrusted host virtiofs share outside /nix/store/ must be refused.
+        let mut bad_share = base.clone();
+        bad_share.resolved_topologies.insert(
+            "x86_64-linux".to_owned(),
+            serde_json::json!({
+                "kernel": "/nix/store/aaa-kernel/bzImage",
+                "initrd": "/nix/store/bbb-initrd/initrd",
+                "store": { "erofs_image": "/nix/store/ccc-store.erofs" },
+                "shares": [{ "tag": "host-root", "host": "/etc", "guest": "/mnt" }],
+                "hypervisor": "qemu",
+                "agent_program": "/nix/store/ddd-sandy-agent/bin/sandy-agent"
+            }),
+        );
+        assert!(matches!(
+            materialize_profile_topology(&bad_share, "x86_64-linux", "qemu"),
+            Err(ProfileError::TopologyInvalid { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_egress_ceiling_should_support_trailing_dots_and_ipv4_cidr() -> anyhow::Result<()> {
+        let mut catalog = AgentProfileCatalog::from_json(SAMPLE_CATALOG)?;
+        let alpha = catalog.profiles.get_mut("alpha").expect("alpha present");
+        alpha.runtime.egress = vec!["api.alpha.example.:443".to_owned(), "10.20.30.40:8443".to_owned()];
+
+        let rules = vec![("API.ALPHA.EXAMPLE".to_owned(), 443), ("10.20.0.0/16".to_owned(), 8443)];
+        verify_egress_ceiling(alpha, Some(&rules))?;
+
+        let outside_cidr = vec![("api.alpha.example".to_owned(), 443), ("10.21.0.0/16".to_owned(), 8443)];
+        assert!(matches!(
+            verify_egress_ceiling(alpha, Some(&outside_cidr)),
+            Err(ProfileError::EgressCeilingExceeded { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn parse_profile_ref_should_percent_decode_and_ignore_trailing_ampersand() -> anyhow::Result<()> {
+        assert_eq!(
+            parse_profile_ref("profile:?harness=my%20harness&capability=code%2Freview&")?,
+            Some(ProfileSelector::ByDescriptor {
+                harness: Some("my harness".to_owned()),
+                capabilities: vec!["code/review".to_owned()],
+                tier: None,
+                model: None,
+            })
+        );
+        assert!(matches!(
+            parse_profile_ref("profile:?harness=bad%ZZ"),
+            Err(ProfileError::InvalidSelector { .. })
         ));
         Ok(())
     }

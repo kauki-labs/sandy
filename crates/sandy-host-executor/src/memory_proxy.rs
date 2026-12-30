@@ -6,16 +6,18 @@
 //! -> this proxy -> verified HTTPS upstream with `Authorization: Bearer <token>` injected on the host.
 //!
 //! Reuses [`sandy_egress_proxy::LlmProxy`] for INV-5/INV-6/INV-7 header stripping, secret file
-//! validation (`O_NOFOLLOW`, `0600`, UID, `Zeroizing`), verified rustls TLS, and redirect blocking.
+//! validation (`O_NOFOLLOW`, `0600`, UID, `Zeroizing`), verified rustls TLS, and redirect blocking,
+//! and watches the token file's `(mtime, len, ino)` so rotated host tokens take effect immediately.
 
 use std::{
     convert::Infallible,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
+    time::SystemTime,
 };
 
-use hyper::{server::conn::http1, service::service_fn};
+use hyper::{Response, StatusCode, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use sandy_egress_proxy::{LlmAuthHeader, LlmProxy, LlmRouteConfig};
 use thiserror::Error;
@@ -133,6 +135,93 @@ impl MemoryProxyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+    ino: u64,
+}
+
+fn read_file_stamp(path: &Path) -> Result<FileStamp, MemoryProxyError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| MemoryProxyError::TokenFile {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(MemoryProxyError::TokenFile {
+            path: path.display().to_string(),
+            reason: "not a regular file".to_owned(),
+        });
+    }
+    Ok(FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        ino: meta.ino(),
+    })
+}
+
+fn build_llm_proxy(
+    mcp_upstream: &str,
+    token_path: &Path,
+    allow_insecure_test: bool,
+) -> Result<LlmProxy, MemoryProxyError> {
+    let route = LlmRouteConfig {
+        prefix: "/mcp".to_owned(),
+        upstream: mcp_upstream.to_owned(),
+        secret_file: token_path.to_path_buf(),
+        auth_header: LlmAuthHeader::AuthorizationBearer,
+    };
+    LlmProxy::new(&[route], allow_insecure_test).map_err(|e| match e {
+        sandy_egress_proxy::LlmProxyError::InvalidSecretFile(_, reason) => MemoryProxyError::TokenFile {
+            path: token_path.display().to_string(),
+            reason,
+        },
+        sandy_egress_proxy::LlmProxyError::SecretIo { source, .. } => MemoryProxyError::TokenFile {
+            path: token_path.display().to_string(),
+            reason: source.to_string(),
+        },
+        other => MemoryProxyError::Client(other.to_string()),
+    })
+}
+
+struct LiveMemoryProxy {
+    mcp_upstream: String,
+    token_path: PathBuf,
+    allow_insecure_test: bool,
+    cached: RwLock<(FileStamp, Arc<LlmProxy>)>,
+}
+
+impl LiveMemoryProxy {
+    fn new(mcp_upstream: String, token_path: PathBuf, allow_insecure_test: bool) -> Result<Self, MemoryProxyError> {
+        let stamp = read_file_stamp(&token_path)?;
+        let proxy = Arc::new(build_llm_proxy(&mcp_upstream, &token_path, allow_insecure_test)?);
+        Ok(Self {
+            mcp_upstream,
+            token_path,
+            allow_insecure_test,
+            cached: RwLock::new((stamp, proxy)),
+        })
+    }
+
+    fn current(&self) -> Result<Arc<LlmProxy>, MemoryProxyError> {
+        let stamp = read_file_stamp(&self.token_path)?;
+        {
+            let guard = self.cached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.0 == stamp {
+                return Ok(Arc::clone(&guard.1));
+            }
+        }
+        let fresh = Arc::new(build_llm_proxy(
+            &self.mcp_upstream,
+            &self.token_path,
+            self.allow_insecure_test,
+        )?);
+        let mut guard = self.cached.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = (stamp, Arc::clone(&fresh));
+        Ok(fresh)
+    }
+}
+
 /// Running host-side UDS reverse proxy; shuts down and unlinks its socket on [`Drop`].
 pub struct MemoryProxyGuard {
     socket_path: PathBuf,
@@ -198,23 +287,7 @@ impl MemoryProxyGuard {
             format!("{validated_upstream}/mcp")
         };
 
-        let route = LlmRouteConfig {
-            prefix: "/mcp".to_owned(),
-            upstream: mcp_upstream,
-            secret_file: token_path.clone(),
-            auth_header: LlmAuthHeader::AuthorizationBearer,
-        };
-        let proxy = Arc::new(LlmProxy::new(&[route], allow_insecure_test).map_err(|e| match e {
-            sandy_egress_proxy::LlmProxyError::InvalidSecretFile(_, reason) => MemoryProxyError::TokenFile {
-                path: token_path.display().to_string(),
-                reason,
-            },
-            sandy_egress_proxy::LlmProxyError::SecretIo { source, .. } => MemoryProxyError::TokenFile {
-                path: token_path.display().to_string(),
-                reason: source.to_string(),
-            },
-            other => MemoryProxyError::Client(other.to_string()),
-        })?);
+        let live = Arc::new(LiveMemoryProxy::new(mcp_upstream, token_path, allow_insecure_test)?);
 
         let _ = std::fs::remove_file(&socket_path);
         let listener = {
@@ -245,12 +318,24 @@ impl MemoryProxyGuard {
                         let Ok((stream, _)) = accepted else {
                             break;
                         };
-                        let proxy = Arc::clone(&proxy);
+                        let live = Arc::clone(&live);
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req| {
-                                let proxy = Arc::clone(&proxy);
-                                async move { Ok::<_, Infallible>(proxy.handle_request(req).await) }
+                                let live = Arc::clone(&live);
+                                async move {
+                                    let resp = match live.current() {
+                                        Ok(proxy) => proxy.handle_request(req).await,
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "host memory token unavailable");
+                                            Response::builder()
+                                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                                .body(sandy_egress_proxy::llm::BoxedBody::default())
+                                                .expect("static 503 response")
+                                        }
+                                    };
+                                    Ok::<_, Infallible>(resp)
+                                }
                             });
                             if let Err(err) = http1::Builder::new().serve_connection(io, svc).await {
                                 tracing::debug!(error = %err, "memory proxy HTTP/1.1 connection closed");
@@ -333,34 +418,37 @@ mod memory_proxy_tests {
     }
 
     #[tokio::test]
-    async fn proxy_should_strip_guest_auth_inject_host_bearer_and_cleanup_on_drop() -> anyhow::Result<()> {
-        // Start a mock upstream HTTP server that echoes the received Authorization header.
+    async fn proxy_should_strip_guest_auth_inject_host_bearer_reload_rotated_token_and_cleanup_on_drop()
+    -> anyhow::Result<()> {
+        // Start a mock upstream HTTP server handling 2 sequential requests and echoing Authorization.
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let upstream_addr = upstream.local_addr()?;
         let server_task = tokio::spawn(async move {
-            let Ok((mut conn, _)) = upstream.accept().await else {
-                return;
-            };
-            let mut buf = vec![0u8; 4096];
-            let n = conn.read(&mut buf).await.unwrap_or(0);
-            let req_text = String::from_utf8_lossy(&buf[..n]);
-            let auth_line = req_text
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
-                .unwrap_or("NONE");
-            let body = format!("GOT:{auth_line}");
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = conn.write_all(resp.as_bytes()).await;
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = upstream.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = conn.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let auth_line = req_text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("NONE");
+                let body = format!("GOT:{auth_line}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = conn.write_all(resp.as_bytes()).await;
+            }
         });
 
         let dir = tempfile::Builder::new().prefix("sandy-mem-proxy-test-").tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let token_path = dir.path().join("MEMORY_TOKEN");
-        std::fs::write(&token_path, "host-secret-token-xyz\n")?;
+        std::fs::write(&token_path, "host-secret-token-v1\n")?;
         std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
         let sock_path = dir.path().join("memory.sock");
 
@@ -369,26 +457,44 @@ mod memory_proxy_tests {
             sock_path.clone(),
             None,
             &format!("http://{upstream_addr}"),
-            token_path,
+            token_path.clone(),
         )?;
 
-        let mut client = tokio::net::UnixStream::connect(guard.socket_path()).await?;
-        client
-            .write_all(
-                b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:5005\r\nAuthorization: Bearer guest-spoofed\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            )
-            .await?;
-        let mut resp = Vec::new();
-        client.read_to_end(&mut resp).await?;
-        let resp_str = String::from_utf8_lossy(&resp);
-        assert!(resp_str.contains("200 OK"), "unexpected response: {resp_str}");
+        let send_once = |sock: PathBuf| async move {
+            let mut client = tokio::net::UnixStream::connect(&sock).await?;
+            client
+                .write_all(
+                    b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:5005\r\nAuthorization: Bearer guest-spoofed\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await?;
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await?;
+            Ok::<_, anyhow::Error>(String::from_utf8_lossy(&resp).into_owned())
+        };
+
+        let resp1 = send_once(guard.socket_path().to_path_buf()).await?;
+        assert!(resp1.contains("200 OK"), "unexpected response 1: {resp1}");
         assert!(
-            resp_str.contains("Bearer host-secret-token-xyz"),
-            "host token not injected: {resp_str}"
+            resp1.contains("Bearer host-secret-token-v1"),
+            "missing v1 token: {resp1}"
+        );
+        assert!(!resp1.contains("guest-spoofed"), "guest auth leaked: {resp1}");
+
+        // Atomically rotate the host token file (new inode + new content).
+        let rotated_tmp = dir.path().join("MEMORY_TOKEN.tmp");
+        std::fs::write(&rotated_tmp, "host-secret-token-v2-rotated\n")?;
+        std::fs::set_permissions(&rotated_tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&rotated_tmp, &token_path)?;
+
+        let resp2 = send_once(guard.socket_path().to_path_buf()).await?;
+        assert!(resp2.contains("200 OK"), "unexpected response 2: {resp2}");
+        assert!(
+            resp2.contains("Bearer host-secret-token-v2-rotated"),
+            "rotated v2 token not picked up: {resp2}"
         );
         assert!(
-            !resp_str.contains("guest-spoofed"),
-            "guest auth header leaked to upstream: {resp_str}"
+            !resp2.contains("host-secret-token-v1"),
+            "stale v1 token served: {resp2}"
         );
 
         drop(guard);
