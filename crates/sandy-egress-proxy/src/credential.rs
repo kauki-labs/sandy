@@ -118,6 +118,20 @@ pub struct CredentialScope {
     pub permissions: Option<HashMap<String, String>>,
 }
 
+impl CredentialScope {
+    /// Whether the lease is narrowed to `contents: write`: the `/forge` route's write gate.
+    ///
+    /// Derived from the narrowing the broker mints with, not a separate flag, so the gate never
+    /// opens for a lease that was not asked for write. No `permissions`, or `contents` absent or
+    /// `read`, means read-only even when the broker rule would grant more.
+    pub fn grants_write(&self) -> bool {
+        self.permissions
+            .as_ref()
+            .and_then(|p| p.get("contents"))
+            .is_some_and(|level| level == "write")
+    }
+}
+
 impl CredentialsConfig {
     /// Check the envelope: at least one route, each prefix absolute and unique, each target and
     /// source named, the run id present.

@@ -7,6 +7,7 @@ mod allow;
 pub mod credential;
 mod decide;
 mod filter;
+pub mod forge;
 mod head;
 pub mod llm;
 mod verdict;
