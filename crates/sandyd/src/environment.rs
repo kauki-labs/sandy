@@ -211,18 +211,19 @@ pub(crate) fn validate_profile_name(profile: &str) -> Result<(), String> {
 /// How many environments not yet `Deleted` name a profile bound by an `egress_preset` (#973). An environment runs
 /// behind no egress boundary, and the launch driver re-resolves the profile on every provision and resume, so the
 /// daemon refuses to start while any exists: profiles are read once at start, so this is the only way a live
-/// environment's profile gains a preset. A row whose spec does not decode, or whose profile is gone, is left to the
-/// driver, which fails it.
+/// environment's profile gains a preset. A row that does not decode, or whose profile is gone, is left to the driver,
+/// which fails it: one corrupt row must not stop the daemon.
 ///
 /// # Errors
-/// [`EnvironmentStoreError`] if the store cannot be read.
+/// [`EnvironmentStoreError`] if the table cannot be read at all.
 pub fn count_preset_bound(store: &EnvironmentStore) -> Result<usize, EnvironmentStoreError> {
     let Some(profiles) = store.profiles() else {
         return Ok(0);
     };
     Ok(store
-        .list()?
-        .iter()
+        .list_each()?
+        .into_iter()
+        .filter_map(Result::ok)
         .filter(|row| row.state != EnvironmentState::Deleted)
         .filter_map(|row| EnvironmentSpec::decode(row.spec.as_slice()).ok())
         .filter(|spec| {
@@ -1256,6 +1257,26 @@ mod tests {
         s.create_for("k2", "env-2", &free, SPEC_ENCODING, true)?;
         assert_eq!(count_preset_bound(&s)?, 1);
         s.delete("env-1")?;
+        assert_eq!(count_preset_bound(&s)?, 0);
+        Ok(())
+    }
+
+    /// #973 review: a row that does not decode is left to the driver; it must not make the startup check fail.
+    #[test]
+    fn a_corrupt_row_does_not_fail_the_preset_check() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("env.db");
+        let free = EnvironmentSpec {
+            profile: "other".to_owned(),
+            ..ephemeral()
+        }
+        .encode_to_vec();
+        EnvironmentStore::open(&path)?.create_for("k1", "env-1", &free, SPEC_ENCODING, true)?;
+        rusqlite::Connection::open(&path)?.execute(
+            "UPDATE environments SET state = 'bogus' WHERE environment_id = 'env-1'",
+            (),
+        )?;
+        let s = EnvironmentStore::open(&path)?.with_profiles(crate::test_support::test_profiles());
         assert_eq!(count_preset_bound(&s)?, 0);
         Ok(())
     }

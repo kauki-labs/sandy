@@ -151,6 +151,36 @@ fn assert_starts(dir: &Path, profiles: &Path, presets: Option<&Path>) -> Result<
     Ok(())
 }
 
+/// #973 review: an environment created before its profile gained a preset would reprovision with open egress, so the
+/// daemon refuses to start while one is live, naming the field and never the preset.
+#[test]
+fn a_live_environment_whose_profile_names_a_preset_stops_the_daemon() -> Result<()> {
+    use prost::Message;
+    let (dir, profiles) = setup()?;
+    let presets = dir.path().join("presets.json");
+    write_private(&presets, &presets_text(PRESET), 0o600)?;
+    let spec = sandy_control_proto::v1::EnvironmentSpec {
+        profile: "harness".to_owned(),
+        lifetime: Some(sandy_control_proto::v1::EnvironmentLifetime {
+            kind: sandy_control_proto::v1::EnvironmentLifetimeKind::Persistent.into(),
+            ttl_secs: 0,
+        }),
+        ..Default::default()
+    };
+    sandyd::environment_store::EnvironmentStore::open(&dir.path().join("sandyd.db"))?.create_for(
+        "k1",
+        "env-1",
+        &spec.encode_to_vec(),
+        sandyd::environment::SPEC_ENCODING,
+        true,
+    )?;
+    let (code, log) = run_refused(dir.path(), &profiles, Some(&presets))?;
+    ensure!(code == Some(1), "exit {code:?}: {log}");
+    ensure!(log.contains("egress_preset"), "the log must name the field: {log}");
+    ensure!(!log.contains(PRESET), "the log repeated a value: {log}");
+    Ok(())
+}
+
 #[test]
 fn a_profile_naming_a_preset_the_registry_lacks_stops_the_daemon() -> Result<()> {
     let (dir, profiles) = setup()?;
