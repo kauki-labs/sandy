@@ -1309,10 +1309,9 @@ mod fake_broker {
     #[rstest]
     #[case::runner_locked(Revalidation::Denied(DenyReason::RunnerLocked))]
     #[case::policy_denied(Revalidation::Denied(DenyReason::PolicyDenied))]
-    #[case::not_found(Revalidation::NotFound)]
-    #[case::gone(Revalidation::Gone)]
+    #[case::unspecified(Revalidation::Denied(DenyReason::Unspecified))]
     #[tokio::test]
-    async fn refresh_should_drop_the_credential_at_once_when_the_broker_refuses(
+    async fn refresh_should_drop_the_credential_for_good_when_the_broker_refuses(
         #[case] refusal: Revalidation,
     ) -> anyhow::Result<()> {
         let clock = FakeClock::new();
@@ -1325,11 +1324,98 @@ mod fake_broker {
 
         assert_eq!(token(&source, "/anthropic"), None);
         assert_eq!(broker.releases(), vec!["lease-1".to_string()], "released best effort");
-        // A dropped route is not revalidated or re-minted again.
-        clock.advance(REFRESH_INTERVAL);
-        source.refresh().await;
+        // A refused route is not revalidated or re-minted again, ever.
+        for _ in 0..6 {
+            clock.advance(REFRESH_INTERVAL);
+            source.refresh().await;
+        }
         assert_eq!(broker.revalidates(), 1);
         assert_eq!(broker.mints(), 1);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::not_found(Revalidation::NotFound)]
+    #[case::gone(Revalidation::Gone)]
+    #[tokio::test]
+    async fn a_lease_the_broker_no_longer_has_should_drop_at_once_and_mint_afresh(
+        #[case] answer: Revalidation,
+    ) -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = FakeBroker::minting(&clock, LEASE_TTL);
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        clock.advance(REFRESH_INTERVAL);
+        broker.answer(Ok(answer));
+        source.refresh().await;
+
+        assert_eq!(
+            token(&source, "/anthropic").as_deref(),
+            Some("tok-2"),
+            "recovered in the same tick"
+        );
+        assert_eq!(broker.releases(), vec!["lease-1".to_string()], "released best effort");
+        assert_eq!(broker.mints(), 2, "exactly one fresh mint");
+        assert_eq!(
+            broker.calls().last(),
+            Some(&Call::Mint {
+                target: "anthropic-key".into(),
+                supersedes: None
+            })
+        );
+        Ok(())
+    }
+
+    /// The broker committed a superseding mint but the reply was lost (transport error): it
+    /// released the old lease, which the next revalidation reports gone. The route recovers.
+    #[rstest]
+    #[case::gone(Revalidation::Gone)]
+    #[case::not_found(Revalidation::NotFound)]
+    #[tokio::test]
+    async fn a_lost_superseding_mint_reply_should_recover_on_the_next_tick(
+        #[case] answer: Revalidation,
+    ) -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = scripted(&clock, Duration::from_secs(500), |n| {
+            (n == 2).then(|| BrokerError::Transport("deadline".into()))
+        });
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        source.refresh().await;
+        assert_eq!(
+            token(&source, "/anthropic").as_deref(),
+            Some("tok-1"),
+            "kept on a transport error"
+        );
+
+        clock.advance(REFRESH_INTERVAL);
+        broker.answer(Ok(answer));
+        source.refresh().await;
+        assert_eq!(
+            token(&source, "/anthropic").as_deref(),
+            Some("tok-3"),
+            "recovered within one tick"
+        );
+        let fresh = broker.count(|c| matches!(c, Call::Mint { supersedes: None, .. }));
+        assert_eq!(fresh, 2, "the fetch plus exactly one fresh mint");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn release_all_should_still_delete_when_the_lease_map_is_poisoned() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = FakeBroker::minting(&clock, LEASE_TTL);
+        let source = fetched(&broker, &clock, &one_route()).await?;
+        let set = source.credentials();
+        let poisoner = std::thread::spawn(move || {
+            let _held = set.held.write();
+            panic!("poison the lease map");
+        });
+        assert!(poisoner.join().is_err(), "the lock is poisoned");
+
+        assert_eq!(token(&source, "/anthropic"), None, "a poisoned map serves nothing");
+        source.release_all().await;
+        assert_eq!(broker.releases(), vec!["lease-1".to_string()]);
         Ok(())
     }
 
@@ -2145,6 +2231,33 @@ mod cancel_safety {
         task.await?;
 
         assert_eq!(served, None, "token of a lease the broker says ended is still injected");
+        assert_eq!(broker.done(), vec!["lease-1"]);
+        Ok(())
+    }
+
+    /// Active with an expiry at or before now: the token is never served during the `DELETE`.
+    #[rstest::rstest]
+    #[case::at_now(Duration::ZERO)]
+    #[case::before_now(Duration::from_secs(1))]
+    #[tokio::test(start_paused = true)]
+    async fn an_active_answer_ending_now_should_not_be_served_during_its_release(
+        #[case] before: Duration,
+    ) -> anyhow::Result<()> {
+        let clock = StepClock::new();
+        let broker = SlowBroker::new(&clock, LEASE_TTL);
+        let s = source(&broker, &clock, &config(&["/a"], None)).await?;
+        broker.answers.lock().expect("lock").push_back(Revalidation::Active {
+            expires_at: clock.wall() - before,
+        });
+        broker.hang_release.store(true, SeqCst);
+        let s2 = Arc::clone(&s);
+        let task = tokio::spawn(async move { s2.refresh().await });
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(s.credentials().token("/a"), None, "served during the DELETE");
+        }
+        broker.hang_release.store(false, SeqCst);
+        task.await?;
         assert_eq!(broker.done(), vec!["lease-1"]);
         Ok(())
     }

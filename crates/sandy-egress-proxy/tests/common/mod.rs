@@ -66,6 +66,30 @@ impl Reply {
     }
 }
 
+/// A one-shot gate a broker handler can wait on, so a test holds a reply until it says so.
+#[derive(Clone, Default)]
+pub struct ReplyGate {
+    open: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl ReplyGate {
+    /// Block the handler until [`ReplyGate::open`], or `limit` passes (so a broken test cannot
+    /// hang the broker thread for ever). Returns whether the gate was opened.
+    pub fn wait(&self, limit: std::time::Duration) -> bool {
+        let (lock, cvar) = &*self.open;
+        let guard = lock.lock().expect("gate lock");
+        let (guard, _) = cvar.wait_timeout_while(guard, limit, |open| !*open).expect("gate lock");
+        *guard
+    }
+
+    /// Let every waiting and later handler through.
+    pub fn open(&self) {
+        let (lock, cvar) = &*self.open;
+        *lock.lock().expect("gate lock") = true;
+        cvar.notify_all();
+    }
+}
+
 fn der_to_pem(tag: &str, der: &[u8]) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(der);
     let mut pem = format!("-----BEGIN {tag}-----\n");

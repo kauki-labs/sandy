@@ -243,15 +243,47 @@ async fn guest_request(sock: &Path, path: &str) -> Result<String> {
 async fn ready_should_appear_only_after_the_first_lease_arrives() -> Result<()> {
     let pki = Pki::new()?;
     let files = common::write_files(&pki, &pki.client)?;
-    let broker = minting_broker(&pki)?;
+    let gate = common::ReplyGate::default();
+    let held = gate.clone();
+    let broker = FakeBroker::start(&pki, move |req: &Recorded| match req.method.as_str() {
+        "POST" => {
+            // The mint reply is held until the test opens the gate.
+            held.wait(Duration::from_secs(8));
+            Reply::json(
+                201,
+                serde_json::json!({"lease_id": "lease-1", "token": format!("{TOKEN}-1"), "expires_at": epoch_in(3600)}),
+            )
+        }
+        "DELETE" => Reply::empty(204),
+        _ => Reply::empty(500),
+    })?;
     let mut proxy = spawn(
         &policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic"]),
         &[],
         files.dir.path(),
     )?;
 
-    let line = first_line(&mut proxy.child)?;
-    assert_eq!(line, "READY\n");
+    // The mint request has arrived and its reply is held.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while broker.recorded().is_empty() {
+        anyhow::ensure!(Instant::now() < deadline, "the proxy never asked for a lease");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stdout = proxy.child.stdout.take().context("stdout")?;
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut line);
+        let _ = line_tx.send(line);
+    });
+    match line_rx.recv_timeout(Duration::from_secs(1)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        other => anyhow::bail!("stdout before the lease arrived: {other:?}"),
+    }
+
+    gate.open();
+    let line = line_rx.recv_timeout(Duration::from_secs(20))?;
+    assert_eq!(line, "READY\n", "READY once the lease arrived");
     let seen = broker.recorded();
     assert_eq!(methods(&seen), vec![("POST".into(), "/v1/leases".into())]);
     let body = &seen[0].body;
