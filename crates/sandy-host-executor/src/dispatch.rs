@@ -318,8 +318,51 @@ pub fn proxy_credentials_from(
     job_id: &str,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<ProxyCredentials, DispatchError> {
-    let _ = (spec, job_id, get);
-    Err(DispatchError::ProxyCredentialsInvalid("not wired yet"))
+    if spec.target.is_empty() || spec.repos.is_empty() {
+        return Err(DispatchError::ProxyCredentialsInvalid(
+            "the spec needs a broker target and at least one repository",
+        ));
+    }
+    // Explicit narrowing only: with no permissions the broker could mint a token broader than the proxy's write gate.
+    if spec.permissions.is_empty() {
+        return Err(DispatchError::ProxyCredentialsInvalid(
+            "the spec must name the lease's permissions",
+        ));
+    }
+    let config = BrokerConfig::from_get(&get)
+        .map_err(DispatchError::CredentialBrokerUnavailable)?
+        .ok_or_else(|| {
+            DispatchError::CredentialBrokerUnavailable(
+                "no credential broker configured on this host (SANDY_CRED_BROKER_URL unset)".to_string(),
+            )
+        })?;
+    let ca_path = config.ca_path.ok_or_else(|| {
+        DispatchError::CredentialBrokerUnavailable(
+            "SANDY_CRED_CA is unset: the egress proxy trusts only the broker CA it is given".to_string(),
+        )
+    })?;
+    check_credential_ceiling(
+        &sandy_executor_proto::CredentialSpec {
+            target: spec.target.clone(),
+            capabilities: Vec::new(),
+            repos: spec.repos.clone(),
+        },
+        &config.targets,
+    )?;
+    Ok(ProxyCredentials {
+        broker_url: config.url,
+        ca_path,
+        client_cert_path: config.cert_path,
+        client_key_path: config.key_path,
+        run_id: job_id.to_owned(),
+        profile: (!spec.profile.is_empty()).then(|| spec.profile.clone()),
+        target: spec.target.clone(),
+        repos: spec.repos.clone(),
+        permissions: spec.permissions.clone().into_iter().collect(),
+        // A dispatched job can be attached at any time, and an attached run is unlimited: no ceiling. The proxy's
+        // parent-death exit and the backend's stop at run end bound the lease instead.
+        max_run_secs: None,
+    })
 }
 
 /// The allow-list a dispatch's egress policy names (A1, #483): `None` for no policy, `Some` (an empty list included)
