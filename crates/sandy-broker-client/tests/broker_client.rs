@@ -618,3 +618,34 @@ fn client_trusts_only_the_configured_ca() -> anyhow::Result<()> {
     assert!(broker.recorded().is_empty(), "no request reached the broker");
     Ok(())
 }
+
+#[tokio::test]
+async fn transport_errors_never_name_the_lease_id() -> anyhow::Result<()> {
+    const LEASE_ID: &str = "lease-ID-7f3e9a";
+    let pki = Pki::new()?;
+
+    // A rogue client certificate: the handshake fails after the request URL is known.
+    let broker = FakeBroker::start(&pki, |_| lease_reply())?;
+    let rogue = write_files(&pki, &pki.rogue_client)?;
+    let client = BrokerClient::new(&config(&broker, &rogue))?;
+    let mut errors = vec![
+        client.revalidate(LEASE_ID).await.expect_err("rogue cert"),
+        client.release(LEASE_ID).await.expect_err("rogue cert"),
+    ];
+
+    // A broker that is gone: connection refused.
+    let files = write_files(&pki, &pki.client)?;
+    let cfg = config(&broker, &files);
+    drop(broker);
+    let client = BrokerClient::new(&cfg)?;
+    errors.push(client.revalidate(LEASE_ID).await.expect_err("refused"));
+    errors.push(client.release(LEASE_ID).await.expect_err("refused"));
+
+    for err in errors {
+        assert!(matches!(err, BrokerError::Transport(_)), "got {err:?}");
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains(LEASE_ID), "lease id in error: {text}");
+        }
+    }
+    Ok(())
+}

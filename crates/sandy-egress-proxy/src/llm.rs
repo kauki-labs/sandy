@@ -25,6 +25,15 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::credential::{CredentialSet, normalize_prefix};
+
+/// Where the upstream client finds the host's root store, named in its start-up error.
+#[cfg(target_os = "macos")]
+const ROOT_STORE_HINT: &str = "needs the system keychain's trust settings; SSL_CERT_FILE is ignored on macOS";
+/// Where the upstream client finds the host's root store, named in its start-up error.
+#[cfg(not(target_os = "macos"))]
+const ROOT_STORE_HINT: &str = "needs a system root store, or SSL_CERT_FILE or SSL_CERT_DIR";
+
 /// Type-erased boxed response body for LLM proxy responses.
 pub type BoxedBody = BoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 
@@ -284,6 +293,97 @@ pub struct LlmRouteConfig {
     pub secret_file: PathBuf,
 }
 
+/// Where a broker-sourced route's credential comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteSource {
+    /// The lease the [`crate::credential`] source holds for this route's prefix, paired by prefix
+    /// with an entry of the envelope's `credentials.routes`.
+    Broker,
+}
+
+/// An LLM route whose credential the proxy fetches from the broker instead of reading a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmSourceRoute {
+    /// Request URL path prefix to match (e.g. `/anthropic`).
+    pub prefix: String,
+    /// Pinned static upstream origin URL.
+    pub upstream: String,
+    /// Which auth header to inject.
+    pub auth_header: LlmAuthHeader,
+    /// Credential source.
+    pub source: RouteSource,
+}
+
+/// One `llm_routes` entry: a host `secret_file` or a broker `source`, exactly one of the two.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawLlmRoute")]
+pub enum LlmRoute {
+    /// Secret read once from a `0600` host file.
+    SecretFile(LlmRouteConfig),
+    /// Credential fetched from the broker.
+    Source(LlmSourceRoute),
+}
+
+impl LlmRoute {
+    /// The route's request path prefix.
+    pub fn prefix(&self) -> &str {
+        match self {
+            Self::SecretFile(route) => &route.prefix,
+            Self::Source(route) => &route.prefix,
+        }
+    }
+}
+
+impl From<LlmRouteConfig> for LlmRoute {
+    fn from(route: LlmRouteConfig) -> Self {
+        Self::SecretFile(route)
+    }
+}
+
+// Unknown fields are ignored, as `LlmRouteConfig` always has (INV-7).
+#[derive(Deserialize)]
+struct RawLlmRoute {
+    prefix: String,
+    upstream: String,
+    auth_header: LlmAuthHeader,
+    #[serde(default)]
+    secret_file: Option<PathBuf>,
+    #[serde(default)]
+    source: Option<RouteSource>,
+}
+
+impl TryFrom<RawLlmRoute> for LlmRoute {
+    type Error = &'static str;
+
+    fn try_from(raw: RawLlmRoute) -> Result<Self, Self::Error> {
+        match (raw.secret_file, raw.source) {
+            (Some(secret_file), None) => Ok(Self::SecretFile(LlmRouteConfig {
+                prefix: raw.prefix,
+                upstream: raw.upstream,
+                auth_header: raw.auth_header,
+                secret_file,
+            })),
+            (None, Some(source)) => Ok(Self::Source(LlmSourceRoute {
+                prefix: raw.prefix,
+                upstream: raw.upstream,
+                auth_header: raw.auth_header,
+                source,
+            })),
+            _ => Err("an llm route needs exactly one of secret_file and source"),
+        }
+    }
+}
+
+/// Where a resolved route's header value comes from.
+#[derive(Clone)]
+pub enum RouteSecret {
+    /// Read from a host file at start.
+    Static(Arc<Zeroizing<String>>),
+    /// Looked up per request in the broker credentials; absent means `503`.
+    Broker,
+}
+
 /// Resolved and loaded LLM route with validated upstream origin and in-memory zeroizing secret.
 #[derive(Clone)]
 pub struct ResolvedRoute {
@@ -293,8 +393,8 @@ pub struct ResolvedRoute {
     pub upstream_url: Url,
     /// Auth header type.
     pub auth_header: LlmAuthHeader,
-    /// Upstream secret stored securely.
-    pub secret: Arc<Zeroizing<String>>,
+    /// Upstream secret, or where to get it.
+    pub secret: RouteSecret,
 }
 
 /// An error encountered while loading routes or handling proxy requests.
@@ -321,6 +421,9 @@ pub enum LlmProxyError {
     /// Upstream request failed.
     #[error("upstream error: {0}")]
     UpstreamError(String),
+    /// A broker-sourced route has no broker credentials to read.
+    #[error("route {0} has source broker but no credentials envelope")]
+    MissingCredentials(String),
 }
 
 /// Read a secret file safely according to INV-6:
@@ -398,6 +501,7 @@ pub fn load_secret_file(path: &Path) -> Result<Zeroizing<String>, LlmProxyError>
 pub struct LlmProxy {
     routes: Vec<ResolvedRoute>,
     client: reqwest::Client,
+    credentials: Option<Arc<CredentialSet>>,
 }
 
 impl LlmProxy {
@@ -406,41 +510,62 @@ impl LlmProxy {
     /// Validates all secret files and upstream origins before returning.
     /// If `allow_insecure_test` is true, `http://` is allowed for local test harnesses.
     pub fn new(routes: &[LlmRouteConfig], allow_insecure_test: bool) -> Result<Self, LlmProxyError> {
+        let routes: Vec<LlmRoute> = routes.iter().cloned().map(LlmRoute::from).collect();
+        Self::with_credentials(&routes, None, allow_insecure_test)
+    }
+
+    /// Create an `LlmProxy` whose [`LlmRoute::Source`] routes read their header value from
+    /// `credentials` on every request, and answer `503` while it holds none for the prefix.
+    ///
+    /// # Errors
+    /// As [`LlmProxy::new`], and [`LlmProxyError::MissingCredentials`] for a source route without
+    /// `credentials`.
+    pub fn with_credentials(
+        routes: &[LlmRoute],
+        credentials: Option<Arc<CredentialSet>>,
+        allow_insecure_test: bool,
+    ) -> Result<Self, LlmProxyError> {
         let mut resolved = Vec::with_capacity(routes.len());
 
         for route in routes {
-            let secret = load_secret_file(&route.secret_file)?;
+            let (upstream, auth_header, secret) = match route {
+                LlmRoute::SecretFile(file) => (
+                    &file.upstream,
+                    &file.auth_header,
+                    RouteSecret::Static(Arc::new(load_secret_file(&file.secret_file)?)),
+                ),
+                LlmRoute::Source(source) => {
+                    if credentials.is_none() {
+                        return Err(LlmProxyError::MissingCredentials(source.prefix.clone()));
+                    }
+                    (&source.upstream, &source.auth_header, RouteSecret::Broker)
+                }
+            };
 
-            let upstream_url = Url::parse(&route.upstream)
-                .map_err(|e| LlmProxyError::InvalidUpstream(route.upstream.clone(), e.to_string()))?;
+            let upstream_url =
+                Url::parse(upstream).map_err(|e| LlmProxyError::InvalidUpstream(upstream.clone(), e.to_string()))?;
 
             if upstream_url.scheme() != "https" {
                 if !allow_insecure_test {
                     return Err(LlmProxyError::InvalidUpstream(
-                        route.upstream.clone(),
+                        upstream.clone(),
                         "only https:// upstreams are permitted in production".into(),
                     ));
                 }
                 // Under allow_insecure_test, ensure it is strictly loopback
                 if upstream_url.scheme() != "http" {
                     return Err(LlmProxyError::InvalidUpstream(
-                        route.upstream.clone(),
+                        upstream.clone(),
                         "test upstream must be http:// or https://".into(),
                     ));
                 }
             }
 
-            let prefix = if route.prefix.ends_with('/') && route.prefix.len() > 1 {
-                route.prefix.trim_end_matches('/').to_string()
-            } else {
-                route.prefix.clone()
-            };
-
             resolved.push(ResolvedRoute {
-                prefix,
+                prefix: normalize_prefix(route.prefix()).to_string(),
                 upstream_url,
-                auth_header: route.auth_header.clone(),
-                secret: Arc::new(secret),
+                auth_header: auth_header.clone(),
+                secret,
             });
         }
 
@@ -448,11 +573,24 @@ impl LlmProxy {
         let client = reqwest::Client::builder()
             .redirect(RedirectPolicy::none())
             .build()
-            .map_err(|e| LlmProxyError::UpstreamError(format!("building reqwest client: {e}")))?;
+            .map_err(|e| {
+                // reqwest's own text is only "builder error"; the cause is in the source chain.
+                // Upstreams are verified against the host's root store; without one the proxy
+                // cannot start.
+                let mut text = format!("building the upstream HTTPS client ({ROOT_STORE_HINT}): {e}");
+                let mut source = Error::source(&e);
+                while let Some(cause) = source {
+                    text.push_str(": ");
+                    text.push_str(&cause.to_string());
+                    source = cause.source();
+                }
+                LlmProxyError::UpstreamError(text)
+            })?;
 
         Ok(Self {
             routes: resolved,
             client,
+            credentials,
         })
     }
 
@@ -515,6 +653,15 @@ impl LlmProxy {
             None => return Self::error_response(StatusCode::NOT_FOUND, "no matching LLM route"),
         };
 
+        // A broker route without a live credential (refused, expired, released) is never forwarded.
+        let secret = match &route.secret {
+            RouteSecret::Static(secret) => Arc::clone(secret),
+            RouteSecret::Broker => match self.credentials.as_ref().and_then(|c| c.token(&route.prefix)) {
+                Some(token) => token,
+                None => return Self::error_response(StatusCode::SERVICE_UNAVAILABLE, "credential unavailable"),
+            },
+        };
+
         // Construct destination URL strictly from the pinned upstream origin + remainder + query.
         let mut target_url = route.upstream_url.clone();
         let target_base_path = target_url.path().trim_end_matches('/');
@@ -540,8 +687,12 @@ impl LlmProxy {
         // Inject the configured secret header.
         match route.auth_header {
             LlmAuthHeader::XApiKey => {
-                let val = match HeaderValue::from_str(route.secret.as_str()) {
-                    Ok(v) => v,
+                let val = match HeaderValue::from_str(secret.as_str()) {
+                    Ok(mut v) => {
+                        // Kept out of `Debug` output and HPACK indexing.
+                        v.set_sensitive(true);
+                        v
+                    }
                     Err(_) => {
                         return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid secret header value");
                     }
@@ -549,9 +700,13 @@ impl LlmProxy {
                 headers.insert(HeaderName::from_static("x-api-key"), val);
             }
             LlmAuthHeader::AuthorizationBearer => {
-                let bearer = format!("Bearer {}", route.secret.as_str());
+                let bearer = Zeroizing::new(format!("Bearer {}", secret.as_str()));
                 let val = match HeaderValue::from_str(&bearer) {
-                    Ok(v) => v,
+                    Ok(mut v) => {
+                        // Kept out of `Debug` output and HPACK indexing.
+                        v.set_sensitive(true);
+                        v
+                    }
                     Err(_) => {
                         return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid secret header value");
                     }
@@ -559,8 +714,12 @@ impl LlmProxy {
                 headers.insert(hyper::header::AUTHORIZATION, val);
             }
             LlmAuthHeader::XGoogApiKey => {
-                let val = match HeaderValue::from_str(route.secret.as_str()) {
-                    Ok(v) => v,
+                let val = match HeaderValue::from_str(secret.as_str()) {
+                    Ok(mut v) => {
+                        // Kept out of `Debug` output and HPACK indexing.
+                        v.set_sensitive(true);
+                        v
+                    }
                     Err(_) => {
                         return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid secret header value");
                     }
@@ -764,6 +923,43 @@ mod route_loader_tests {
         let err = load_llm_routes_from_settings(None, Some(&tok), None, &[]).unwrap_err();
         assert!(err.contains(LLM_GATEWAY_URL_ENV), "{err}");
         Ok(())
+    }
+
+    #[test]
+    fn llm_route_should_parse_a_secret_file_or_a_broker_source() -> anyhow::Result<()> {
+        let file: LlmRoute = serde_json::from_str(
+            r#"{"prefix":"/a","upstream":"https://a.example","auth_header":"x-api-key","secret_file":"/k"}"#,
+        )?;
+        assert!(matches!(file, LlmRoute::SecretFile(ref r) if r.secret_file == Path::new("/k")));
+        let source: LlmRoute = serde_json::from_str(
+            r#"{"prefix":"/a","upstream":"https://a.example","auth_header":"x-api-key","source":"broker"}"#,
+        )?;
+        assert!(matches!(source, LlmRoute::Source(ref r) if r.source == RouteSource::Broker));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::both(
+        r#"{"prefix":"/a","upstream":"https://a","auth_header":"x-api-key","secret_file":"/k","source":"broker"}"#
+    )]
+    #[case::neither(r#"{"prefix":"/a","upstream":"https://a","auth_header":"x-api-key"}"#)]
+    #[case::unknown_source(r#"{"prefix":"/a","upstream":"https://a","auth_header":"x-api-key","source":"vault"}"#)]
+    fn llm_route_should_refuse_an_ambiguous_or_unknown_credential(#[case] json: &str) {
+        assert!(serde_json::from_str::<LlmRoute>(json).is_err(), "{json}");
+    }
+
+    #[test]
+    fn llm_proxy_should_refuse_a_broker_route_without_credentials() {
+        let route = LlmRoute::Source(LlmSourceRoute {
+            prefix: "/a".into(),
+            upstream: "https://a.example".into(),
+            auth_header: LlmAuthHeader::XApiKey,
+            source: RouteSource::Broker,
+        });
+        assert!(matches!(
+            LlmProxy::with_credentials(&[route], None, false),
+            Err(LlmProxyError::MissingCredentials(_))
+        ));
     }
 
     #[test]

@@ -6,22 +6,27 @@
 mod conn;
 
 use std::{
+    collections::BTreeSet,
     io::{Read, Write},
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
 };
 
+use futures_util::FutureExt;
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use sandy_api::egress::AllowList;
+use sandy_broker_client::BrokerClient;
 use sandy_egress_proxy::{
     Policy,
-    llm::{LlmProxy, LlmRouteConfig},
+    credential::{self, CredentialSource, CredentialsConfig, Ended, SystemClock, normalize_prefix},
+    llm::{LlmProxy, LlmRoute},
 };
 use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    signal::unix::SignalKind,
     sync::Semaphore,
 };
 
@@ -137,31 +142,101 @@ enum RawPolicyInput {
     EnvelopeWithLlm {
         #[serde(default)]
         allow: Option<AllowList>,
-        llm_routes: Vec<LlmRouteConfig>,
+        llm_routes: Vec<LlmRoute>,
     },
     EnvelopeWithAllow {
         allow: AllowList,
         #[serde(default)]
-        llm_routes: Vec<LlmRouteConfig>,
+        llm_routes: Vec<LlmRoute>,
     },
     Bare(AllowList),
     Empty {},
 }
 
-fn parse_policy_json(json: &str) -> Result<(Policy, Vec<LlmRouteConfig>), String> {
-    let input: RawPolicyInput = serde_json::from_str(json).map_err(|e| format!("policy is not valid JSON: {e}"))?;
-    let (allow_list, llm_routes) = match input {
+/// The parsed stdin policy.
+#[derive(Debug)]
+struct ParsedPolicy {
+    policy: Policy,
+    llm_routes: Vec<LlmRoute>,
+    credentials: Option<CredentialsConfig>,
+}
+
+fn parse_policy_json(json: &str) -> Result<ParsedPolicy, String> {
+    let mut value: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("policy is not valid JSON: {e}"))?;
+    // `credentials` and `llm_routes` are parsed on their own and strictly: the untagged envelope
+    // below reads any object it cannot match as `Empty {}`, which would start the proxy with no
+    // credentials, no routes and no allow-list instead of refusing the envelope. serde's message
+    // can quote a value, so only the field name is reported.
+    let object = value.as_object_mut();
+    let (raw_credentials, raw_routes) = match object {
+        Some(o) => (o.remove("credentials"), o.remove("llm_routes")),
+        None => (None, None),
+    };
+    let credentials = match raw_credentials {
+        Some(raw) => {
+            let config: CredentialsConfig = serde_json::from_value(raw)
+                .map_err(|_| "policy credentials: not a valid credentials envelope".to_string())?;
+            config.validate().map_err(|e| format!("policy credentials: {e}"))?;
+            Some(config)
+        }
+        None => None,
+    };
+    let strict_routes: Option<Vec<LlmRoute>> = match raw_routes {
+        Some(raw) => {
+            let routes = serde_json::from_value(raw).map_err(|_| {
+                "policy llm_routes: each route needs prefix, upstream, auth_header and exactly one of secret_file and \
+                 source"
+                    .to_string()
+            })?;
+            // Put an empty list back so the envelope variant chosen below is the same as before.
+            if let Some(o) = value.as_object_mut() {
+                o.insert("llm_routes".into(), serde_json::Value::Array(Vec::new()));
+            }
+            Some(routes)
+        }
+        None => None,
+    };
+    let input: RawPolicyInput = serde_json::from_value(value).map_err(|e| format!("policy is not valid JSON: {e}"))?;
+    let (allow_list, enum_routes) = match input {
         RawPolicyInput::EnvelopeWithLlm { allow, llm_routes } => (allow.unwrap_or_default(), llm_routes),
         RawPolicyInput::EnvelopeWithAllow { allow, llm_routes } => (allow, llm_routes),
         RawPolicyInput::Bare(allow) => (allow, Vec::new()),
         RawPolicyInput::Empty {} => (AllowList::default(), Vec::new()),
     };
+    let llm_routes = strict_routes.unwrap_or(enum_routes);
+    check_credential_pairing(&llm_routes, credentials.as_ref())?;
     let policy = Policy::from_allow_list(&allow_list).map_err(|e| e.to_string())?;
-    Ok((policy, llm_routes))
+    Ok(ParsedPolicy {
+        policy,
+        llm_routes,
+        credentials,
+    })
+}
+
+/// Every broker-sourced LLM route has exactly one credentials route with its prefix, and every
+/// credentials route serves one: no route without a lease, no lease without a route.
+fn check_credential_pairing(llm_routes: &[LlmRoute], credentials: Option<&CredentialsConfig>) -> Result<(), String> {
+    let sourced: BTreeSet<&str> = llm_routes
+        .iter()
+        .filter(|r| matches!(r, LlmRoute::Source(_)))
+        .map(|r| normalize_prefix(r.prefix()))
+        .collect();
+    let leased: BTreeSet<&str> = credentials
+        .map(|c| c.routes.iter().map(|r| normalize_prefix(&r.prefix)).collect())
+        .unwrap_or_default();
+    if sourced != leased {
+        return Err(
+            "policy credentials: every llm route with source broker needs exactly one credentials route with its \
+             prefix, and the reverse"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Read the whole policy from stdin, then drop it (closing stdin).
-fn read_policy() -> Result<(Policy, Vec<LlmRouteConfig>), String> {
+fn read_policy() -> Result<ParsedPolicy, String> {
     let mut json = String::new();
     std::io::stdin()
         .read_to_string(&mut json)
@@ -312,20 +387,12 @@ async fn serve_llm(listener: BoundListener, proxy: Arc<LlmProxy>, slots: Arc<Sem
     }
 }
 
-async fn serve(config: CliConfig, policy: Policy, llm_proxy: Option<Arc<LlmProxy>>) -> Result<(), String> {
-    let bound_connect = match &config.connect_listen {
-        Some(listen) => Some(BoundListener::bind(listen)?),
-        None => None,
-    };
-
-    let bound_llm = match &config.llm_listen {
-        Some(listen) => Some(BoundListener::bind(listen)?),
-        None => None,
-    };
-
-    // Both listeners (if configured) are bound; write READY
-    ready().map_err(|e| format!("writing READY: {e}"))?;
-
+async fn serve_listeners(
+    bound_connect: Option<BoundListener>,
+    bound_llm: Option<BoundListener>,
+    policy: Policy,
+    llm_proxy: Option<Arc<LlmProxy>>,
+) -> Result<(), String> {
     let policy = Arc::new(policy);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
 
@@ -350,27 +417,175 @@ async fn serve(config: CliConfig, policy: Policy, llm_proxy: Option<Arc<LlmProxy
     Ok(())
 }
 
+/// How often a credentialed proxy checks that the process that launched it is still there.
+const PARENT_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Resolves once the proxy's parent is gone: `getppid()` no longer names the process that
+/// launched it, because the parent exited and the proxy was reparented.
+///
+/// Polled rather than `PR_SET_PDEATHSIG`: that is Linux-only, and it fires when the spawning
+/// *thread* exits, which would release a live run's credentials. Polling works the same on macOS.
+async fn parent_gone(launcher: Option<rustix::process::Pid>) {
+    let mut ticks = tokio::time::interval(PARENT_POLL);
+    loop {
+        ticks.tick().await;
+        if rustix::process::getppid() != launcher {
+            return;
+        }
+    }
+}
+
+/// The pending stop: [`stop_signal`] over handlers installed before the fetch.
+type StopSignal = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Install the stop handlers. Done before the fetch, so a stop during it does not kill the proxy
+/// with leases minted and unreleased.
+fn install_stop_signal() -> Result<StopSignal, String> {
+    let signal = |kind| tokio::signal::unix::signal(kind).map_err(|e| format!("installing signal handler: {e}"));
+    Ok(Box::pin(stop_signal(
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::interrupt())?,
+        signal(SignalKind::hangup())?,
+    )))
+}
+
+/// Resolves on the first SIGTERM, SIGINT or SIGHUP: the backend's stop at run end or after a
+/// failed hypervisor launch.
+async fn stop_signal(
+    mut term: tokio::signal::unix::Signal,
+    mut int: tokio::signal::unix::Signal,
+    mut hup: tokio::signal::unix::Signal,
+) {
+    tokio::select! {
+        _ = term.recv() => {},
+        _ = int.recv() => {},
+        _ = hup.recv() => {},
+    }
+}
+
+async fn serve(
+    config: CliConfig,
+    policy: Policy,
+    llm_proxy: Option<Arc<LlmProxy>>,
+    credentials: Option<(Arc<CredentialSource<BrokerClient>>, StopSignal)>,
+    launcher: Option<rustix::process::Pid>,
+) -> Result<(), String> {
+    let bound_connect = match &config.connect_listen {
+        Some(listen) => Some(BoundListener::bind(listen)?),
+        None => None,
+    };
+
+    let bound_llm = match &config.llm_listen {
+        Some(listen) => Some(BoundListener::bind(listen)?),
+        None => None,
+    };
+
+    let Some((source, mut stop)) = credentials else {
+        // Both listeners (if configured) are bound; write READY
+        ready().map_err(|e| format!("writing READY: {e}"))?;
+        return serve_listeners(bound_connect, bound_llm, policy, llm_proxy).await;
+    };
+
+    // A stop that arrived during the fetch: release and exit without READY.
+    if (&mut stop).now_or_never().is_some() {
+        return Ok(());
+    }
+    /// Why the credentialed run stopped.
+    enum Stop {
+        Signal,
+        ParentGone,
+    }
+    let stop = async move {
+        tokio::select! {
+            () = stop => Stop::Signal,
+            // An orphan (the backend's SIGKILL took the parent, or it died): release and exit.
+            () = parent_gone(launcher) => Stop::ParentGone,
+        }
+    };
+    // Its own task, so a panic in a refresh is seen here (fail closed) and not a process abort.
+    let mut refresh = tokio::spawn(credential::run_until(Arc::clone(&source), stop));
+
+    ready().map_err(|e| format!("writing READY: {e}"))?;
+
+    let outcome = tokio::select! {
+        joined = &mut refresh => match joined {
+            Ok(Ended::Stopped(Stop::Signal)) => Ok(()),
+            Ok(Ended::Stopped(Stop::ParentGone)) => Err("parent process exited; credentials released".to_string()),
+            Ok(Ended::RunCeiling) => Err(format!(
+                "run ceiling of {} s reached (credentials.max_run_secs); credentials released",
+                source.max_run_secs().unwrap_or_default()
+            )),
+            // Revocation can no longer be seen once the timer stops: fail closed.
+            Err(e) => Err(format!("credential refresh failed: {e}")),
+        },
+        served = serve_listeners(bound_connect, bound_llm, policy, llm_proxy) => served,
+    };
+    // `run_until` released on its own paths; this covers a panic and the listeners ending.
+    // Polling a finished `JoinHandle` again would panic: cancel and reap it only while it runs.
+    if !refresh.is_finished() {
+        refresh.abort();
+        let _ = refresh.await;
+    }
+    source.release_all().await;
+    outcome
+}
+
+/// Parse, fetch credentials, build the LLM proxy and serve. Credentials are released on every
+/// path out of here once fetched.
+async fn run() -> Result<(), String> {
+    // Read first, so a parent that dies during start-up is still noticed.
+    let launcher = rustix::process::getppid();
+    let config = parse_args(std::env::args().skip(1))?;
+    let ParsedPolicy {
+        policy,
+        llm_routes,
+        credentials,
+    } = read_policy()?;
+
+    // Fetched before any listener binds and before READY: a failure exits with no READY (INV-4).
+    // Only a credentialed proxy handles stop signals; others keep the default action (INV-7).
+    let (source, stop) = match &credentials {
+        Some(envelope) => {
+            let stop = install_stop_signal()?;
+            let client = BrokerClient::new(&envelope.client_config()).map_err(|e| format!("broker client: {e}"))?;
+            let source = CredentialSource::fetch(client, Arc::new(SystemClock::new()), envelope)
+                .await
+                .map_err(|e| format!("fetching credentials: {e}"))?;
+            (Some(Arc::new(source)), Some(stop))
+        }
+        None => (None, None),
+    };
+
+    let served = async {
+        let llm_proxy = if !llm_routes.is_empty() || config.llm_listen.is_some() {
+            let proxy = LlmProxy::with_credentials(
+                &llm_routes,
+                source.as_ref().map(|s| s.credentials()),
+                config.allow_insecure_test,
+            )
+            .map_err(|e| format!("initializing LLM proxy: {e}"))?;
+            Some(Arc::new(proxy))
+        } else {
+            None
+        };
+        let credentialed = source.clone().zip(stop);
+        serve(config, policy, llm_proxy, credentialed, launcher).await
+    }
+    .await;
+
+    if let Some(source) = &source {
+        source.release_all().await;
+    }
+    served
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    let result = async {
-        let config = parse_args(std::env::args().skip(1))?;
-        let (policy, llm_routes) = read_policy()?;
-
-        let llm_proxy = if !llm_routes.is_empty() || config.llm_listen.is_some() {
-            let proxy = LlmProxy::new(&llm_routes, config.allow_insecure_test)
-                .map_err(|e| format!("initializing LLM proxy: {e}"))?;
-            Some(Arc::new(proxy))
-        } else {
-            None
-        };
-
-        serve(config, policy, llm_proxy).await
-    }
-    .await;
+    let result = run().await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -387,7 +602,11 @@ mod tests {
     #[test]
     fn parses_bare_allow_list() {
         let json = r#"{"rules": [{"host": "example.com", "port": 443}]}"#;
-        let (policy, routes) = parse_policy_json(json).expect("valid bare policy");
+        let ParsedPolicy {
+            policy,
+            llm_routes: routes,
+            ..
+        } = parse_policy_json(json).expect("valid bare policy");
         assert!(routes.is_empty());
         assert_ne!(policy, Policy::default());
     }
@@ -405,9 +624,13 @@ mod tests {
                 }
             ]
         }"#;
-        let (policy, routes) = parse_policy_json(json).expect("valid envelope policy");
+        let ParsedPolicy {
+            policy,
+            llm_routes: routes,
+            ..
+        } = parse_policy_json(json).expect("valid envelope policy");
         assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].prefix, "/anthropic");
+        assert_eq!(routes[0].prefix(), "/anthropic");
         assert_ne!(policy, Policy::default());
     }
 
@@ -423,9 +646,101 @@ mod tests {
                 }
             ]
         }"#;
-        let (policy, routes) = parse_policy_json(json).expect("valid envelope policy");
+        let ParsedPolicy {
+            policy,
+            llm_routes: routes,
+            ..
+        } = parse_policy_json(json).expect("valid envelope policy");
         assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].prefix, "/openai");
+        assert_eq!(routes[0].prefix(), "/openai");
         assert_eq!(policy, Policy::default());
+    }
+
+    fn credentials_json(routes: &str) -> String {
+        format!(
+            r#"{{
+                "broker_url": "https://broker.example:8443",
+                "ca_path": "/etc/sandy/broker-ca.pem",
+                "client_cert_path": "/etc/sandy/runner.crt",
+                "client_key_path": "/etc/sandy/runner.key",
+                "run_id": "run-1",
+                "profile": "dev",
+                "routes": {routes}
+            }}"#
+        )
+    }
+
+    const SOURCE_ROUTE: &str = r#"{"prefix": "/anthropic", "upstream": "https://api.anthropic.com", "auth_header": "x-api-key", "source": "broker"}"#;
+
+    #[test]
+    fn parses_a_credentials_envelope_paired_with_a_source_route() -> anyhow::Result<()> {
+        let json = format!(
+            r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,
+            credentials_json(r#"[{"prefix": "/anthropic", "source": "kv", "target": "anthropic-key"}]"#)
+        );
+        let parsed = parse_policy_json(&json).map_err(anyhow::Error::msg)?;
+        let creds = parsed
+            .credentials
+            .ok_or_else(|| anyhow::anyhow!("credentials parsed"))?;
+        assert_eq!(creds.run_id, "run-1");
+        assert_eq!(creds.routes[0].target, "anthropic-key");
+        assert!(matches!(parsed.llm_routes[0], LlmRoute::Source(_)));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::absent("", None)]
+    #[case::set(r#", "max_run_secs": 7200"#, Some(7200))]
+    fn parses_an_optional_max_run_secs(#[case] field: &str, #[case] expected: Option<u64>) -> anyhow::Result<()> {
+        let creds = credentials_json(&format!(
+            r#"[{{"prefix": "/anthropic", "source": "kv", "target": "t"}}]{field}"#
+        ));
+        let json = format!(r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {creds}}}"#);
+        let parsed = parse_policy_json(&json).map_err(anyhow::Error::msg)?;
+        let creds = parsed
+            .credentials
+            .ok_or_else(|| anyhow::anyhow!("credentials parsed"))?;
+        assert_eq!(creds.max_run_secs, expected);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::unknown_credentials_field(
+        format!(r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {{"token": "x"}}}}"#)
+    )]
+    #[case::credentials_not_an_object(format!(r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": 7}}"#))]
+    #[case::source_route_without_credentials(format!(r#"{{"llm_routes": [{SOURCE_ROUTE}]}}"#))]
+    #[case::credentials_route_without_source_route(format!(
+        r#"{{"credentials": {}}}"#,
+        credentials_json(r#"[{"prefix": "/anthropic", "source": "kv", "target": "t"}]"#)
+    ))]
+    #[case::prefix_mismatch(format!(
+        r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,
+        credentials_json(r#"[{"prefix": "/openai", "source": "kv", "target": "t"}]"#)
+    ))]
+    #[case::max_run_secs_not_a_number(format!(
+        r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,
+        credentials_json(r#"[{"prefix": "/anthropic", "source": "kv", "target": "t"}], "max_run_secs": "12h""#)
+    ))]
+    #[case::max_run_secs_zero(format!(
+        r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,
+        credentials_json(r#"[{"prefix": "/anthropic", "source": "kv", "target": "t"}], "max_run_secs": 0"#)
+    ))]
+    #[case::empty_credentials_routes(format!(
+        r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,
+        credentials_json("[]")
+    ))]
+    #[case::route_with_both(
+        r#"{"allow": {"rules": []}, "llm_routes": [{"prefix": "/a", "upstream": "https://a", "auth_header": "x-api-key", "secret_file": "/k", "source": "broker"}]}"#.to_string()
+    )]
+    #[case::route_with_neither(
+        r#"{"llm_routes": [{"prefix": "/a", "upstream": "https://a", "auth_header": "x-api-key"}]}"#.to_string()
+    )]
+    #[case::route_with_unknown_source(
+        r#"{"allow": {"rules": [{"host": "example.com", "port": 443}]}, "llm_routes": [{"prefix": "/a", "upstream": "https://a", "auth_header": "x-api-key", "source": "vault"}]}"#.to_string()
+    )]
+    #[case::llm_routes_not_a_list(r#"{"llm_routes": {"prefix": "/a"}}"#.to_string())]
+    fn refuses_a_malformed_or_unpaired_credentials_envelope(#[case] json: String) {
+        assert!(parse_policy_json(&json).is_err(), "{json}");
     }
 }

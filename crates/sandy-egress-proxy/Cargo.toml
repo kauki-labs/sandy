@@ -36,6 +36,7 @@ nix = { workspace = true, features = ["net"] }
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 sandy-api.workspace = true
+sandy-broker-client.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -46,6 +47,7 @@ tokio = { workspace = true, features = [
   "time",
   "macros",
   "rt-multi-thread",
+  "signal",
 ] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -59,14 +61,19 @@ tokio-vsock.workspace = true
 [dev-dependencies]
 sandy-egress-proxy = { path = ".", features = ["test-loopback"] }
 anyhow.workspace = true
+base64.workspace = true
 proptest = "1.7"
+rcgen.workspace = true
 rstest.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
+rustls.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true
 tokio = { workspace = true, features = [
   "macros",
   "rt-multi-thread",
   "time",
   "net",
   "io-util",
+  "test-util",
 ] }

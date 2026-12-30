@@ -334,6 +334,8 @@ impl BrokerClient {
 
 async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, BrokerError> {
     request.send().await.map_err(|e| {
+        // The URL carries the lease id, which logs and errors must not (telemetry rule).
+        let e = e.without_url();
         let mut text = e.to_string();
         let mut source = std::error::Error::source(&e);
         while let Some(cause) = source {
