@@ -23,6 +23,10 @@ use crate::{
 };
 
 const MAX_BODY: usize = 1024 * 1024;
+/// Matches `sandy_api::egress::MAX_EGRESS_RULES` so oversized policies return `400 invalid_request` rather than `503`.
+const MAX_EGRESS_RULES: usize = 256;
+/// Matches `sandy_api::egress::MAX_EGRESS_HOST_LEN` (measured after stripping one trailing dot).
+const MAX_EGRESS_HOST_LEN: usize = 253;
 
 /// How a connection was authenticated, which decides how a request's client is found (decision 10).
 #[derive(Clone, Copy)]
@@ -291,9 +295,14 @@ async fn submit(state: &Arc<State>, client: &Client, req: Request<Incoming>) -> 
     }
     let egress = match body.egress {
         Some(rules) => {
+            if rules.len() > MAX_EGRESS_RULES {
+                return Err(INVALID);
+            }
             let mut proto_rules = Vec::with_capacity(rules.len());
             for rule in rules {
-                if rule.host.is_empty()
+                let host_len = rule.host.strip_suffix('.').unwrap_or(&rule.host).len();
+                if host_len == 0
+                    || host_len > MAX_EGRESS_HOST_LEN
                     || rule
                         .host
                         .bytes()

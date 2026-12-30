@@ -626,10 +626,13 @@ async fn submit_job_with_invalid_egress_rule_is_invalid_request() -> Result<()> 
         ..Opts::default()
     })
     .await?;
+    let long_host = "a".repeat(254);
     for bad_rule in [
         json!({"host": "", "port": 443}),
+        json!({"host": ".", "port": 443}),
         json!({"host": "bad host", "port": 443}),
         json!({"host": "api.github.com", "port": 0}),
+        json!({"host": long_host, "port": 443}),
     ] {
         let mut body = submit_body();
         body["egress"] = json!([bad_rule]);
@@ -640,5 +643,13 @@ async fn submit_job_with_invalid_egress_rule_is_invalid_request() -> Result<()> 
             "{bad_rule}"
         );
     }
+    let mut too_many = submit_body();
+    too_many["egress"] = json!(vec![json!({"host": "example.com", "port": 443}); 257]);
+    let (status, resp) = f.call("POST", "/v1/jobs", Some(TOKEN_A), Some(too_many)).await?;
+    assert_eq!(
+        (status, &resp["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_request")),
+        "257 egress rules must be invalid_request"
+    );
     Ok(())
 }
