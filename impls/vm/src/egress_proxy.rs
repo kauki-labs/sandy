@@ -12,6 +12,10 @@
 //!   its `READY` line.
 //! - [`egress_relay_argv`] builds the guest-side wrapper command, and [`console_command`] nests it around the agent.
 //! - [`ProxyHandle::exited`] tells a proxy that died from one the backend is about to kill.
+//! - A `delivery = proxy` run ([`ProxyCredentials`], proxy credential injection Block 7) adds the `credentials` and
+//!   `forge` envelope (paths, never values), the forge listener and relay targets, and a longer `READY` wait for the
+//!   lease fetch. Its stop is SIGTERM and a bounded grace before SIGKILL, so the proxy releases its leases; a proxy
+//!   with no credentials is killed at once, as before.
 
 use std::{
     collections::BTreeMap,
@@ -274,6 +278,8 @@ pub(crate) struct ProxyHandle {
     child: Child,
     port: u32,
     llm_port: Option<u32>,
+    /// For a credentialed proxy: how long it has after SIGTERM to release its leases. `None` kills at once.
+    stop_grace: Option<Duration>,
 }
 
 /// Why one start attempt failed.
@@ -310,8 +316,23 @@ impl ProxyHandle {
         }
     }
 
-    /// Kill the proxy and reap it. Best effort: it may already be gone.
+    /// Stop the proxy and reap it. Best effort: it may already be gone. A credentialed proxy first gets SIGTERM and
+    /// its stop grace to release its leases (its SIGTERM handler sends the `DELETE`s); one still running after that,
+    /// and a proxy with no credentials, gets SIGKILL.
     pub(crate) fn kill(&mut self) {
+        if let Some(grace) = self.stop_grace.take()
+            && matches!(self.child.try_wait(), Ok(None))
+            && rustix::process::kill_process(
+                rustix::process::Pid::from_child(&self.child),
+                rustix::process::Signal::TERM,
+            )
+            .is_ok()
+        {
+            let deadline = Instant::now() + grace;
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(STOP_POLL);
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -320,23 +341,32 @@ impl ProxyHandle {
         launch: &EgressLaunch<'_>,
         on_spawn: &mut dyn FnMut(u32) -> std::io::Result<()>,
     ) -> Result<Self, BackendError> {
-        let policy = if launch.llm_routes.is_empty() {
-            serde_json::to_vec(launch.policy)
-                .map_err(|err| BackendError::Spawn(format!("egress proxy did not start: encode policy: {err}")))?
-        } else {
-            let env = serde_json::json!({
+        let envelope = match &launch.credentials {
+            // INV-7: with neither, the bare allow-list, as before.
+            None if launch.llm_routes.is_empty() => serde_json::to_value(launch.policy),
+            None => Ok(serde_json::json!({
                 "allow": launch.policy,
                 "llm_routes": launch.llm_routes,
-            });
-            serde_json::to_vec(&env)
-                .map_err(|err| BackendError::Spawn(format!("egress proxy did not start: encode policy: {err}")))?
+            })),
+            Some(credentials) => {
+                let (credentials, forge) = credentials.envelope();
+                Ok(serde_json::json!({
+                    "allow": launch.policy,
+                    "llm_routes": launch.llm_routes,
+                    "credentials": credentials,
+                    "forge": forge,
+                }))
+            }
         };
+        let policy = envelope
+            .and_then(|envelope| serde_json::to_vec(&envelope))
+            .map_err(|err| BackendError::Spawn(format!("egress proxy did not start: encode policy: {err}")))?;
         let cid = match &launch.listen {
             ProxyListen::Vsock { cid } => *cid,
             // A bind failure on the unix socket is not a port clash: no retry.
             ProxyListen::Unix { socket } => {
                 let mut args = vec!["--unix".to_owned(), socket.to_string_lossy().into_owned()];
-                let llm_port = if !launch.llm_routes.is_empty() {
+                let llm_port = if launch.serves_http() {
                     let llm_sock = launch.llm_socket.clone().unwrap_or_else(|| {
                         let mut s = socket.clone();
                         s.set_extension("llm.sock");
@@ -365,7 +395,7 @@ impl ProxyHandle {
                 "--peer-cid".to_owned(),
                 cid.to_string(),
             ];
-            let llm_port = if !launch.llm_routes.is_empty() {
+            let llm_port = if launch.serves_http() {
                 let mut lp = random_proxy_port();
                 while lp == port {
                     lp = random_proxy_port();
@@ -455,16 +485,21 @@ impl<'a> RelayTarget<'a> {
 
 /// The guest command in proxy mode: the relay wrapper around `rest` (the job, or the agent-mode
 /// invocation).
-pub(crate) fn egress_relay_argv(program: &Path, port: u32, llm_port: Option<u32>, rest: &[String]) -> Vec<String> {
+pub(crate) fn egress_relay_argv(target: &RelayTarget<'_>, rest: &[String]) -> Vec<String> {
     let mut argv = vec![
-        program.to_string_lossy().into_owned(),
+        target.program.to_string_lossy().into_owned(),
         "egress-relay".to_owned(),
         "--vsock-port".to_owned(),
-        port.to_string(),
+        target.port.to_string(),
     ];
-    if let Some(lp) = llm_port {
+    if let Some(lp) = target.llm_port {
         argv.push("--llm-vsock-port".to_owned());
         argv.push(lp.to_string());
+        // The relay refuses a forge target without the LLM listener, and the proxy serves the route only there.
+        for repo in target.forge_targets {
+            argv.push("--forge-target".to_owned());
+            argv.push(repo.clone());
+        }
     }
     argv.push("--".to_owned());
     argv.extend(rest.iter().cloned());
@@ -522,7 +557,7 @@ pub(crate) fn console_command<'a>(
         None => with_agent,
     };
     match relay {
-        Some(target) => egress_relay_argv(target.program, target.port, target.llm_port, &with_memory),
+        Some(target) => egress_relay_argv(&target, &with_memory),
         None => with_memory,
     }
 }
@@ -543,6 +578,9 @@ fn start_once(
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
+    if launch.credentials.is_some() {
+        command.envs(launch.root_store_env.iter().map(|(name, value)| (name, value)));
+    }
     let child = command
         .args(args)
         .stdin(Stdio::piped())
@@ -551,7 +589,14 @@ fn start_once(
         .spawn()
         .map_err(|err| StartFailure::Other(format!("spawn `{}`: {err}", launch.bin.display())))?;
     // Reported before the wait for READY below: a kill during it must still leave a record of the proxy.
-    let mut handle = ProxyHandle { child, port, llm_port };
+    // A credentialed proxy may hold leases from its start-up fetch on, so every stop below gets the grace too.
+    let stop_grace = launch.credentials.as_ref().map(|_| launch.stop_grace);
+    let mut handle = ProxyHandle {
+        child,
+        port,
+        llm_port,
+        stop_grace,
+    };
     // A record that cannot take the proxy stops it (the handle kills on drop) and fails the start (#676).
     if let Err(err) = on_spawn(handle.child.id()) {
         return Err(StartFailure::Other(crate::orphans::unrecorded_message(&err)));
@@ -597,7 +642,8 @@ fn start_once(
         let buf = stderr.lock().map(|b| b.clone()).unwrap_or_default();
         String::from_utf8_lossy(&buf).trim().to_owned()
     };
-    match line_rx.recv_timeout(launch.ready_deadline) {
+    let ready_wait = launch.ready_wait();
+    match line_rx.recv_timeout(ready_wait) {
         Ok(Ok(Some(line))) if line.trim() == "READY" => Ok(handle),
         Ok(Ok(Some(line))) => {
             handle.kill();
@@ -623,8 +669,7 @@ fn start_once(
         Err(mpsc::RecvTimeoutError::Timeout) => {
             handle.kill();
             Err(StartFailure::Other(format!(
-                "no READY within {:?}; stderr: {}",
-                launch.ready_deadline,
+                "no READY within {ready_wait:?}; stderr: {}",
                 tail()
             )))
         }
@@ -1055,7 +1100,7 @@ pub(crate) mod tests {
     fn the_relay_wraps_the_rest_as_one_flat_argv() {
         let rest = ["sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()];
         assert_eq!(
-            egress_relay_argv(Path::new("/p/sandy-agent"), 50000, None, &rest),
+            egress_relay_argv(&(Path::new("/p/sandy-agent"), 50000).into(), &rest),
             [
                 "/p/sandy-agent",
                 "egress-relay",
@@ -1068,7 +1113,7 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(
-            egress_relay_argv(Path::new("/p/sandy-agent"), 50000, Some(5002), &rest),
+            egress_relay_argv(&(Path::new("/p/sandy-agent"), 50000, Some(5002)).into(), &rest),
             [
                 "/p/sandy-agent",
                 "egress-relay",

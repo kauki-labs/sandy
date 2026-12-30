@@ -48,7 +48,7 @@ use crate::{
     agent::agent_outcome,
     comms::CommsRelayGuard,
     console::{Markers, PipeTransport, run_console},
-    egress_proxy::{EgressLaunch, ProxyHandle, console_command},
+    egress_proxy::{EgressLaunch, ProxyCredentials, ProxyHandle, RelayTarget, console_command},
     memory::MemoryRelayGuard,
     orphans::{BoxRecorder, SweepReport, unrecorded, wipe_staging},
     share::VirtiofsdTransport,
@@ -277,6 +277,8 @@ pub struct QemuBackend {
     agent_used: AtomicBool,
     /// Host-side transparent LLM proxy routes forwarded to `sandy-egress-proxy` (INV-1, INV-5).
     llm_routes: Vec<LlmRouteConfig>,
+    /// A `delivery = proxy` run's credentials, leased by `sandy-egress-proxy` (INV-1, INV-4).
+    proxy_credentials: Option<ProxyCredentials>,
     /// When set, the guest job runs behind `sandy-agent acp-bridge` on [`ACP_VSOCK_PORT`] and the
     /// host exposes a single-client `AcpHostBridge` at this Unix socket path.
     acp_socket: Option<PathBuf>,
@@ -351,6 +353,17 @@ impl QemuBackend {
     #[must_use]
     pub fn with_llm_routes(mut self, routes: Vec<LlmRouteConfig>) -> Self {
         self.llm_routes = routes;
+        self
+    }
+
+    /// Give `sandy-egress-proxy` a `delivery = proxy` run's credentials: it leases them before `READY`, so a refused
+    /// lease fails the launch before qemu spawns, and the guest reaches the forge through the proxy with no credential
+    /// of its own (INV-1, INV-4).
+    ///
+    /// Requires `RunSpec::egress` to be `Some`, as [`with_llm_routes`](Self::with_llm_routes) does.
+    #[must_use]
+    pub fn with_proxy_credentials(mut self, credentials: ProxyCredentials) -> Self {
+        self.proxy_credentials = Some(credentials);
         self
     }
 
@@ -575,9 +588,7 @@ impl QemuBackend {
             spec.command,
             spec.env,
             agent.map(|(program, _)| program),
-            egress
-                .zip(proxy.as_ref())
-                .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
+            egress.zip(proxy.as_ref()).map(|(e, p)| RelayTarget::for_proxy(e, p)),
             acp.map(|(program, _)| (program, ACP_VSOCK_PORT)),
             memory.map(|(program, _)| (program, crate::memory::MEMORY_VSOCK_PORT)),
         );
@@ -1081,6 +1092,12 @@ impl VirtualizationBackend for QemuBackend {
                     .to_string(),
             ));
         }
+        if self.proxy_credentials.is_some() && spec.egress.is_none() {
+            return Err(BackendError::Spawn(
+                "proxy credentials require an egress policy (RunSpec::egress); refusing to boot without the proxy"
+                    .to_string(),
+            ));
+        }
         if self.acp_socket.is_some() && !cfg!(target_os = "linux") {
             return Err(BackendError::Spawn(
                 "qemu ACP bridge needs a Linux host: the host reaches guest acp-bridge over AF_VSOCK (vhost-vsock)"
@@ -1203,6 +1220,9 @@ impl VirtualizationBackend for QemuBackend {
                 let mut launch = EgressLaunch::new(policy, cid, program);
                 if !self.llm_routes.is_empty() {
                     launch = launch.with_llm_routes(self.llm_routes.clone());
+                }
+                if let Some(credentials) = &self.proxy_credentials {
+                    launch = launch.with_credentials(credentials.clone());
                 }
                 launch
             });
@@ -2547,5 +2567,20 @@ exec sleep 30"#,
             matches!(result, Err(BackendError::Spawn(ref msg)) if msg.contains("LLM proxy routes require")),
             "got {result:?}"
         );
+    }
+
+    /// Block 7: proxy credentials with no egress policy would have no proxy to hold them; refused before boot.
+    #[test]
+    fn qemu_backend_should_refuse_proxy_credentials_without_egress_policy() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let command = ["true".to_string()];
+        let result = QemuBackend::new()
+            .with_proxy_credentials(crate::egress_proxy::tests::credentials(dir.path())?)
+            .run(&demo_spec(&command));
+        anyhow::ensure!(
+            matches!(result, Err(BackendError::Spawn(ref msg)) if msg.contains("proxy credentials require")),
+            "got {result:?}"
+        );
+        Ok(())
     }
 }
