@@ -52,6 +52,11 @@ pub const REMINT_BELOW: Duration = Duration::from_secs(600);
 /// cannot stretch a credential past what was asked for.
 pub const LEASE_TTL: Duration = Duration::from_secs(3600);
 
+/// Upper bound on `credentials.max_run_secs`: 366 days.
+///
+/// Far beyond any run, and small enough that adding it to a clock reading cannot overflow.
+pub const MAX_RUN_SECS_LIMIT: u64 = 366 * 24 * 3600;
+
 /// Wall-clock deadline for one broker call.
 ///
 /// Keeps a hung broker from stalling start-up, a refresh, or the release on shutdown.
@@ -124,8 +129,14 @@ impl CredentialsConfig {
         if self.routes.is_empty() {
             return Err(CredentialError::Config("credentials.routes is empty"));
         }
-        if self.max_run_secs == Some(0) {
-            return Err(CredentialError::Config("credentials.max_run_secs must be positive"));
+        match self.max_run_secs {
+            Some(0) => return Err(CredentialError::Config("credentials.max_run_secs must be positive")),
+            Some(secs) if secs > MAX_RUN_SECS_LIMIT => {
+                return Err(CredentialError::Config(
+                    "credentials.max_run_secs must be at most 366 days",
+                ));
+            }
+            _ => {}
         }
         let mut seen = HashSet::new();
         for route in &self.routes {
@@ -353,6 +364,33 @@ impl CredentialSet {
             .unwrap_or_default()
     }
 
+    /// A deadline that has already passed: the request path never serves it.
+    fn now_deadline(&self) -> Deadline {
+        Deadline {
+            mono: self.clock.mono(),
+            wall: self.clock.wall(),
+        }
+    }
+
+    /// Make `prefix`'s `lease_id` unusable at once, keeping the entry so a later release still
+    /// sees it.
+    fn revoke(&self, prefix: &str, lease_id: &str) {
+        let now = self.now_deadline();
+        if let Some(h) = self.write().get_mut(prefix).filter(|h| h.lease_id == lease_id) {
+            h.deadline = now;
+        }
+    }
+
+    /// Hold an unusable lease (no token, already ended) under `prefix` until its `DELETE` returns.
+    fn park(&self, prefix: &str, lease_id: &str) {
+        let held = Held {
+            lease_id: lease_id.to_string(),
+            token: Arc::new(Zeroizing::new(String::new())),
+            deadline: self.now_deadline(),
+        };
+        self.write().insert(prefix.to_string(), held);
+    }
+
     /// Remove `prefix` if it still holds `lease_id` (a superseding mint may have replaced it).
     fn drop_lease(&self, prefix: &str, lease_id: &str) {
         let mut held = self.write();
@@ -554,10 +592,17 @@ where
                 RefreshOutcome::Continue
             };
         }
+        if gate.ceiling {
+            return RefreshOutcome::RunCeiling;
+        }
         if self.ceiling_left() == Some(Duration::ZERO) {
+            // No broker call here: the release runs in `run_until` (or the caller's
+            // `release_all`), outside any future a stop can drop.
             tracing::warn!("credential run ceiling reached; releasing every lease");
             gate.ceiling = true;
-            self.release_locked(&mut gate).await;
+            for (prefix, lease_id, _) in self.set.snapshot() {
+                self.set.revoke(&prefix, &lease_id);
+            }
             return RefreshOutcome::RunCeiling;
         }
         let mut tried = BTreeSet::new();
@@ -579,10 +624,10 @@ where
                     }
                 },
                 Ok(refusal) => {
-                    self.set.drop_lease(&prefix, &lease_id);
                     tracing::warn!(prefix, answer = ?refusal, "broker refused the lease; credential dropped");
-                    // Best effort, so the broker can revoke the upstream token now, not at its expiry.
-                    self.release_one(&prefix, &lease_id).await;
+                    // Unusable at once; released best effort so the broker can revoke the upstream
+                    // token now, not at its expiry.
+                    self.retire(&prefix, &lease_id).await;
                     continue;
                 }
                 // INV-4: kept, but only until its own deadline, which nothing here raises.
@@ -606,11 +651,20 @@ where
         RefreshOutcome::Continue
     }
 
-    /// Release a lease that ran out, then forget it. Its token is already unusable (the request
-    /// path checks the deadline), so it stays in the map until the `DELETE` is sent: a refresh
-    /// cancelled mid-release leaves it for `release_all` (a second `DELETE` answers 404, which
-    /// counts as released) instead of running beside the fresh lease minted next.
+    /// Make a lease unusable, release it, then forget it.
+    ///
+    /// The entry is revoked first (its token is never served again) but stays in the map until
+    /// its `DELETE` returns: a refresh cancelled mid-release leaves it for `release_all`, which
+    /// sends the `DELETE` again (a 404 counts as released), so a stop never loses a lease.
     async fn retire(&self, prefix: &str, lease_id: &str) {
+        self.set.revoke(prefix, lease_id);
+        self.release_one(prefix, lease_id).await;
+        self.set.drop_lease(prefix, lease_id);
+    }
+
+    /// Release a lease that never entered the map (unusable on arrival) the same cancel-safe way.
+    async fn retire_unusable(&self, prefix: &str, lease_id: &str) {
+        self.set.park(prefix, lease_id);
         self.release_one(prefix, lease_id).await;
         self.set.drop_lease(prefix, lease_id);
     }
@@ -634,7 +688,7 @@ where
                 }
                 Err((new_id, reason)) => {
                     tracing::warn!(prefix, reason, "minted lease unusable; retrying next refresh");
-                    self.release_one(prefix, &new_id).await;
+                    self.retire_unusable(prefix, &new_id).await;
                     Remint::Retry
                 }
             },
@@ -684,19 +738,18 @@ where
                     Remint::Done
                 }
                 Err((new_id, reason)) => {
-                    // The old lease is already released by the broker: nothing usable is left.
-                    self.set.drop_lease(prefix, lease_id);
+                    // The broker released the old lease when it minted this one: nothing usable is
+                    // left. The new lease replaces it in the map until its `DELETE` returns.
                     tracing::warn!(prefix, reason, "superseding lease unusable; dropped, minting afresh");
-                    self.release_one(prefix, &new_id).await;
+                    self.retire_unusable(prefix, &new_id).await;
                     Remint::Retry
                 }
             },
             // Refused: the broker kept the old lease, so it is released here (the drain on
             // release only sees leases still in the map).
             Err(err) if is_refusal(&err) => {
-                self.set.drop_lease(prefix, lease_id);
                 tracing::warn!(prefix, error = %err, "broker refused the superseding mint; credential dropped");
-                self.release_one(prefix, lease_id).await;
+                self.retire(prefix, lease_id).await;
                 Remint::Done
             }
             // A 201 the client could not read: the broker committed the mint and so released the
@@ -726,13 +779,19 @@ where
         if gate.released {
             return;
         }
-        gate.released = true;
         gate.pending.clear();
-        // Out of the request path first, then released with the broker.
-        let held: Vec<(String, Held)> = self.set.write().drain().collect();
-        for (prefix, h) in held {
-            self.release_one(&prefix, &h.lease_id).await;
+        // Every token out of the request path at once, before any broker call.
+        let held = self.set.snapshot();
+        for (prefix, lease_id, _) in &held {
+            self.set.revoke(prefix, lease_id);
         }
+        // Each entry leaves the map only after its `DELETE` returns, and `released` is set only
+        // once all have: a release cut off half way leaves the rest for the next `release_all`.
+        for (prefix, lease_id, _) in held {
+            self.release_one(&prefix, &lease_id).await;
+            self.set.drop_lease(&prefix, &lease_id);
+        }
+        gate.released = true;
     }
 }
 
@@ -748,8 +807,8 @@ enum Remint {
 pub enum RefreshOutcome {
     /// Keep refreshing.
     Continue,
-    /// The run reached `credentials.max_run_secs`: every lease is released and nothing more is
-    /// minted.
+    /// The run reached `credentials.max_run_secs`: every token is unusable and nothing more is
+    /// minted; the caller releases (`run_until` does).
     RunCeiling,
 }
 
@@ -769,8 +828,10 @@ where
     S: Future,
 {
     // A stop drops the refresh future at its current await, so the release does not wait out a
-    // hung broker. A superseding mint cut off this way may leave its new lease at the broker until
-    // its TTL; the lease the proxy held is released below.
+    // hung broker. A superseding or fresh mint (`mint_afresh`) cut off this way may leave its new
+    // lease at the broker until its TTL (the same class as sandy#975); every lease the proxy holds
+    // is still in the map and is released below. The release is outside the select, so the stop
+    // cannot cut it off; a caller that aborts this future must call `release_all` again.
     let ended = tokio::select! {
         out = stop => Ended::Stopped(out),
         () = run_refresh(Arc::clone(&source)) => Ended::RunCeiling,
@@ -780,8 +841,8 @@ where
 }
 
 /// Call [`CredentialSource::refresh`] every [`REFRESH_INTERVAL`], starting one interval from now.
-/// Returns at the run ceiling (`credentials.max_run_secs`), after the release, without waiting for
-/// the next tick; otherwise runs until dropped.
+/// Returns at the run ceiling (`credentials.max_run_secs`) without waiting for the next tick, and
+/// leaves the release to the caller; otherwise runs until dropped.
 pub async fn run_refresh<B>(source: Arc<CredentialSource<B>>)
 where
     B: LeaseBroker + Sync,
@@ -1595,7 +1656,14 @@ mod fake_broker {
 
         clock.advance(REFRESH_INTERVAL);
         assert_eq!(token(&source, "/anthropic"), None, "no credential past the ceiling");
+        let calls = broker.calls().len();
         assert_eq!(source.refresh().await, RefreshOutcome::RunCeiling);
+        assert_eq!(
+            broker.calls().len(),
+            calls,
+            "the ceiling makes no broker call in refresh"
+        );
+        source.release_all().await;
         assert_eq!(broker.releases().len(), 1, "the live lease is released");
         let calls = broker.calls().len();
         assert_eq!(source.refresh().await, RefreshOutcome::RunCeiling);
