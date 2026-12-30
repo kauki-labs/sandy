@@ -100,17 +100,13 @@ fn unplaced_refusal(request_id: u64, reason: &str, reconnect_hint: bool) -> Cont
 /// file on this machine, and no encrypted mesh transport carries it to a
 /// remote host yet (#495).
 fn submit_requires_local_dispatch(submit: &SubmitRequest) -> bool {
-    !submit.inputs.is_empty()
-        || !submit.outputs.is_empty()
-        || !submit.secrets.is_empty()
-        || submit.credential.is_some()
-        || submit.acp
+    !submit.inputs.is_empty() || !submit.outputs.is_empty() || !submit.secrets.is_empty() || submit.credential.is_some()
 }
 
-/// The refusal for an ACP-enabled Submit with no local host to place on.
+/// The refusal for an ACP-enabled Submit with no ACP-capable host to place on.
 fn acp_placement_refusal() -> String {
-    "no registered host declares shares_submitter_filesystem and acp_bridge; this Submit enables the ACP host bridge, \
-     which requires the submitter's own filesystem and ACP bridge support"
+    "no registered host declares acp_bridge together with the required isolation class and sandbox kind; this Submit \
+     enables the ACP host bridge, which requires ACP bridge support"
         .to_owned()
 }
 
@@ -340,11 +336,18 @@ fn proxy_delivery(
 }
 
 /// The refusal for a `delivery = proxy` profile run with no host to place on.
-fn proxy_placement_refusal() -> String {
-    "no registered host declares egress_proxy, broker_credential_mint and proxy_credentials with the required \
-     isolation class and sandbox kind; this Submit's profile has delivery = proxy, so the host egress proxy leases its \
-     credential with the host's runner certificate"
-        .to_owned()
+fn proxy_placement_refusal(requires_acp: bool) -> String {
+    if requires_acp {
+        "no registered host declares egress_proxy, broker_credential_mint, proxy_credentials and acp_bridge with the \
+         required isolation class and sandbox kind; this Submit enables the ACP host bridge and its profile has \
+         delivery = proxy, so the host egress proxy leases its credential with the host's runner certificate"
+            .to_owned()
+    } else {
+        "no registered host declares egress_proxy, broker_credential_mint and proxy_credentials with the required \
+         isolation class and sandbox kind; this Submit's profile has delivery = proxy, so the host egress proxy leases \
+         its credential with the host's runner certificate"
+            .to_owned()
+    }
 }
 
 /// `policy` as an [`sandy::AllowList`]. [`egress_policy_refusal`] has checked every port already.
@@ -463,8 +466,6 @@ fn first_path_field_name(submit: &SubmitRequest) -> &'static str {
         "outputs"
     } else if !submit.secrets.is_empty() {
         "secrets"
-    } else if submit.acp {
-        "acp"
     } else {
         "credential"
     }
@@ -954,17 +955,17 @@ pub async fn handle(
             };
             let dispatch_egress = to_dispatch_egress(submit.egress.as_ref());
             // Path needs excluding the credential itself (used when a host mints via broker_credential_mint):
-            let other_path_needs = if !submit.secrets.is_empty() || submit.acp {
+            let other_path_needs = if !submit.secrets.is_empty() {
                 crate::host_registry::PathNeeds::SharedFilesystem
             } else if !submit.inputs.is_empty() || !submit.outputs.is_empty() {
                 crate::host_registry::PathNeeds::SharedFilesystemOrTransfer
             } else {
                 crate::host_registry::PathNeeds::Anywhere
             };
-            // `secrets`, a `credential` (on legacy single-host paths), and `acp` bridge are files/sockets on this
-            // machine and need a host that shares the filesystem; `inputs` and `outputs` alone can also go to a host
-            // that declared `transfer` (#482, #807).
-            let path_needs = if !submit.secrets.is_empty() || submit.credential.is_some() || submit.acp {
+            // `secrets` and a `credential` (on legacy single-host paths) are files on this machine and need a host
+            // that shares the filesystem; `inputs` and `outputs` alone can also go to a host that declared `transfer`
+            // (#482, #807). Remote `acp` jobs allocate `acp.sock` on the executor host under `SANDY_ACP_SOCKET_DIR`.
+            let path_needs = if !submit.secrets.is_empty() || submit.credential.is_some() {
                 crate::host_registry::PathNeeds::SharedFilesystem
             } else if !submit.inputs.is_empty() || !submit.outputs.is_empty() {
                 crate::host_registry::PathNeeds::SharedFilesystemOrTransfer
@@ -1038,7 +1039,7 @@ pub async fn handle(
                  register a host-executor"
                     .to_owned()
             } else if proxy_credentials.is_some() {
-                proxy_placement_refusal()
+                proxy_placement_refusal(submit.acp)
             } else if credential_request.is_some() {
                 credential_placement_refusal()
             } else if submit.acp {
@@ -1290,7 +1291,14 @@ pub async fn handle(
                             credential_spec,
                             proxy_credentials: proxy_credentials.clone(),
                         };
-                        Some((candidate.host_id, candidate.registration, dispatch, is_broker_mint))
+                        let shares_submitter_fs = candidate.capabilities.shares_submitter_filesystem;
+                        Some((
+                            candidate.host_id,
+                            candidate.registration,
+                            dispatch,
+                            is_broker_mint,
+                            shares_submitter_fs,
+                        ))
                     }
                     Err(e) => {
                         // The OS RNG is unavailable — vanishingly rare.
@@ -1318,7 +1326,7 @@ pub async fn handle(
             // that would then sit `Pending` forever with no local fallback
             // and no distinct status a caller could ever notice.
             let dispatch_plan_reason = if proxy_credentials.is_some() {
-                proxy_placement_refusal()
+                proxy_placement_refusal(submit.acp)
             } else if credential_request.is_some() {
                 credential_placement_refusal()
             } else if submit.acp {
@@ -1356,7 +1364,8 @@ pub async fn handle(
             let mut dispatch_plan = dispatch_plan;
             let is_broker_mint = dispatch_plan
                 .as_ref()
-                .is_some_and(|(_, _, _, broker_mint)| *broker_mint);
+                .is_some_and(|(_, _, _, broker_mint, _)| *broker_mint);
+            let shares_submitter_fs = dispatch_plan.as_ref().is_some_and(|(_, _, _, _, shares_fs)| *shares_fs);
             let job_credential = match (&credential_request, registry.credentials()) {
                 (Some((name, capabilities)), Some(credentials)) if !is_broker_mint => {
                     let (credentials, name_for_mint, capabilities) =
@@ -1379,7 +1388,7 @@ pub async fn handle(
                 }
                 _ => None,
             };
-            if let (Some(bracket), Some((_, _, dispatch, _))) = (&job_credential, dispatch_plan.as_mut()) {
+            if let (Some(bracket), Some((_, _, dispatch, ..))) = (&job_credential, dispatch_plan.as_mut()) {
                 // The path only: the token stays in the file (decision 37).
                 if let sandy::SecretSource::File(path) = bracket.secret_ref().source {
                     dispatch.secrets.push(sandy_executor_proto::SecretRef {
@@ -1390,10 +1399,10 @@ pub async fn handle(
                 }
             }
 
-            let (acp_socket, acp_guard) = if submit.acp {
+            let (acp_socket, acp_guard) = if submit.acp && shares_submitter_fs {
                 let (sock, dir) = allocate_acp_socket(&job_id)?;
                 let sock_str = sock.display().to_string();
-                if let Some((_, _, ref mut dispatch, _)) = dispatch_plan {
+                if let Some((_, _, ref mut dispatch, ..)) = dispatch_plan {
                     dispatch.acp_socket = Some(sock_str.clone());
                 }
                 (Some(sock_str), Some(AcpDirGuard::new(dir)))
@@ -1479,7 +1488,7 @@ pub async fn handle(
 
             registry.insert(job_id.clone(), job_channel);
 
-            if let Some((host_id, registration, dispatch, _)) = dispatch_plan {
+            if let Some((host_id, registration, dispatch, ..)) = dispatch_plan {
                 // Best-effort: the job is already durably submitted above,
                 // so a failed dispatch (e.g. the host disconnected between
                 // being picked and this send — a narrow TOCTOU) leaves it
@@ -6931,6 +6940,57 @@ mod tests {
         let mut request = submit_req_untrusted_flake(1);
         if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
             submit.acp = true;
+        }
+        let response = handle(
+            &store,
+            &registry,
+            &host_registry,
+            Some(forward_back),
+            test_session(),
+            request,
+        )
+        .await?;
+        match response.result {
+            Some(control_response::Result::Error(err)) => {
+                assert!(
+                    err.message.contains("acp_bridge"),
+                    "refusal must mention acp_bridge: {err:?}"
+                );
+            }
+            other => anyhow::bail!("expected refusal error, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_submit_with_proxy_profile_and_acp_refusal_mentions_acp_bridge() -> anyhow::Result<()> {
+        let profiles = Arc::new(sandy::IdentityProfiles::parse(
+            r#"{"profiles":[{"name":"forge-rw","delivery":"proxy","egress_preset":"forge-llm","credential":"api.github.com","targets":["kauki-labs/sandy"],"capabilities":["read_code"]}]}"#,
+        )?);
+        let presets = Arc::new(sandy::EgressPresets::parse(
+            r#"{"presets":[{"name":"forge-llm","allow":["api.github.com:443"]}]}"#,
+        )?);
+        let (store, registry, host_registry) = (
+            new_store(),
+            Arc::new(JobRegistry::new()?.with_profiles(profiles, presets)),
+            new_host_registry(),
+        );
+        let peer_ip: std::net::IpAddr = "100.64.0.9".parse().context("peer ip literal")?;
+        let capabilities = sandy_executor_proto::Capabilities {
+            shares_submitter_filesystem: false,
+            egress_proxy: true,
+            broker_credential_mint: true,
+            proxy_credentials: true,
+            acp_bridge: false,
+            ..vm_untrusted_host_capabilities()
+        };
+        let _dispatch_rx = register_test_host(&host_registry, "proxy-no-acp", peer_ip, capabilities);
+
+        let forward_back: std::net::SocketAddr = "100.64.0.1:9000".parse().context("forward_back literal")?;
+        let mut request = submit_req_untrusted_flake(1);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.acp = true;
+            submit.profile = Some("forge-rw".to_owned());
         }
         let response = handle(
             &store,

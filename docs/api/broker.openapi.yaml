@@ -420,6 +420,23 @@ components:
               host_path:
                 type: string
                 description: Absolute host path under one of the client's roots, opened beneath that root without following a link. The broker rewrites it onto the operator's configured root in canonical form.
+        acp:
+          type: boolean
+          default: false
+          description: Expose an ACP host Unix socket bridge on the VM executor host.
+        profile:
+          type: string
+          description: Name of an identity profile from SANDY_PROFILES. Must be listed in the client's configured profiles (forbidden otherwise). Never a secret.
+        egress:
+          type: array
+          description: Optional egress allow-list (empty array means deny-all; narrows a profile's egress_preset when profile is also set).
+          items:
+            type: object
+            required: [host, port]
+            additionalProperties: false
+            properties:
+              host: {type: string, minLength: 1}
+              port: {type: integer, minimum: 1, maximum: 65535}
     JobState:
       type: string
       enum: [pending, running, succeeded, failed, cancelled]

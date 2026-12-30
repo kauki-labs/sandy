@@ -10,8 +10,8 @@ use hyper::{
     header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE},
 };
 use sandy_control_proto::{
-    CancelRequest, Input, IsolationClass as WireClass, JobStatus, ListRequest, Output, SecretRef, StatusRequest,
-    SubmitRequest, client, control_request, control_response,
+    CancelRequest, EgressPolicy, EgressRule, Input, IsolationClass as WireClass, JobStatus, ListRequest, Output,
+    SecretRef, StatusRequest, SubmitRequest, client, control_request, control_response,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -236,6 +236,19 @@ struct SubmitJob {
     outputs: Vec<OutputBody>,
     #[serde(default)]
     secrets: Vec<SecretBody>,
+    #[serde(default)]
+    acp: bool,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    egress: Option<Vec<EgressRuleBody>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EgressRuleBody {
+    host: String,
+    port: u16,
 }
 
 #[derive(Deserialize)]
@@ -271,6 +284,33 @@ async fn submit(state: &Arc<State>, client: &Client, req: Request<Incoming>) -> 
     if body.required_isolation_class > client.max_isolation_class {
         return Err(FORBIDDEN);
     }
+    if let Some(ref profile) = body.profile
+        && !client.profiles.contains(profile)
+    {
+        return Err(FORBIDDEN);
+    }
+    let egress = match body.egress {
+        Some(rules) => {
+            let mut proto_rules = Vec::with_capacity(rules.len());
+            for rule in rules {
+                if rule.host.is_empty()
+                    || rule
+                        .host
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    || rule.port == 0
+                {
+                    return Err(INVALID);
+                }
+                proto_rules.push(EgressRule {
+                    host: rule.host,
+                    port: u32::from(rule.port),
+                });
+            }
+            Some(EgressPolicy { rules: proto_rules })
+        }
+        None => None,
+    };
     // Every path must lie beneath one of the client's roots. The configured, canonical root goes to sandyd with the
     // path rewritten onto it (#618), never the client's own spelling: sandyd follows the root and then opens the path
     // beneath it without following a link, so neither a parent directory swapped after this check nor an alias the
@@ -334,9 +374,9 @@ async fn submit(state: &Arc<State>, client: &Client, req: Request<Incoming>) -> 
             .collect::<Result<_, ApiError>>()?,
         credential: None,
         cred_capabilities: Vec::new(),
-        egress: None,
-        acp: false,
-        profile: None,
+        egress,
+        acp: body.acp,
+        profile: body.profile,
     };
     let control_response::Result::Submit(done) = rpc(state, control_request::Op::Submit(submit)).await? else {
         return Err(UNAVAILABLE);

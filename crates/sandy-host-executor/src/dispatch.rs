@@ -1180,6 +1180,34 @@ fn validate_comms_socket(dispatch: &Dispatch) -> Result<Option<PathBuf>, Dispatc
     Ok(Some(sock_path))
 }
 
+/// Optional host-executor opt-in (`SANDY_ACP_COMMS_AUTO=1|true|yes`): when an ACP job has no explicit
+/// `dispatch.comms_socket`, pair a sibling `comms.sock` inside the same `0700` per-job ACP directory so host-side
+/// `xmpp-agent` can expose Streamable HTTP `comms-mcp` over vsock `:5004` without passing host paths over the wire.
+fn resolve_comms_socket(
+    dispatch: &Dispatch,
+    acp_socket: Option<&std::path::Path>,
+    auto_flag: Option<&str>,
+) -> Result<Option<PathBuf>, DispatchError> {
+    if let Some(explicit) = validate_comms_socket(dispatch)? {
+        return Ok(Some(explicit));
+    }
+    let auto_enabled = match auto_flag.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "false" | "no") => false,
+        Some("1" | "true" | "yes") => true,
+        Some(bad) => {
+            return Err(DispatchError::CommsSocketDirInvalid(format!(
+                "SANDY_ACP_COMMS_AUTO={bad:?} is not one of 1, true, yes, 0, false, no (or empty)"
+            )));
+        }
+    };
+    if auto_enabled && let Some(acp_sock) = acp_socket {
+        let sibling = acp_sock.with_file_name("comms.sock");
+        tracing::info!(job_id = %dispatch.job_id, comms_socket = %sibling.display(), "exposing auto-paired comms relay");
+        return Ok(Some(sibling));
+    }
+    Ok(None)
+}
+
 fn validate_memory_socket(dispatch: &Dispatch) -> Result<Option<PathBuf>, DispatchError> {
     let Some(ref sock_str) = dispatch.memory_socket else {
         return Ok(None);
@@ -1415,7 +1443,12 @@ pub fn handle_dispatch(
             } else {
                 None
             };
-            let comms_socket = validate_comms_socket(dispatch)?;
+            let comms_auto = std::env::var("SANDY_ACP_COMMS_AUTO").ok();
+            let comms_socket = resolve_comms_socket(
+                dispatch,
+                acp_setup.as_ref().map(|(sock, _)| sock.as_path()),
+                comms_auto.as_deref(),
+            )?;
             let memory_socket = validate_memory_socket(dispatch)?;
             let decoded = decode_flake_dispatch_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
             // Before flake resolution: validate host gateway config and SANDY_MEMORY_ALLOWED_BANKS ceiling
@@ -3035,6 +3068,28 @@ mod tests {
         };
         let err = validate_comms_socket(&dispatch).expect_err("relative path must be refused");
         assert!(matches!(err, DispatchError::CommsSocketDirInvalid(msg) if msg.contains("absolute")));
+    }
+
+    #[test]
+    fn resolve_comms_socket_pairs_sibling_only_when_auto_enabled() -> anyhow::Result<()> {
+        let dispatch = Dispatch {
+            job_id: "test-comms-auto".to_string(),
+            acp: true,
+            comms_socket: None,
+            ..Default::default()
+        };
+        let acp_sock = PathBuf::from("/run/sandy/acp/acp-test-comms-auto/acp.sock");
+        assert_eq!(resolve_comms_socket(&dispatch, Some(&acp_sock), None)?, None);
+        assert_eq!(resolve_comms_socket(&dispatch, Some(&acp_sock), Some("0"))?, None);
+        assert_eq!(
+            resolve_comms_socket(&dispatch, Some(&acp_sock), Some("1"))?,
+            Some(PathBuf::from("/run/sandy/acp/acp-test-comms-auto/comms.sock"))
+        );
+        assert_eq!(resolve_comms_socket(&dispatch, None, Some("1"))?, None);
+        let err = resolve_comms_socket(&dispatch, Some(&acp_sock), Some("maybe"))
+            .expect_err("invalid SANDY_ACP_COMMS_AUTO spelling must fail closed");
+        assert!(matches!(err, DispatchError::CommsSocketDirInvalid(_)));
+        Ok(())
     }
 
     #[cfg(unix)]
