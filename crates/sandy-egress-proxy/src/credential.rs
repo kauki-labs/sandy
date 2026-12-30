@@ -6,7 +6,9 @@
 //! returns an error, so the backend never launches the hypervisor (INV-4). [`run_refresh`] calls
 //! [`CredentialSource::refresh`] every [`REFRESH_INTERVAL`]:
 //!
-//! - a refusal (`403`, `404`, `410`) drops the credential at once, so its routes answer `503`;
+//! - a refusal (`403`) drops the credential at once and for good, so its routes answer `503`;
+//! - a lease the broker no longer has (`404`, `410`) is dropped at once and the route is minted afresh on the same tick
+//!   (a superseding mint whose reply was lost leaves exactly this);
 //! - a broker error keeps the credential until its own expiry, never past it;
 //! - an active lease with under [`REMINT_BELOW`] left is replaced by a superseding mint (the broker releases the old
 //!   lease, so the proxy does not `DELETE` it).
@@ -354,14 +356,11 @@ impl CredentialSet {
     }
 
     fn snapshot(&self) -> Vec<(String, String, Deadline)> {
-        self.held
-            .read()
-            .map(|held| {
-                held.iter()
-                    .map(|(prefix, h)| (prefix.clone(), h.lease_id.clone(), h.deadline))
-                    .collect()
-            })
-            .unwrap_or_default()
+        // A poisoned map still lists its leases: an empty list would skip their release.
+        let held = self.held.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.iter()
+            .map(|(prefix, h)| (prefix.clone(), h.lease_id.clone(), h.deadline))
+            .collect()
     }
 
     /// A deadline that has already passed: the request path never serves it.
@@ -623,6 +622,15 @@ where
                         continue;
                     }
                 },
+                // 404 or 410: the lease is gone (revoked, expired, or released by a superseding mint
+                // whose reply was lost), not refused. The token goes at once; the route mints afresh.
+                Ok(answer @ (Revalidation::NotFound | Revalidation::Gone)) => {
+                    tracing::warn!(prefix, answer = ?answer, "broker no longer has the lease; dropped, minting afresh");
+                    self.retire(&prefix, &lease_id).await;
+                    gate.pending.insert(prefix);
+                    continue;
+                }
+                // 403: the runner may no longer act. Dropped for good.
                 Ok(refusal) => {
                     tracing::warn!(prefix, answer = ?refusal, "broker refused the lease; credential dropped");
                     // Unusable at once; released best effort so the broker can revoke the upstream
