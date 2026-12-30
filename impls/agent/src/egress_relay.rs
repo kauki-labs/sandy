@@ -538,7 +538,8 @@ mod tests {
             "acme/widget/extra",
             "acme/..",
             "../widget",
-            "acme/.hidden",
+            "acme/.",
+            ".acme/widget",
             "-acme/widget",
             "acme/wid get",
             "acme/widget\nx",
@@ -551,6 +552,8 @@ mod tests {
         ] {
             assert!(with(bad).is_err(), "{bad:?} must be refused");
         }
+        // The proxy accepts a leading dot in a repository name (`.github`).
+        assert!(with("acme/.github").is_ok());
         assert!(
             parse_args(&args(&[
                 "--vsock-port",
@@ -613,6 +616,10 @@ mod tests {
         );
         assert_eq!(vars[2].1, "4");
         assert!(forge_git_env(LLM_PROXY_ADDR, &["acme/widget".to_string()], Some("x")).is_err());
+        // git reads an empty count as zero.
+        let empty = forge_git_env(LLM_PROXY_ADDR, &["acme/widget".to_string()], Some(""))?;
+        assert_eq!(empty[0].0, "GIT_CONFIG_KEY_0");
+        assert_eq!(empty[2], ("GIT_CONFIG_COUNT".to_string(), "1".to_string()));
         Ok(())
     }
 

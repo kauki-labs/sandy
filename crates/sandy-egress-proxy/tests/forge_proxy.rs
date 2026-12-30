@@ -4,8 +4,8 @@
 //! redirects) answered before anything reaches the upstream.
 //!
 //! The git rows replay the smart-HTTP requests `git clone` and `git push` make, so they need no git
-//! binary. `a_real_git_clone_and_push_should_work_through_the_route` drives a real `git`; it is
-//! ignored because the nix test derivation has no git on `PATH` (kauki-labs/sandy#953).
+//! binary. `a_real_git_clone_and_push_should_work_through_the_route` drives a real `git` (on
+//! `PATH` in the dev shell and in the nix test derivation).
 
 mod common;
 
@@ -719,7 +719,7 @@ async fn the_forge_token_should_never_reach_the_proxy_log() -> Result<()> {
     Ok(())
 }
 
-// ---- Real git (needs a git binary; not in the nix test derivation) ----
+// ---- Real git ----
 
 /// A smart-HTTP fake GitHub backed by `git upload-pack`/`git receive-pack --stateless-rpc` over
 /// bare repositories under `root`. Records the `authorization` header of every request.
@@ -844,7 +844,6 @@ async fn tcp_relay(sock: PathBuf) -> Result<u16> {
     Ok(port)
 }
 
-#[ignore = "needs git on PATH; the nix test derivation has none (kauki-labs/sandy#953)"]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_real_git_clone_and_push_should_work_through_the_route() -> Result<()> {
     let work = tempfile::tempdir()?;

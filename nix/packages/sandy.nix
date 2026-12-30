@@ -109,9 +109,12 @@ rec {
       # own declared inputs. `ncurses` ships the terminfo database common
       # `TERM` values (e.g. `xterm-256color`) resolve against, matching the
       # same reasoning in the guest's own `environment.systemPackages`.
+      # git (#953): the egress proxy's forge test drives a real `git clone`
+      # and `git push` through the /forge route.
       nativeBuildInputs = [
         pkgs.tmux
         pkgs.ncurses
+        pkgs.git
       ];
     }
   );
