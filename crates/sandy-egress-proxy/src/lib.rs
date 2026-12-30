@@ -17,9 +17,10 @@ pub use decide::{ResolveError, Resolver, decide};
 pub use filter::filter_addrs;
 pub use head::{HeadRead, Host, MAX_HEAD, Target, parse_head, read_head};
 pub use llm::{
-    LLM_GATEWAY_SECRET_NAME, LLM_GATEWAY_TOKEN_FILE_ENV, LLM_GATEWAY_URL_ENV, LlmAuthHeader, LlmProxy, LlmProxyError,
-    LlmRoute, LlmRouteConfig, LlmSourceRoute, OPERATOR_SECRETS_DIR_ENV, RouteSource, WELL_KNOWN_LLM_ROUTES,
-    WellKnownLlmRoute, load_llm_routes_from_dir, load_llm_routes_from_env, load_llm_routes_from_settings,
-    load_secret_file,
+    CLAUDE_OAUTH_SECRET_NAME, CLAUDE_OAUTH_TOKEN_FILE_ENV, CLAUDE_OAUTH_TOKENS_DIR_ENV, LLM_GATEWAY_SECRET_NAME,
+    LLM_GATEWAY_TOKEN_FILE_ENV, LLM_GATEWAY_URL_ENV, LlmAuthHeader, LlmProxy, LlmProxyError, LlmRoute, LlmRouteConfig,
+    LlmSourceRoute, OPERATOR_SECRETS_DIR_ENV, RouteSource, WELL_KNOWN_LLM_ROUTES, WellKnownLlmRoute,
+    load_claude_oauth_route_from_settings, load_llm_routes_from_dir, load_llm_routes_from_env,
+    load_llm_routes_from_settings, load_secret_file, merge_claude_oauth_route,
 };
 pub use verdict::{Status, Verdict};
