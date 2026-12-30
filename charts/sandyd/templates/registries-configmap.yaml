@@ -1,0 +1,19 @@
+{{- include "sandyd.registryCheck" . -}}
+{{- if or .Values.sandyd.egressPresets .Values.sandyd.profiles }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sandyd.fullname" . }}-registries
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sandyd.labels" . | nindent 4 }}
+data:
+  {{- if .Values.sandyd.egressPresets }}
+  presets.json: |
+    {{- dict "presets" .Values.sandyd.egressPresets | toJson | nindent 4 }}
+  {{- end }}
+  {{- if .Values.sandyd.profiles }}
+  profiles.json: |
+    {{- dict "profiles" .Values.sandyd.profiles | toJson | nindent 4 }}
+  {{- end }}
+{{- end }}

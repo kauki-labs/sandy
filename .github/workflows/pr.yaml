@@ -356,6 +356,8 @@ jobs:
           if helm template sandyd charts/sandyd --set image.repository=registry.example.com/sandyd --set image.digest="${DIGEST}" --set sandyd.meshAllowlist="${ALLOW}" --set-string 'broker.clientsJson=[{"id":"bad","token_sha256":"abc"}]' >/dev/null 2>&1; then
             echo "FAIL: non-loopback bearer token was accepted" >&2; exit 1
           fi
+      - name: Test sandyd chart egress presets and identity profiles
+        run: scripts/ci/test-sandyd-chart.sh
       - name: Test Pages builder
         run: python3 scripts/test_build_pages.py -v
   # Single aggregate merge gate: green only if every other job in this run
