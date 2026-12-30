@@ -18,16 +18,12 @@ on:
   release:
     types: [published]
   workflow_dispatch:
-
 concurrency:
   group: container-image-${{ github.ref }}
   cancel-in-progress: false
-
 permissions: {}
-
 env:
   CACHIX_CACHE_NAME: sandy
-
 jobs:
   publish:
     name: Build and publish sandyd image

@@ -500,6 +500,16 @@ fn active_verification_algorithms() -> &'static rustls::crypto::WebPkiSupportedA
         .signature_verification_algorithms
 }
 
+/// The process-default [`rustls::CryptoProvider`] (whichever won installation
+/// in [`ensure_crypto_provider`]), for the config builders; `ring` only if
+/// none is installed.
+#[allow(deprecated)]
+fn active_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+}
+
 #[derive(Debug)]
 struct PinnedServerVerifier {
     allowed: std::collections::HashSet<Fingerprint>,
@@ -611,7 +621,9 @@ fn client_tls_config(
     let verifier = PinnedServerVerifier {
         allowed: std::collections::HashSet::from([expected_peer]),
     };
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(active_provider())
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .map_err(|err| ConnError::Tls(format!("selecting the TLS protocol versions: {err}")))?
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
         .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())
@@ -625,7 +637,9 @@ fn server_tls_config(
 ) -> Result<std::sync::Arc<rustls::ServerConfig>, ConnError> {
     ensure_crypto_provider();
     let verifier = PinnedClientVerifier { allowed };
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(active_provider())
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .map_err(|err| ConnError::Tls(format!("selecting the TLS protocol versions: {err}")))?
         .with_client_cert_verifier(std::sync::Arc::new(verifier))
         .with_single_cert(vec![identity.cert.clone()], identity.key.clone_key())
         .map_err(|err| ConnError::Tls(format!("building the TLS server config: {err}")))?;
@@ -1500,6 +1514,40 @@ mod tests {
         assert_eq!(
             Fingerprint::from_hex(&mixed)?,
             Fingerprint::from_hex(&mixed.to_lowercase())?
+        );
+        Ok(())
+    }
+
+    /// Pins the crypto provider and protocol versions both TLS configs are
+    /// built with: the process-default provider, TLS 1.3 negotiated, and
+    /// TLS 1.2 still offered (the `tls12` feature).
+    #[tokio::test]
+    async fn tls_configs_use_the_default_provider_and_negotiate_tls13() -> anyhow::Result<()> {
+        let server_identity = TlsIdentity::generate().context("server identity")?;
+        let client_identity = TlsIdentity::generate().context("client identity")?;
+        let client_cfg = client_tls_config(&client_identity, server_identity.fingerprint())?;
+        let server_cfg = server_tls_config(
+            &server_identity,
+            std::collections::HashSet::from([client_identity.fingerprint()]),
+        )?;
+
+        let default = rustls::crypto::CryptoProvider::get_default().context("a default provider is installed")?;
+        assert!(std::sync::Arc::ptr_eq(client_cfg.crypto_provider(), default));
+        assert!(std::sync::Arc::ptr_eq(server_cfg.crypto_provider(), default));
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let name = rustls::pki_types::ServerName::try_from("sandy-mesh")?;
+        let (client, server) = tokio::try_join!(
+            tokio_rustls::TlsConnector::from(client_cfg).connect(name, client_io),
+            tokio_rustls::TlsAcceptor::from(server_cfg).accept(server_io),
+        )?;
+        assert_eq!(
+            client.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        assert_eq!(
+            server.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
         );
         Ok(())
     }
