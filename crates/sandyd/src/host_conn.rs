@@ -1111,6 +1111,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 
@@ -1173,6 +1174,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         };
         registry.send_dispatch("remote-host", dispatch.clone()).await?;
@@ -1678,6 +1680,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         }
     }

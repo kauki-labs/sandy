@@ -41,7 +41,9 @@ use crate::{
     agent::{agent_outcome, spawn_connector},
     comms::{COMMS_VSOCK_PORT, CommsRelayGuard},
     console::{Markers, PtyTransport, run_console},
-    egress_proxy::{EGRESS_VSOCK_PORT, EgressLaunch, LLM_VSOCK_PORT, ProxyHandle, console_command},
+    egress_proxy::{
+        EGRESS_VSOCK_PORT, EgressLaunch, LLM_VSOCK_PORT, ProxyCredentials, ProxyHandle, RelayTarget, console_command,
+    },
     memory::{MEMORY_VSOCK_PORT, MemoryRelayGuard},
     orphans::{BoxRecorder, SweepReport, unrecorded, wipe_staging},
     share::VirtioFsTransport,
@@ -288,6 +290,8 @@ pub struct VfkitBackend {
     service_used: AtomicBool,
     /// Host-side transparent LLM proxy routes forwarded to `sandy-egress-proxy` (INV-1, INV-5).
     llm_routes: Vec<LlmRouteConfig>,
+    /// A `delivery = proxy` run's credentials, leased by `sandy-egress-proxy` (INV-1, INV-4).
+    proxy_credentials: Option<ProxyCredentials>,
     /// When set, the guest job runs behind `sandy-agent acp-bridge` on [`ACP_VSOCK_PORT`] and the
     /// host exposes a single-client `AcpHostBridge` at this Unix socket path.
     acp_socket: Option<PathBuf>,
@@ -325,6 +329,7 @@ impl VfkitBackend {
             service_socket: None,
             service_used: AtomicBool::new(false),
             llm_routes: Vec::new(),
+            proxy_credentials: None,
             acp_socket: None,
             acp_used: AtomicBool::new(false),
             comms_socket: None,
@@ -368,6 +373,47 @@ impl VfkitBackend {
     pub fn with_llm_routes(mut self, routes: Vec<LlmRouteConfig>) -> Self {
         self.llm_routes = routes;
         self
+    }
+
+    /// Give `sandy-egress-proxy` a `delivery = proxy` run's credentials: it leases them before `READY`, so a refused
+    /// lease fails the launch before vfkit spawns, and the guest reaches the forge through the proxy with no credential
+    /// of its own (INV-1, INV-4).
+    ///
+    /// Requires `RunSpec::egress` to be `Some`, as [`with_llm_routes`](Self::with_llm_routes) does.
+    #[must_use]
+    pub fn with_proxy_credentials(mut self, credentials: ProxyCredentials) -> Self {
+        self.proxy_credentials = Some(credentials);
+        self
+    }
+
+    /// The proxy credentials this backend hands its egress proxy, if any.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn proxy_credentials(&self) -> Option<&ProxyCredentials> {
+        self.proxy_credentials.as_ref()
+    }
+
+    /// The egress proxy launch for one run: this backend's LLM routes and proxy credentials on `policy`, with the
+    /// plain-HTTP listener at `llm_socket()` when either needs it (the LLM routes, or a credentialed run's forge
+    /// route).
+    fn egress_launch<'a>(
+        &self,
+        policy: &'a sandy_api::egress::AllowList,
+        socket: PathBuf,
+        program: &'a Path,
+        llm_socket: impl FnOnce() -> Result<PathBuf, BackendError>,
+    ) -> Result<EgressLaunch<'a>, BackendError> {
+        let mut launch = EgressLaunch::new_unix(policy, socket, program);
+        if !self.llm_routes.is_empty() {
+            launch = launch.with_llm_routes(self.llm_routes.clone());
+        }
+        if let Some(credentials) = &self.proxy_credentials {
+            launch = launch.with_credentials(credentials.clone());
+        }
+        if !self.llm_routes.is_empty() || self.proxy_credentials.is_some() {
+            launch = launch.with_llm_socket(llm_socket()?);
+        }
+        Ok(launch)
     }
 
     /// Expose the guest's `sandy-agent acp-bridge` (listening on [`ACP_VSOCK_PORT`]) at the host
@@ -493,9 +539,7 @@ impl VfkitBackend {
             spec.command,
             spec.env,
             agent.map(|agent| agent.program.as_path()),
-            egress
-                .zip(proxy.as_ref())
-                .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
+            egress.zip(proxy.as_ref()).map(|(e, p)| RelayTarget::for_proxy(e, p)),
             acp.map(|a| (a.program.as_path(), ACP_VSOCK_PORT)),
             memory.map(|m| (m.program.as_path(), crate::memory::MEMORY_VSOCK_PORT)),
         );
@@ -550,15 +594,17 @@ impl VfkitBackend {
         let outcome = run_console(&mut transport, &console_spec, &markers);
 
         // The guest is done: stop connecting, drop memory/comms relays and ACP bridge, check the proxy BEFORE killing
-        // it (our own kill is never a death), then tear the proxy and vfkit down and deregister.
+        // it (our own kill is never a death), then tear vfkit and the proxy down and deregister.
         drop(memory_relay);
         drop(comms_relay);
         drop(acp_bridge);
         stop.store(true, Ordering::SeqCst);
         let verdict = connector.map(|(verdict, thread)| (verdict, thread.join().unwrap_or(false)));
         let proxy_exit = proxy.as_mut().and_then(ProxyHandle::exited);
-        drop(proxy);
+        // vfkit first: a credentialed proxy's stop waits for its lease release, and the guest must not run on
+        // meanwhile.
         transport.shutdown();
+        drop(proxy);
         self.lock_registry()?.retain(|state| state.box_id != box_id);
         if let Some(status) = proxy_exit {
             return Err(BackendError::EgressProxyDied {
@@ -752,6 +798,12 @@ impl VfkitBackend {
                     .to_string(),
             ));
         }
+        if self.proxy_credentials.is_some() && spec.egress.is_none() {
+            return Err(BackendError::Spawn(
+                "proxy credentials require an egress policy (RunSpec::egress); refusing to boot without the proxy"
+                    .to_string(),
+            ));
+        }
         // The eval can take minutes on a cold store: a cancel during it (SIGTERM to `sandy run`, #687) kills it and
         // boots nothing.
         let Some(topology) = topology_until(spec.template, || spec.control.is_cancelled())? else {
@@ -814,12 +866,9 @@ impl VfkitBackend {
                             .to_string(),
                     )
                 })?;
-                let mut launch = EgressLaunch::new_unix(policy, egress_socket(&base, run_id)?, program);
-                if !self.llm_routes.is_empty() {
-                    launch = launch
-                        .with_llm_routes(self.llm_routes.clone())
-                        .with_llm_socket(llm_socket(&base, run_id)?);
-                }
+                let mut launch = self.egress_launch(policy, egress_socket(&base, run_id)?, program, || {
+                    llm_socket(&base, run_id)
+                })?;
                 if let Some((bin, ready_deadline)) = proxy_override {
                     launch.bin = bin.to_path_buf();
                     launch.ready_deadline = ready_deadline;
@@ -1313,6 +1362,33 @@ mod tests {
         let socket_path = PathBuf::from("/tmp/caller/comms.sock");
         let backend = backend.with_comms_socket(&socket_path);
         assert_eq!(backend.comms_socket, Some(socket_path));
+    }
+
+    /// Review M3: the backend's proxy credentials reach the egress launch `run` builds, and a credentialed run gets the
+    /// plain-HTTP socket for its forge route even with no LLM route.
+    #[test]
+    fn the_egress_launch_carries_the_backends_proxy_credentials() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let credentials = crate::egress_proxy::tests::credentials(dir.path())?;
+        let allow = sandy_api::egress::AllowList::default();
+        let program = PathBuf::from("/nix/store/a-sandy-agent/bin/sandy-agent");
+        let llm = dir.path().join("lm.sock");
+        let backend = VfkitBackend::new("vfkit").with_proxy_credentials(credentials.clone());
+        let launch = backend
+            .egress_launch(&allow, dir.path().join("eg.sock"), &program, || Ok(llm.clone()))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(launch.credentials.as_ref(), Some(&credentials));
+        assert_eq!(launch.llm_socket(), Some(llm.as_path()));
+        assert_eq!(launch.forge_targets(), credentials.repos.as_slice());
+        let plain = VfkitBackend::new("vfkit").egress_launch(&allow, dir.path().join("eg.sock"), &program, || {
+            Err(BackendError::Spawn("no LLM socket for a plain launch".to_owned()))
+        });
+        let plain = plain.map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(
+            plain.credentials.is_none() && plain.llm_socket().is_none(),
+            "INV-7: unchanged"
+        );
+        Ok(())
     }
 
     #[test]

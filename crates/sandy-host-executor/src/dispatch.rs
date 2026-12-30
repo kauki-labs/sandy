@@ -47,7 +47,7 @@ use sandy_executor_proto::{Dispatch, IsolationClass, REMOTE_LINK_TOKEN_LEN, Sand
 use sandy_fabric_local::mesh_link::relay_agent_link;
 use sandy_guest_template::manifest::MANIFEST_ENCODING_FLAKE_V1;
 use sandy_impls_local::ProcessBackend;
-use sandy_impls_vm::{QemuBackend, VfkitBackend};
+use sandy_impls_vm::{ProxyCredentials, QemuBackend, VfkitBackend};
 use serde::Deserialize;
 
 use crate::{
@@ -93,14 +93,29 @@ enum VmRunner {
 }
 
 impl VmRunner {
-    fn new(hypervisor: Hypervisor, agent: AgentLaunch, llm_routes: Vec<sandy_egress_proxy::LlmRouteConfig>) -> Self {
+    fn new(
+        hypervisor: Hypervisor,
+        agent: AgentLaunch,
+        llm_routes: Vec<sandy_egress_proxy::LlmRouteConfig>,
+        proxy_credentials: Option<ProxyCredentials>,
+    ) -> Self {
         match hypervisor {
-            Hypervisor::Qemu => Self::Qemu(QemuBackend::new().with_agent(agent).with_llm_routes(llm_routes)),
-            Hypervisor::Vfkit => Self::Vfkit(
-                VfkitBackend::new(crate::capability::vfkit_bin())
+            Hypervisor::Qemu => {
+                let backend = QemuBackend::new().with_agent(agent).with_llm_routes(llm_routes);
+                Self::Qemu(match proxy_credentials {
+                    Some(credentials) => backend.with_proxy_credentials(credentials),
+                    None => backend,
+                })
+            }
+            Hypervisor::Vfkit => {
+                let backend = VfkitBackend::new(crate::capability::vfkit_bin())
                     .with_agent(agent)
-                    .with_llm_routes(llm_routes),
-            ),
+                    .with_llm_routes(llm_routes);
+                Self::Vfkit(match proxy_credentials {
+                    Some(credentials) => backend.with_proxy_credentials(credentials),
+                    None => backend,
+                })
+            }
         }
     }
 
@@ -232,6 +247,137 @@ pub enum DispatchError {
     /// Minting or staging the credential via the credential broker failed.
     #[error("minting credential: {0}")]
     CredentialMint(String),
+    /// `proxy_credentials` cannot be honored: not a VM job behind an egress policy, named next to a staged
+    /// `credential_spec`, or missing a field the proxy needs. Refused, never run with a staged token instead (INV-1).
+    #[error("proxy credentials refused: {0}")]
+    ProxyCredentialsInvalid(&'static str),
+}
+
+/// How a dispatch's credential reaches the run.
+enum RunCredential {
+    /// No credential.
+    None,
+    /// Minted here and staged as a secret file the guest reads (`credential_spec`).
+    Staged(CredentialBracket),
+    /// Leased by the host egress proxy; nothing is staged (`proxy_credentials`, INV-1).
+    Proxy(ProxyCredentials),
+}
+
+impl RunCredential {
+    /// The secret this credential stages into the guest, if any.
+    fn staged_secret(&self) -> Option<SecretRef> {
+        match self {
+            Self::Staged(bracket) => Some(bracket.secret_ref()),
+            Self::None | Self::Proxy(_) => None,
+        }
+    }
+
+    /// Revoke a staged credential. Best effort; a proxy releases its own lease when it stops.
+    fn revoke(&self) {
+        if let Self::Staged(bracket) = self {
+            let _ = bracket.revoke();
+        }
+    }
+}
+
+/// Resolve `dispatch`'s credential before anything runs, reading the host broker settings through `get`. A staged
+/// credential is minted here; proxy credentials only name paths, so nothing is minted or staged for them.
+///
+/// # Errors
+/// [`DispatchError::ProxyCredentialsInvalid`] for both kinds at once or proxy credentials on a job with no egress
+/// proxy; the broker and ceiling errors of [`mint_executor_credential_from`] and [`proxy_credentials_from`].
+fn run_credential(dispatch: &Dispatch, get: impl Fn(&str) -> Option<String>) -> Result<RunCredential, DispatchError> {
+    match (&dispatch.credential_spec, &dispatch.proxy_credentials) {
+        (Some(_), Some(_)) => Err(DispatchError::ProxyCredentialsInvalid(
+            "the dispatch names both a staged credential and proxy credentials",
+        )),
+        (Some(spec), None) => mint_executor_credential_from(spec, get).map(RunCredential::Staged),
+        (None, Some(spec)) => {
+            let vm = ProtoSandboxKind::try_from(dispatch.backend) == Ok(ProtoSandboxKind::Vm);
+            if !vm || dispatch.egress.is_none() {
+                return Err(DispatchError::ProxyCredentialsInvalid(
+                    "proxy credentials need a VM job with an egress policy, where the egress proxy runs",
+                ));
+            }
+            proxy_credentials_from(spec, &dispatch.job_id, get).map(RunCredential::Proxy)
+        }
+        (None, None) => Ok(RunCredential::None),
+    }
+}
+
+/// The egress proxy's credentials for a `delivery = proxy` dispatch: sandyd's resolved target, repositories,
+/// permissions and profile, with this host's broker URL, CA, certificate and key paths (`SANDY_CRED_*`) read through
+/// `get`. Paths only: the proxy reads the key once and holds the lease (INV-1, INV-2).
+///
+/// # Errors
+/// [`DispatchError::CredentialBrokerUnavailable`] when the host has no broker, or no `SANDY_CRED_CA` (the proxy trusts
+/// only the CA it is given); [`DispatchError::CredentialCeilingExceeded`] for a repository outside `SANDY_CRED_REPOS`;
+/// [`DispatchError::ProxyCredentialsInvalid`] for a spec with no target, repository or permissions.
+pub fn proxy_credentials_from(
+    spec: &sandy_executor_proto::ProxyCredentialSpec,
+    job_id: &str,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<ProxyCredentials, DispatchError> {
+    if spec.target.is_empty() || spec.repos.is_empty() {
+        return Err(DispatchError::ProxyCredentialsInvalid(
+            "the spec needs a broker target and at least one repository",
+        ));
+    }
+    // Explicit narrowing only: with no permissions the broker could mint a token broader than the proxy's write gate.
+    if spec.permissions.is_empty() {
+        return Err(DispatchError::ProxyCredentialsInvalid(
+            "the spec must name the lease's permissions",
+        ));
+    }
+    // The same re-check the staged path gives capabilities: only what a profile's capabilities render to.
+    let known = |(key, level): (&String, &String)| match key.as_str() {
+        "metadata" => level == "read",
+        "contents" | "pull_requests" => matches!(level.as_str(), "read" | "write"),
+        _ => false,
+    };
+    if !spec.permissions.iter().all(known) {
+        return Err(DispatchError::ProxyCredentialsInvalid(
+            "the spec's permissions may name only metadata at read, and contents and pull_requests at read or write",
+        ));
+    }
+    let config = BrokerConfig::from_get(&get)
+        .map_err(DispatchError::CredentialBrokerUnavailable)?
+        .ok_or_else(|| {
+            DispatchError::CredentialBrokerUnavailable(
+                "no credential broker configured on this host (SANDY_CRED_BROKER_URL unset)".to_string(),
+            )
+        })?;
+    // Fail closed even though the executor declares `proxy_credentials` only with a CA: the dispatch is re-checked.
+    let ca_path = config
+        .ca_path
+        .filter(|ca| !ca.as_os_str().to_string_lossy().trim().is_empty())
+        .ok_or_else(|| {
+            DispatchError::CredentialBrokerUnavailable(
+                "SANDY_CRED_CA is unset: the egress proxy trusts only the broker CA it is given".to_string(),
+            )
+        })?;
+    check_credential_ceiling(
+        &sandy_executor_proto::CredentialSpec {
+            target: spec.target.clone(),
+            capabilities: Vec::new(),
+            repos: spec.repos.clone(),
+        },
+        &config.targets,
+    )?;
+    Ok(ProxyCredentials {
+        broker_url: config.url,
+        ca_path,
+        client_cert_path: config.cert_path,
+        client_key_path: config.key_path,
+        run_id: job_id.to_owned(),
+        profile: (!spec.profile.is_empty()).then(|| spec.profile.clone()),
+        target: spec.target.clone(),
+        repos: spec.repos.clone(),
+        permissions: spec.permissions.clone().into_iter().collect(),
+        // A dispatched job can be attached at any time, and an attached run is unlimited: no ceiling. The proxy's
+        // parent-death exit and the backend's stop at run end bound the lease instead.
+        max_run_secs: None,
+    })
 }
 
 /// The allow-list a dispatch's egress policy names (A1, #483): `None` for no policy, `Some` (an empty list included)
@@ -1176,11 +1322,7 @@ pub fn handle_dispatch(
         );
     });
 
-    let credential_bracket = if let Some(spec) = dispatch.credential_spec.as_ref() {
-        Some(mint_executor_credential(spec)?)
-    } else {
-        None
-    };
+    let credential = run_credential(dispatch, |k| std::env::var(k).ok())?;
 
     // Path fields (#496, sandyd.md decision 21): the orchestrator only ever
     // forwards these non-empty when it placed this job on a host that
@@ -1192,9 +1334,7 @@ pub fn handle_dispatch(
     let path_inputs = to_run_inputs(&dispatch.inputs);
     let path_outputs = to_run_outputs(&dispatch.outputs);
     let mut path_secrets = to_run_secrets(&dispatch.secrets);
-    if let Some(bracket) = &credential_bracket {
-        path_secrets.push(bracket.secret_ref());
-    }
+    path_secrets.extend(credential.staged_secret());
     let grants = Grants {
         secrets: !path_secrets.is_empty(),
         agent: true,
@@ -1256,9 +1396,7 @@ pub fn handle_dispatch(
                 control: &control,
             };
             let outcome = backend.run(&spec)?;
-            if let Some(bracket) = &credential_bracket {
-                let _ = bracket.revoke();
-            }
+            credential.revoke();
             Ok(dispatched(outcome, staged, staging, &data_link_rt, &control, None))
         }
         // Defense in depth (#332, mirroring `check_isolation_class`'s own
@@ -1368,6 +1506,10 @@ pub fn handle_dispatch(
                     .map_err(|e| BackendError::Spawn(format!("host LLM proxy routes: {e}")))?;
                 Vec::new()
             };
+            let proxy_credentials = match &credential {
+                RunCredential::Proxy(credentials) => Some(credentials.clone()),
+                RunCredential::None | RunCredential::Staged(_) => None,
+            };
             let mut backend = VmRunner::new(
                 hypervisor_for_os(std::env::consts::OS),
                 AgentLaunch {
@@ -1375,6 +1517,7 @@ pub fn handle_dispatch(
                     on_link,
                 },
                 llm_routes,
+                proxy_credentials,
             );
             if let Some((ref sock, _)) = acp_setup {
                 backend = backend.with_acp_socket(sock);
@@ -1409,9 +1552,7 @@ pub fn handle_dispatch(
             if let Some(bracket) = &memory_bracket {
                 let _ = bracket.revoke();
             }
-            if let Some(bracket) = &credential_bracket {
-                let _ = bracket.revoke();
-            }
+            credential.revoke();
             // A run that carried a policy reports what became of its boundary, read from the same facts the direct
             // path's receipt reads (A2b of #483). A run that failed to start returns the error and no report.
             let egress = allow.is_some().then(|| egress_report(&run));
@@ -2070,6 +2211,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         };
         // A plain reaper (no bus/mount isolation): the exact host state this
@@ -2127,6 +2269,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -2177,6 +2320,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         })
     }
@@ -2457,13 +2601,33 @@ mod tests {
             on_link: Arc::new(|_, _, _| {}),
         };
         assert!(matches!(
-            VmRunner::new(Hypervisor::Vfkit, agent(), Vec::new()),
+            VmRunner::new(Hypervisor::Vfkit, agent(), Vec::new(), None),
             VmRunner::Vfkit(_)
         ));
         assert!(matches!(
-            VmRunner::new(Hypervisor::Qemu, agent(), Vec::new()),
+            VmRunner::new(Hypervisor::Qemu, agent(), Vec::new(), None),
             VmRunner::Qemu(_)
         ));
+    }
+
+    /// Review M3: a proxy dispatch's credentials reach the backend whichever hypervisor runs it.
+    #[test]
+    fn the_vm_runner_hands_proxy_credentials_to_either_backend() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        let credentials = proxy_credentials_from(&proxy_spec(), "job-1", |k| env.get(k).cloned())?;
+        let agent = || AgentLaunch {
+            program: PathBuf::from("/nonexistent/sandy-agent"),
+            on_link: Arc::new(|_, _, _| {}),
+        };
+        for hypervisor in [Hypervisor::Qemu, Hypervisor::Vfkit] {
+            let held = match VmRunner::new(hypervisor, agent(), Vec::new(), Some(credentials.clone())) {
+                VmRunner::Qemu(backend) => backend.proxy_credentials().cloned(),
+                VmRunner::Vfkit(backend) => backend.proxy_credentials().cloned(),
+            };
+            assert_eq!(held.as_ref(), Some(&credentials), "{hypervisor:?}");
+        }
+        Ok(())
     }
 
     /// A host with no process containment (a Mac, which declares VM only) refuses a process dispatch instead of
@@ -2650,6 +2814,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
             ..Default::default()
         };
@@ -2713,6 +2878,7 @@ mod tests {
                 job_id: bad_id.to_string(),
                 acp: true,
                 acp_socket: None,
+                proxy_credentials: None,
                 credential_spec: None,
                 ..Default::default()
             };
@@ -2731,6 +2897,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
             ..Default::default()
         };
@@ -2752,6 +2919,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
             ..Default::default()
         };
@@ -2988,6 +3156,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3040,6 +3209,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3104,6 +3274,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3152,6 +3323,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3202,6 +3374,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3264,6 +3437,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         };
         let containment = Box::new(sandy_test_support::FakeContainment::available());
@@ -3325,6 +3499,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: Some(sandy_executor_proto::CredentialSpec {
                 target: "api.github.com".to_string(),
                 capabilities: vec!["read-code".to_string()],
@@ -3376,6 +3551,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: Some(sandy_executor_proto::CredentialSpec {
                 target: "api.github.com".to_string(),
                 capabilities: vec!["admin-delete-all".to_string()],
@@ -3402,6 +3578,239 @@ mod tests {
                 HandleDispatchError::Dispatch(DispatchError::CredentialCapabilityInvalid(_))
             ),
             "expected CredentialCapabilityInvalid, got {err:?}"
+        );
+        Ok(())
+    }
+
+    /// Key bytes no other path produces: finding them in what the run stages or names means the key leaked.
+    const KEY_CANARY: &str = "KEY-CANARY-91c4";
+
+    fn proxy_spec() -> sandy_executor_proto::ProxyCredentialSpec {
+        sandy_executor_proto::ProxyCredentialSpec {
+            target: "github-main".to_owned(),
+            repos: vec!["acme/widget".to_owned()],
+            permissions: [("contents", "write"), ("metadata", "read")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+            profile: "dev".to_owned(),
+        }
+    }
+
+    /// A VM dispatch behind an egress policy (empty: deny all) with `spec` as its proxy credentials.
+    fn proxy_dispatch(spec: sandy_executor_proto::ProxyCredentialSpec) -> Dispatch {
+        Dispatch {
+            job_id: "job-proxy-1".to_owned(),
+            backend: ProtoSandboxKind::Vm.into(),
+            egress: Some(sandy_executor_proto::EgressPolicy { rules: Vec::new() }),
+            proxy_credentials: Some(spec),
+            ..Dispatch::default()
+        }
+    }
+
+    /// A host broker configuration whose key file in `dir` holds [`KEY_CANARY`].
+    fn broker_env(dir: &std::path::Path) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+        let key = dir.join("key.pem");
+        std::fs::write(&key, KEY_CANARY).context("write key")?;
+        Ok(std::collections::BTreeMap::from([
+            (
+                "SANDY_CRED_BROKER_URL".to_owned(),
+                "https://broker.example:8443".to_owned(),
+            ),
+            ("SANDY_CRED_CERT".to_owned(), "/etc/sandy/runner.pem".to_owned()),
+            ("SANDY_CRED_KEY".to_owned(), key.display().to_string()),
+            ("SANDY_CRED_CA".to_owned(), "/etc/sandy/broker-ca.pem".to_owned()),
+        ]))
+    }
+
+    /// Block 7: a `delivery = proxy` dispatch stages no secret and names the broker, CA, certificate and key by path
+    /// only, with the run id, profile, repositories and explicit permissions sandyd resolved (INV-1, INV-2).
+    #[test]
+    fn a_proxy_dispatch_stages_nothing_and_names_paths_only() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        let credential = run_credential(&proxy_dispatch(proxy_spec()), |k| env.get(k).cloned())?;
+
+        assert!(
+            credential.staged_secret().is_none(),
+            "nothing reaches the guest's secret share"
+        );
+        let RunCredential::Proxy(credentials) = credential else {
+            anyhow::bail!("expected proxy credentials");
+        };
+        assert_eq!(credentials.broker_url, "https://broker.example:8443");
+        assert_eq!(credentials.ca_path, PathBuf::from("/etc/sandy/broker-ca.pem"));
+        assert_eq!(credentials.client_cert_path, PathBuf::from("/etc/sandy/runner.pem"));
+        assert_eq!(credentials.client_key_path, dir.path().join("key.pem"));
+        assert_eq!(credentials.run_id, "job-proxy-1");
+        assert_eq!(credentials.profile.as_deref(), Some("dev"));
+        assert_eq!(credentials.target, "github-main");
+        assert_eq!(credentials.repos, ["acme/widget"]);
+        assert_eq!(
+            credentials.permissions.get("contents").map(String::as_str),
+            Some("write")
+        );
+        assert_eq!(
+            credentials.max_run_secs, None,
+            "a job may be attached later: no ceiling"
+        );
+        let rendered = format!("{credentials:?}");
+        assert!(
+            !rendered.contains(KEY_CANARY),
+            "the key bytes are never read here: {rendered}"
+        );
+        Ok(())
+    }
+
+    /// Fail closed (INV-4): no broker, or no CA for the proxy to trust, refuses the dispatch before anything runs.
+    #[test]
+    fn a_proxy_dispatch_without_a_broker_or_its_ca_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for missing in ["SANDY_CRED_BROKER_URL", "SANDY_CRED_CA"] {
+            let mut env = broker_env(dir.path())?;
+            env.remove(missing);
+            let refused = run_credential(&proxy_dispatch(proxy_spec()), |k| env.get(k).cloned());
+            anyhow::ensure!(
+                matches!(refused, Err(DispatchError::CredentialBrokerUnavailable(_))),
+                "without {missing}: {:?}",
+                refused.err().map(|e| e.to_string())
+            );
+        }
+        Ok(())
+    }
+
+    /// A proxy dispatch is never turned into a staged one: both kinds at once, a process job or a job with no egress
+    /// proxy are refused (INV-1).
+    #[test]
+    fn a_proxy_dispatch_the_egress_proxy_cannot_hold_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        let both = Dispatch {
+            credential_spec: Some(sandy_executor_proto::CredentialSpec {
+                target: "github-main".to_owned(),
+                capabilities: vec!["read-code".to_owned()],
+                repos: Vec::new(),
+            }),
+            ..proxy_dispatch(proxy_spec())
+        };
+        let no_egress = Dispatch {
+            egress: None,
+            ..proxy_dispatch(proxy_spec())
+        };
+        let process = Dispatch {
+            backend: ProtoSandboxKind::Process.into(),
+            ..proxy_dispatch(proxy_spec())
+        };
+        for (case, dispatch) in [("both", both), ("no egress", no_egress), ("process", process)] {
+            let refused = run_credential(&dispatch, |k| env.get(k).cloned());
+            anyhow::ensure!(
+                matches!(refused, Err(DispatchError::ProxyCredentialsInvalid(_))),
+                "{case}: {:?}",
+                refused.err().map(|e| e.to_string())
+            );
+        }
+        Ok(())
+    }
+
+    /// The proxy must always send explicit narrowing: a spec with no permissions, repository or target is refused.
+    #[test]
+    fn a_proxy_spec_missing_a_field_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        let cases = [
+            sandy_executor_proto::ProxyCredentialSpec {
+                permissions: std::collections::HashMap::new(),
+                ..proxy_spec()
+            },
+            sandy_executor_proto::ProxyCredentialSpec {
+                repos: Vec::new(),
+                ..proxy_spec()
+            },
+            sandy_executor_proto::ProxyCredentialSpec {
+                target: String::new(),
+                ..proxy_spec()
+            },
+        ];
+        for spec in cases {
+            let refused = proxy_credentials_from(&spec, "job-1", |k| env.get(k).cloned());
+            anyhow::ensure!(
+                matches!(refused, Err(DispatchError::ProxyCredentialsInvalid(_))),
+                "{spec:?}: {:?}",
+                refused.err().map(|e| e.to_string())
+            );
+        }
+        Ok(())
+    }
+
+    /// Review M4: the executor re-checks the narrowing as it does capabilities on the staged path: only the
+    /// permissions a profile's capabilities render to (`metadata`, `contents`, `pull_requests`) at `read` or `write`.
+    #[test]
+    fn a_proxy_spec_with_a_permission_no_capability_renders_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        for (key, level) in [
+            ("administration", "write"),
+            ("contents", "admin"),
+            ("metadata", ""),
+            ("metadata", "write"),
+        ] {
+            let mut spec = proxy_spec();
+            spec.permissions.insert(key.to_owned(), level.to_owned());
+            let refused = proxy_credentials_from(&spec, "job-1", |k| env.get(k).cloned());
+            anyhow::ensure!(
+                matches!(refused, Err(DispatchError::ProxyCredentialsInvalid(_))),
+                "{key}={level}: {:?}",
+                refused.err().map(|e| e.to_string())
+            );
+        }
+        Ok(())
+    }
+
+    /// The host's repository ceiling (`SANDY_CRED_REPOS`) holds for proxy credentials too.
+    #[test]
+    fn a_proxy_spec_outside_the_host_ceiling_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut env = broker_env(dir.path())?;
+        env.insert("SANDY_CRED_REPOS".to_owned(), "acme/gadget".to_owned());
+        let refused = proxy_credentials_from(&proxy_spec(), "job-1", |k| env.get(k).cloned());
+        match refused {
+            Err(DispatchError::CredentialCeilingExceeded { requested, .. }) => {
+                assert_eq!(requested, ["acme/widget"]);
+            }
+            Err(other) => anyhow::bail!("expected CredentialCeilingExceeded, got {other}"),
+            Ok(_) => anyhow::bail!("expected CredentialCeilingExceeded, got proxy credentials"),
+        }
+        Ok(())
+    }
+
+    /// `handle_dispatch` resolves the proxy credentials before anything runs: with no broker on the host the dispatch
+    /// fails closed, before any flake resolution or launch.
+    #[tokio::test]
+    async fn handle_dispatch_refuses_a_proxy_dispatch_when_the_broker_is_unavailable() -> anyhow::Result<()> {
+        let dispatch = Dispatch {
+            manifest_encoding: MANIFEST_ENCODING_FLAKE_V1.to_owned(),
+            link_token: vec![0u8; REMOTE_LINK_TOKEN_LEN],
+            forward_back: "127.0.0.1:9000".to_owned(),
+            required_isolation_class: IsolationClass::Untrusted.into(),
+            ..proxy_dispatch(proxy_spec())
+        };
+        let err = handle_dispatch(
+            &dispatch,
+            Box::new(sandy_test_support::FakeContainment::available()),
+            PathBuf::from("/nonexistent/sandy-agent"),
+            tokio::runtime::Handle::current(),
+            true,
+            sandy_api::backend::RunControl::with_timeout_secs(60),
+            test_mesh_tls_config(),
+        )
+        .err()
+        .context("a proxy dispatch with no broker must fail")?;
+        anyhow::ensure!(
+            matches!(
+                err,
+                HandleDispatchError::Dispatch(DispatchError::CredentialBrokerUnavailable(_))
+            ),
+            "expected CredentialBrokerUnavailable, got {err:?}"
         );
         Ok(())
     }

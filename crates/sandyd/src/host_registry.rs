@@ -568,6 +568,56 @@ impl HostRegistry {
         require_acp: bool,
         rooted: RootedPaths,
     ) -> Option<PlacementCandidate> {
+        self.pick_broker_host(
+            false,
+            required_isolation_class,
+            required_sandbox_kind,
+            needs,
+            require_egress_proxy,
+            require_digests,
+            require_acp,
+            rooted,
+        )
+    }
+
+    /// [`Self::pick_host_broker_mint`] for a `delivery = proxy` run (#954, #982): the host must also declare
+    /// `proxy_credentials`, or an executor that predates the field would drop the spec and run with no lease.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_host_proxy_delivery(
+        &self,
+        required_isolation_class: i32,
+        required_sandbox_kind: i32,
+        needs: PathNeeds,
+        require_egress_proxy: bool,
+        require_digests: bool,
+        require_acp: bool,
+        rooted: RootedPaths,
+    ) -> Option<PlacementCandidate> {
+        self.pick_broker_host(
+            true,
+            required_isolation_class,
+            required_sandbox_kind,
+            needs,
+            require_egress_proxy,
+            require_digests,
+            require_acp,
+            rooted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_broker_host(
+        &self,
+        require_proxy_credentials: bool,
+        required_isolation_class: i32,
+        required_sandbox_kind: i32,
+        needs: PathNeeds,
+        require_egress_proxy: bool,
+        require_digests: bool,
+        require_acp: bool,
+        rooted: RootedPaths,
+    ) -> Option<PlacementCandidate> {
         if required_isolation_class == i32::from(IsolationClass::Unspecified) {
             return None;
         }
@@ -579,6 +629,7 @@ impl HostRegistry {
             .iter()
             .find(|(_, host)| {
                 host.capabilities.broker_credential_mint
+                    && (!require_proxy_credentials || host.capabilities.proxy_credentials)
                     && host
                         .capabilities
                         .supported_isolation_classes
@@ -791,6 +842,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 
@@ -807,6 +859,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 
@@ -839,6 +892,7 @@ mod tests {
             comms_socket: None,
             memory_socket: None,
             memory_spec: None,
+            proxy_credentials: None,
             credential_spec: None,
         }
     }

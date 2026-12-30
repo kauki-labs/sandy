@@ -87,7 +87,7 @@ mod tests {
         requested: Option<&AllowList>,
     ) -> anyhow::Result<Result<Option<AllowList>, EgressRefusal>> {
         let presets = EgressPresets::parse(PRESETS).context("presets")?;
-        let profiles = IdentityProfiles::parse_unenforced(PROFILES).context("profiles")?;
+        let profiles = IdentityProfiles::parse(PROFILES).context("profiles")?;
         let profile = profile
             .map(|name| profiles.resolve(name))
             .transpose()

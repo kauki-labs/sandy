@@ -48,7 +48,7 @@ use crate::{
     agent::agent_outcome,
     comms::CommsRelayGuard,
     console::{Markers, PipeTransport, run_console},
-    egress_proxy::{EgressLaunch, ProxyHandle, console_command},
+    egress_proxy::{EgressLaunch, ProxyCredentials, ProxyHandle, RelayTarget, console_command},
     memory::MemoryRelayGuard,
     orphans::{BoxRecorder, SweepReport, unrecorded, wipe_staging},
     share::VirtiofsdTransport,
@@ -277,6 +277,8 @@ pub struct QemuBackend {
     agent_used: AtomicBool,
     /// Host-side transparent LLM proxy routes forwarded to `sandy-egress-proxy` (INV-1, INV-5).
     llm_routes: Vec<LlmRouteConfig>,
+    /// A `delivery = proxy` run's credentials, leased by `sandy-egress-proxy` (INV-1, INV-4).
+    proxy_credentials: Option<ProxyCredentials>,
     /// When set, the guest job runs behind `sandy-agent acp-bridge` on [`ACP_VSOCK_PORT`] and the
     /// host exposes a single-client `AcpHostBridge` at this Unix socket path.
     acp_socket: Option<PathBuf>,
@@ -352,6 +354,41 @@ impl QemuBackend {
     pub fn with_llm_routes(mut self, routes: Vec<LlmRouteConfig>) -> Self {
         self.llm_routes = routes;
         self
+    }
+
+    /// Give `sandy-egress-proxy` a `delivery = proxy` run's credentials: it leases them before `READY`, so a refused
+    /// lease fails the launch before qemu spawns, and the guest reaches the forge through the proxy with no credential
+    /// of its own (INV-1, INV-4).
+    ///
+    /// Requires `RunSpec::egress` to be `Some`, as [`with_llm_routes`](Self::with_llm_routes) does.
+    #[must_use]
+    pub fn with_proxy_credentials(mut self, credentials: ProxyCredentials) -> Self {
+        self.proxy_credentials = Some(credentials);
+        self
+    }
+
+    /// The egress proxy launch for one attempt: this backend's LLM routes and proxy credentials on `policy`.
+    fn egress_launch<'a>(
+        &self,
+        policy: &'a sandy_api::egress::AllowList,
+        cid: u32,
+        program: &'a Path,
+    ) -> EgressLaunch<'a> {
+        let mut launch = EgressLaunch::new(policy, cid, program);
+        if !self.llm_routes.is_empty() {
+            launch = launch.with_llm_routes(self.llm_routes.clone());
+        }
+        if let Some(credentials) = &self.proxy_credentials {
+            launch = launch.with_credentials(credentials.clone());
+        }
+        launch
+    }
+
+    /// The proxy credentials this backend hands its egress proxy, if any.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn proxy_credentials(&self) -> Option<&ProxyCredentials> {
+        self.proxy_credentials.as_ref()
     }
 
     /// Expose the guest's `sandy-agent acp-bridge` (listening on [`ACP_VSOCK_PORT`]) at the host
@@ -575,9 +612,7 @@ impl QemuBackend {
             spec.command,
             spec.env,
             agent.map(|(program, _)| program),
-            egress
-                .zip(proxy.as_ref())
-                .map(|(e, p)| (e.relay_program, p.port(), p.llm_port()).into()),
+            egress.zip(proxy.as_ref()).map(|(e, p)| RelayTarget::for_proxy(e, p)),
             acp.map(|(program, _)| (program, ACP_VSOCK_PORT)),
             memory.map(|(program, _)| (program, crate::memory::MEMORY_VSOCK_PORT)),
         );
@@ -619,9 +654,10 @@ impl QemuBackend {
         // virtiofsd daemons, and deregister. Best-effort kills — qemu may already
         // have exited (e.g. a guest `poweroff`).
         let proxy_exit = proxy.as_mut().and_then(ProxyHandle::exited);
-        drop(proxy);
+        // qemu first: a credentialed proxy's stop waits for its lease release, and the guest must not run on meanwhile.
         let _ = child.kill();
         let _ = child.wait();
+        drop(proxy);
         kill_children(&mut virtiofsds);
         self.registry()?.retain(|state| state.box_id != box_id);
 
@@ -1081,6 +1117,12 @@ impl VirtualizationBackend for QemuBackend {
                     .to_string(),
             ));
         }
+        if self.proxy_credentials.is_some() && spec.egress.is_none() {
+            return Err(BackendError::Spawn(
+                "proxy credentials require an egress policy (RunSpec::egress); refusing to boot without the proxy"
+                    .to_string(),
+            ));
+        }
         if self.acp_socket.is_some() && !cfg!(target_os = "linux") {
             return Err(BackendError::Spawn(
                 "qemu ACP bridge needs a Linux host: the host reaches guest acp-bridge over AF_VSOCK (vhost-vsock)"
@@ -1199,13 +1241,11 @@ impl VirtualizationBackend for QemuBackend {
             let acp = acp_program.as_deref().zip(cid);
             let comms_cid = self.comms_socket.as_ref().map(|_| ()).zip(cid).map(|(_, c)| c);
             let memory = memory_program.as_deref().zip(cid);
-            let egress = spec.egress.zip(relay_program).zip(cid).map(|((policy, program), cid)| {
-                let mut launch = EgressLaunch::new(policy, cid, program);
-                if !self.llm_routes.is_empty() {
-                    launch = launch.with_llm_routes(self.llm_routes.clone());
-                }
-                launch
-            });
+            let egress = spec
+                .egress
+                .zip(relay_program)
+                .zip(cid)
+                .map(|((policy, program), cid)| self.egress_launch(policy, cid, program));
             staged.agent_cid = cid;
             outcome = qemu_args(&topology, spec, &staged).and_then(|args| {
                 self.boot(
@@ -1897,6 +1937,55 @@ mod tests {
         Ok(())
     }
 
+    /// Block 7 (INV-4): a credentialed proxy whose broker refuses the lease exits before `READY`, so qemu never spawns
+    /// and the launch fails as a spawn fault: an infra fault (band 3), not a guest result.
+    #[test]
+    fn a_broker_refusal_at_start_fails_before_qemu_as_an_infra_fault() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("qemu-ran");
+        let qemu = stub_qemu(dir.path(), &marker)?;
+        // The proxy's own exit on a refused fetch: no READY, exit 2, the reason on stderr.
+        let proxy_bin = crate::egress_proxy::tests::stub(
+            dir.path(),
+            "proxy",
+            "cat >/dev/null; echo 'fetching credentials: the broker refused the lease (403)' >&2; exit 2",
+        )?;
+        let allow = allow_all_github();
+        let command = ["true".to_string()];
+        let spec = quick_spec(&command, &allow);
+        let program = PathBuf::from("/nix/store/a-sandy-agent/bin/sandy-agent");
+        let mut egress = EgressLaunch::new(&allow, 77, &program)
+            .with_credentials(crate::egress_proxy::tests::credentials(dir.path())?);
+        egress.bin = proxy_bin;
+        let inst = dir.path().join("inst");
+        std::fs::create_dir(&inst).context("create the instance dir")?;
+        let args = vec![qemu.display().to_string()];
+
+        let result = QemuBackend::new().launch(
+            &spec,
+            &args,
+            Uuid::new_v4(),
+            &inst,
+            None,
+            Some(&egress),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+
+        let Err(err @ BackendError::Spawn(_)) = result else {
+            anyhow::bail!("expected Spawn, got {result:?}");
+        };
+        anyhow::ensure!(err.to_string().contains("refused the lease"), "{err}");
+        anyhow::ensure!(!marker.exists(), "qemu must not spawn when the broker refuses");
+        assert_eq!(
+            sandy::classify_backend_error(&err).process_exit,
+            sandy_api::result::ProcessExit::InfraFault
+        );
+        Ok(())
+    }
+
     /// #676: a launch whose box record cannot be opened kills the daemons it was handed and never starts qemu. Left
     /// running, they would outlive a killed host with nothing naming them.
     #[test]
@@ -2498,5 +2587,36 @@ exec sleep 30"#,
             matches!(result, Err(BackendError::Spawn(ref msg)) if msg.contains("LLM proxy routes require")),
             "got {result:?}"
         );
+    }
+
+    /// Review M3: the backend's proxy credentials reach the egress launch `run` builds, with the relay's forge targets.
+    #[test]
+    fn the_egress_launch_carries_the_backends_proxy_credentials() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let credentials = crate::egress_proxy::tests::credentials(dir.path())?;
+        let allow = allow_all_github();
+        let program = PathBuf::from("/nix/store/a-sandy-agent/bin/sandy-agent");
+        let backend = QemuBackend::new().with_proxy_credentials(credentials.clone());
+        let launch = backend.egress_launch(&allow, 77, &program);
+        assert_eq!(launch.credentials.as_ref(), Some(&credentials));
+        assert_eq!(launch.forge_targets(), credentials.repos.as_slice());
+        let plain = QemuBackend::new().egress_launch(&allow, 77, &program);
+        assert!(plain.credentials.is_none(), "INV-7: no credentials, none launched");
+        Ok(())
+    }
+
+    /// Block 7: proxy credentials with no egress policy would have no proxy to hold them; refused before boot.
+    #[test]
+    fn qemu_backend_should_refuse_proxy_credentials_without_egress_policy() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let command = ["true".to_string()];
+        let result = QemuBackend::new()
+            .with_proxy_credentials(crate::egress_proxy::tests::credentials(dir.path())?)
+            .run(&demo_spec(&command));
+        anyhow::ensure!(
+            matches!(result, Err(BackendError::Spawn(ref msg)) if msg.contains("proxy credentials require")),
+            "got {result:?}"
+        );
+        Ok(())
     }
 }

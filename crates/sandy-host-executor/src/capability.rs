@@ -148,6 +148,10 @@ pub fn detect_capabilities() -> Result<Capabilities, DetectError> {
 /// declaration, so a host gaining VM capability never silently stops
 /// declaring the process backend it already had (the existing
 /// `ProcessBackend`/`argv/v1` dispatch path must be completely unaffected).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one flag per declared capability, all distinct"
+)]
 fn to_wire_capabilities(
     capabilities: Capabilities,
     status: &ContainmentStatus,
@@ -156,6 +160,7 @@ fn to_wire_capabilities(
     egress_proxy: bool,
     transfer: bool,
     broker_credential_mint: bool,
+    proxy_credentials: bool,
 ) -> sandy_executor_proto::Capabilities {
     let process_kind = match capabilities.kind {
         SandboxKind::Process => sandy_executor_proto::SandboxKind::Process,
@@ -191,6 +196,8 @@ fn to_wire_capabilities(
         egress_proxy: vm_available && egress_proxy,
         acp_bridge: true,
         broker_credential_mint,
+        // Its egress proxy holds the lease, so it needs the egress proxy, hence a VM, as well as the broker CA.
+        proxy_credentials: vm_available && egress_proxy && proxy_credentials,
     }
 }
 
@@ -236,6 +243,16 @@ fn detect_broker_credential_mint_from(get: impl Fn(&str) -> Option<String>) -> R
     }
 }
 
+/// Whether this host can honour `Dispatch.proxy_credentials` (#982): a valid broker configuration with
+/// `SANDY_CRED_CA` set, the only CA its egress proxy trusts for the broker. A broken broker configuration is
+/// [`detect_broker_credential_mint_from`]'s error to report, so it reads as `false` here.
+fn detect_proxy_credentials_from(get: impl Fn(&str) -> Option<String>) -> bool {
+    matches!(
+        sandy::BrokerConfig::from_get(get),
+        Ok(Some(config)) if config.ca_path.as_ref().is_some_and(|ca| !ca.as_os_str().to_string_lossy().trim().is_empty())
+    )
+}
+
 /// Detect this host's real capabilities in the wire shape `Register` carries
 /// — the real entry point for registration, as [`detect_capabilities`] is
 /// for the domain type it wraps. Additionally probes VM capability (#332,
@@ -254,6 +271,7 @@ pub fn detect_register_capabilities() -> Result<sandy_executor_proto::Capabiliti
     let egress_proxy = env_flag(EGRESS_PROXY_FLAG)?;
     let transfer = env_flag(TRANSFER_FLAG)?;
     let broker_credential_mint = detect_broker_credential_mint_from(|k| std::env::var(k).ok())?;
+    let proxy_credentials = detect_proxy_credentials_from(|k| std::env::var(k).ok());
     let arch = detect_arch()?;
     let status = SystemdRunContainment::detect().status();
     let vm_available = detect_vm_capability();
@@ -271,6 +289,7 @@ pub fn detect_register_capabilities() -> Result<sandy_executor_proto::Capabiliti
         egress_proxy,
         transfer,
         broker_credential_mint,
+        proxy_credentials,
     ))
 }
 
@@ -565,7 +584,7 @@ mod tests {
             arch: Arch::X86_64,
             attestation: None,
         };
-        let wire = to_wire_capabilities(capabilities, &status, false, false, false, false, false);
+        let wire = to_wire_capabilities(capabilities, &status, false, false, false, false, false, false);
         assert_eq!(
             wire.supported_isolation_classes,
             vec![i32::from(IsolationClass::Trusted)]
@@ -594,7 +613,7 @@ mod tests {
             arch: Arch::X86_64,
             attestation: None,
         };
-        let wire = to_wire_capabilities(capabilities, &status, true, false, false, false, false);
+        let wire = to_wire_capabilities(capabilities, &status, true, false, false, false, false, false);
         assert_eq!(
             wire.supported_sandbox_kinds,
             vec![
@@ -618,7 +637,7 @@ mod tests {
             arch: Arch::X86_64,
             attestation: None,
         };
-        let wire = to_wire_capabilities(capabilities, &status, false, true, false, false, false);
+        let wire = to_wire_capabilities(capabilities, &status, false, true, false, false, false, false);
         assert!(wire.shares_submitter_filesystem);
     }
 
@@ -671,7 +690,7 @@ mod tests {
             isolates_untrusted: false,
         };
         for asked in [false, true] {
-            let wire = to_wire_capabilities(capabilities(), &status, false, false, false, asked, false);
+            let wire = to_wire_capabilities(capabilities(), &status, false, false, false, asked, false, false);
             assert_eq!(wire.transfer, asked, "asked={asked}");
         }
     }
@@ -689,7 +708,7 @@ mod tests {
             attestation: None,
         };
         for vm in [false, true] {
-            let wire = to_wire_capabilities(capabilities(), &status, vm, false, false, false, false);
+            let wire = to_wire_capabilities(capabilities(), &status, vm, false, false, false, false, false);
             assert!(wire.digests, "vm={vm}: digests not declared");
         }
     }
@@ -707,7 +726,7 @@ mod tests {
             attestation: None,
         };
         for vm in [false, true] {
-            let wire = to_wire_capabilities(capabilities(), &status, vm, false, false, false, false);
+            let wire = to_wire_capabilities(capabilities(), &status, vm, false, false, false, false, false);
             assert!(wire.path_root, "vm={vm}: path_root not declared");
         }
     }
@@ -730,7 +749,7 @@ mod tests {
             (false, true, false),
             (false, false, false),
         ] {
-            let wire = to_wire_capabilities(capabilities(), &status, vm, false, flag, false, false);
+            let wire = to_wire_capabilities(capabilities(), &status, vm, false, flag, false, false, false);
             assert_eq!(wire.egress_proxy, want, "vm={vm} flag={flag}");
         }
     }
@@ -843,7 +862,7 @@ mod tests {
     fn a_host_with_no_process_containment_declares_vm_only_when_a_vm_can_run() -> anyhow::Result<()> {
         let capabilities = capabilities_for_host(Arch::Aarch64, &unsupported(), true, Hypervisor::Vfkit)?;
         assert_eq!(capabilities.kind, SandboxKind::Vm);
-        let wire = to_wire_capabilities(capabilities, &unsupported(), true, false, false, false, false);
+        let wire = to_wire_capabilities(capabilities, &unsupported(), true, false, false, false, false, false);
         assert_eq!(
             wire.supported_sandbox_kinds,
             vec![i32::from(sandy_executor_proto::SandboxKind::Vm)],
@@ -872,9 +891,57 @@ mod tests {
             attestation: None,
         };
         for asked in [false, true] {
-            let wire = to_wire_capabilities(capabilities(), &status, false, false, false, false, asked);
+            let wire = to_wire_capabilities(capabilities(), &status, false, false, false, false, asked, false);
             assert_eq!(wire.broker_credential_mint, asked, "asked={asked}");
         }
+    }
+
+    /// #982: `proxy_credentials` is declared only on a VM host that runs the egress proxy and was asked to.
+    #[test]
+    fn to_wire_capabilities_declares_proxy_credentials_only_with_the_egress_proxy() {
+        let status = ContainmentStatus::Available {
+            isolates_untrusted: true,
+        };
+        let capabilities = || Capabilities {
+            kind: SandboxKind::Process,
+            arch: Arch::X86_64,
+            attestation: None,
+        };
+        for (vm, egress, asked, declared) in [
+            (true, true, true, true),
+            (true, true, false, false),
+            (true, false, true, false),
+            (false, true, true, false),
+        ] {
+            let wire = to_wire_capabilities(capabilities(), &status, vm, false, egress, false, true, asked);
+            assert_eq!(
+                wire.proxy_credentials, declared,
+                "vm={vm} egress={egress} asked={asked}"
+            );
+        }
+    }
+
+    /// #982: the executor honours proxy credentials only with a broker AND `SANDY_CRED_CA`, the one CA the egress proxy
+    /// trusts; without the CA it still mints staged credentials but is not chosen for a proxy run.
+    #[test]
+    fn detecting_proxy_credentials_needs_the_broker_ca() {
+        let with = |ca: Option<&str>| {
+            let ca = ca.map(str::to_owned);
+            move |k: &str| match k {
+                "SANDY_CRED_BROKER_URL" => Some("https://127.0.0.1:8443".to_string()),
+                "SANDY_CRED_CERT" => Some("/path/to/cert.pem".to_string()),
+                "SANDY_CRED_KEY" => Some("/path/to/key.pem".to_string()),
+                "SANDY_CRED_CA" => ca.clone(),
+                _ => None,
+            }
+        };
+        assert!(detect_proxy_credentials_from(with(Some("/path/to/ca.pem"))));
+        assert!(!detect_proxy_credentials_from(with(None)));
+        assert!(!detect_proxy_credentials_from(with(Some("  "))));
+        assert!(
+            !detect_proxy_credentials_from(|_| None),
+            "no broker, no proxy credentials"
+        );
     }
 
     /// Block 3: detecting broker credential mint succeeds when all companion variables are present.

@@ -208,11 +208,12 @@ pub(crate) fn validate_profile_name(profile: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// How many environments not yet `Deleted` name a profile bound by an `egress_preset` (#973). An environment runs
-/// behind no egress boundary, and the launch driver re-resolves the profile on every provision and resume, so the
-/// daemon refuses to start while any exists: profiles are read once at start, so this is the only way a live
-/// environment's profile gains a preset. A row that does not decode, or whose profile is gone, is left to the driver,
-/// which fails it: one corrupt row must not stop the daemon.
+/// How many environments not yet `Deleted` name a profile environments cannot honor: one bound by an `egress_preset`
+/// (#973), or one with `delivery = proxy` (Block 7), whose credential an environment would stage into the guest. An
+/// environment runs behind no egress boundary, and the launch driver re-resolves the profile on every provision and
+/// resume, so the daemon refuses to start while any exists: profiles are read once at start, so this is the only way a
+/// live environment's profile gains either. A row that does not decode, or whose profile is gone, is left to the
+/// driver, which fails it: one corrupt row must not stop the daemon.
 ///
 /// # Errors
 /// [`EnvironmentStoreError`] if the table cannot be read at all.
@@ -229,7 +230,7 @@ pub fn count_preset_bound(store: &EnvironmentStore) -> Result<usize, Environment
         .filter(|spec| {
             profiles
                 .resolve(&spec.profile)
-                .is_ok_and(|profile| profile.egress_preset().is_some())
+                .is_ok_and(|profile| profile.egress_preset().is_some() || profile.delivery() == sandy::Delivery::Proxy)
         })
         .count())
 }
@@ -411,6 +412,14 @@ async fn create(
         return refuse(
             EnvironmentErrorCode::InvalidArgument,
             "the profile names an egress_preset, which environments do not enforce yet; use a profile without one",
+        );
+    }
+    // Block 7: an environment stages its profile's token into the guest and runs no egress proxy to hold it instead.
+    if profile.delivery() == sandy::Delivery::Proxy {
+        return refuse(
+            EnvironmentErrorCode::InvalidArgument,
+            "the profile sets delivery = proxy, which environments do not support yet; use a profile with the default \
+             delivery",
         );
     }
     let new_id = format!("env-{}", uuid::Uuid::new_v4().simple());
@@ -1233,6 +1242,40 @@ mod tests {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         assert!(row.is_none(), "a refused create must write no row");
+        Ok(())
+    }
+
+    /// Block 7: an environment runs behind no egress proxy and stages its profile's token, so a `delivery = proxy`
+    /// profile is refused rather than run with the token in the guest (INV-1). The reply names the field, not the
+    /// profile.
+    #[tokio::test]
+    async fn a_profile_with_proxy_delivery_is_refused_for_an_environment() -> Result<()> {
+        let text = r#"{"profiles":[{"name":"harness","credential":"c","targets":["o/r"],"capabilities":["read_code"],"delivery":"proxy"}]}"#;
+        let profiles = sandy::IdentityProfiles::parse(text).context("profiles")?;
+        let s = Arc::new(EnvironmentStore::open_in_memory()?.with_profiles(Arc::new(profiles)));
+        let message = refusal_message(&s, create_op("k", "harness")).await?;
+        assert!(
+            message.contains("delivery") && !message.contains("harness"),
+            "{message}"
+        );
+        let row = blocking(&s, |s| s.get_by_request_id("k"))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(row.is_none(), "a refused create must write no row");
+        Ok(())
+    }
+
+    /// Block 7: an environment created before its profile opted in to proxy delivery is counted like a preset-bound
+    /// one, so the daemon refuses to start instead of reprovisioning it with the token staged.
+    #[test]
+    fn a_live_environment_whose_profile_opted_in_to_proxy_delivery_is_counted() -> Result<()> {
+        let text = r#"{"profiles":[
+            {"name":"harness","credential":"c","targets":["o/r"],"capabilities":["read_code"],"delivery":"proxy"}
+        ]}"#;
+        let profiles = sandy::IdentityProfiles::parse(text).context("profiles")?;
+        let s = EnvironmentStore::open_in_memory()?.with_profiles(Arc::new(profiles));
+        s.create_for("k1", "env-1", &ephemeral().encode_to_vec(), SPEC_ENCODING, true)?;
+        assert_eq!(count_preset_bound(&s)?, 1);
         Ok(())
     }
 

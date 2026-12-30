@@ -299,6 +299,54 @@ fn apply_profile_egress(submit: &mut SubmitRequest, registry: &JobRegistry) -> O
     }
 }
 
+/// Resolve a `delivery = proxy` profile's lease for the host egress proxy (Block 7, INV-1). Runs after
+/// [`apply_profile_egress`], which checked the profile name and set the preset or request policy. A run with such a
+/// profile gets deny-all when neither supplied one, so the proxy that holds the lease always runs, and it may name
+/// neither a `credential` nor `secrets`: those are the channels that stage a credential into the guest's secret share.
+/// `inputs`, argv and env stay the submitter's own data. `Ok(None)` for no profile or the default delivery: unchanged
+/// (INV-7).
+fn proxy_delivery(
+    submit: &mut SubmitRequest,
+    registry: &JobRegistry,
+) -> Result<Option<sandy_executor_proto::ProxyCredentialSpec>, String> {
+    let Some((profiles, _)) = registry.profiles() else {
+        return Ok(None);
+    };
+    let Some(profile) = submit.profile.as_deref().and_then(|name| profiles.resolve(name).ok()) else {
+        return Ok(None);
+    };
+    if profile.delivery() != sandy::Delivery::Proxy {
+        return Ok(None);
+    }
+    if submit.credential.is_some() {
+        return Err(
+            "the profile's delivery = proxy has the host egress proxy hold its credential; a Submit with it names no \
+             `credential`"
+                .to_owned(),
+        );
+    }
+    if !submit.secrets.is_empty() {
+        return Err(
+            "the profile's delivery = proxy keeps every credential out of the guest; a Submit with it names no \
+             `secrets`"
+                .to_owned(),
+        );
+    }
+    let spec = crate::credential::proxy_credential_spec(profile)?;
+    submit
+        .egress
+        .get_or_insert_with(|| sandy_control_proto::EgressPolicy { rules: Vec::new() });
+    Ok(Some(spec))
+}
+
+/// The refusal for a `delivery = proxy` profile run with no host to place on.
+fn proxy_placement_refusal() -> String {
+    "no registered host declares egress_proxy, broker_credential_mint and proxy_credentials with the required \
+     isolation class and sandbox kind; this Submit's profile has delivery = proxy, so the host egress proxy leases its \
+     credential with the host's runner certificate"
+        .to_owned()
+}
+
 /// `policy` as an [`sandy::AllowList`]. [`egress_policy_refusal`] has checked every port already.
 fn to_allow_list(policy: &sandy_control_proto::EgressPolicy) -> Result<sandy::AllowList, String> {
     let rules = policy
@@ -808,6 +856,16 @@ pub async fn handle(
                     result: Some(control_response::Result::Error(ControlError { message })),
                 });
             }
+            // Block 7: resolved before every check below reads `submit.egress`, which it may set.
+            let proxy_credentials = match proxy_delivery(&mut submit, registry) {
+                Ok(spec) => spec,
+                Err(message) => {
+                    return Ok(ControlResponse {
+                        request_id: request.request_id,
+                        result: Some(control_response::Result::Error(ControlError { message })),
+                    });
+                }
+            };
             // A1 (#483): a policy runs the guest behind the egress proxy, so only a VM job can honor it; a process job
             // shares the host network. Refused here, with no side effect, not after the row exists and the executor
             // refuses the dispatch (CodeRabbit on #818).
@@ -920,6 +978,20 @@ pub async fn handle(
             let (path_inputs, path_outputs, path_secrets) = to_dispatch_path_fields(&submit);
             let placeable = if forward_back_addr.is_none() {
                 false
+            } else if proxy_credentials.is_some() {
+                // The host's egress proxy leases with the host's runner certificate (Block 7), on an executor that
+                // declared it honours the spec (#982).
+                host_registry
+                    .pick_host_proxy_delivery(
+                        required_isolation_class.into(),
+                        required_sandbox_kind.into(),
+                        other_path_needs,
+                        egress_policy,
+                        wants_digests,
+                        submit.acp,
+                        rooted,
+                    )
+                    .is_some()
             } else if credential_request.is_some() {
                 // If a host declares broker_credential_mint, it can mint directly without requiring
                 // shares_submitter_filesystem (INV-5). Otherwise fall back to legacy shares_submitter_filesystem path
@@ -965,6 +1037,8 @@ pub async fn handle(
                  — no remote placement is reachable at all, regardless of what hosts are registered; set it, then \
                  register a host-executor"
                     .to_owned()
+            } else if proxy_credentials.is_some() {
+                proxy_placement_refusal()
             } else if credential_request.is_some() {
                 credential_placement_refusal()
             } else if submit.acp {
@@ -1067,7 +1141,19 @@ pub async fn handle(
             // `send_dispatch` call happens after, once the job is durably
             // recorded.
             let dispatch_plan = forward_back_addr.and_then(|forward_back| {
-                let (candidate, is_broker_mint) = if credential_request.is_some() {
+                let (candidate, is_broker_mint) = if proxy_credentials.is_some() {
+                    // A proxy-delivery host, but nothing is minted on it: its egress proxy leases (Block 7, #982).
+                    let cand = host_registry.pick_host_proxy_delivery(
+                        required_isolation_class.into(),
+                        required_sandbox_kind.into(),
+                        other_path_needs,
+                        egress_policy,
+                        wants_digests,
+                        submit.acp,
+                        rooted,
+                    )?;
+                    (cand, false)
+                } else if credential_request.is_some() {
                     if let Some(cand) = host_registry.pick_host_broker_mint(
                         required_isolation_class.into(),
                         required_sandbox_kind.into(),
@@ -1202,6 +1288,7 @@ pub async fn handle(
                             memory_socket: None,
                             memory_spec: None,
                             credential_spec,
+                            proxy_credentials: proxy_credentials.clone(),
                         };
                         Some((candidate.host_id, candidate.registration, dispatch, is_broker_mint))
                     }
@@ -1230,7 +1317,9 @@ pub async fn handle(
             // a minted link exactly this way) — never insert a `flake/v1` job
             // that would then sit `Pending` forever with no local fallback
             // and no distinct status a caller could ever notice.
-            let dispatch_plan_reason = if credential_request.is_some() {
+            let dispatch_plan_reason = if proxy_credentials.is_some() {
+                proxy_placement_refusal()
+            } else if credential_request.is_some() {
                 credential_placement_refusal()
             } else if submit.acp {
                 acp_placement_refusal()
@@ -3570,6 +3659,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 
@@ -4897,6 +4987,201 @@ mod tests {
         Ok(())
     }
 
+    /// Profiles for the proxy delivery tests (Block 7): `agent` opts in, `bounded` also names the `forge` preset,
+    /// `writer` asks for write, `nested` and `split` name targets the forge route cannot serve, `staged` keeps the
+    /// default delivery.
+    const PROXY_PROFILES: &str = r#"{"profiles":[
+        {"name":"agent","credential":"github-main","targets":["acme/widget","acme/gadget"],
+         "capabilities":["read_code","write_pr"],"delivery":"proxy"},
+        {"name":"bounded","credential":"github-main","targets":["acme/widget"],"capabilities":["read_code"],
+         "egress_preset":"forge","delivery":"proxy"},
+        {"name":"writer","credential":"github-main","targets":["acme/widget"],"capabilities":["write_code"],
+         "delivery":"proxy"},
+        {"name":"nested","credential":"github-main","targets":["group/sub/repo"],"capabilities":["read_code"],
+         "delivery":"proxy"},
+        {"name":"split","credential":"github-main","targets":["acme/widget","other/gadget"],
+         "capabilities":["read_code"],"delivery":"proxy"},
+        {"name":"staged","credential":"github-main","targets":["acme/widget"],"capabilities":["read_code"]}
+    ]}"#;
+
+    fn registry_with_proxy_profiles() -> anyhow::Result<Arc<JobRegistry>> {
+        let profiles = sandy::IdentityProfiles::parse(PROXY_PROFILES).context("profiles")?;
+        let presets = sandy::EgressPresets::parse(FORGE_PRESET).context("presets")?;
+        Ok(Arc::new(
+            JobRegistry::new()
+                .context("registry")?
+                .with_profiles(Arc::new(profiles), Arc::new(presets)),
+        ))
+    }
+
+    /// A VM host that runs the egress proxy, holds a broker runner certificate and honours proxy credentials.
+    fn proxy_host() -> sandy_executor_proto::Capabilities {
+        sandy_executor_proto::Capabilities {
+            broker_credential_mint: true,
+            proxy_credentials: true,
+            ..egress_host(true)
+        }
+    }
+
+    async fn run_proxy_submit(profile: &str, credential: Option<&str>) -> anyhow::Result<ProfileRun> {
+        let mut request = submit_req_with_profile(Some(profile), None);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.credential = credential.map(str::to_owned);
+        }
+        run_profile_submit_on(registry_with_proxy_profiles()?, request, proxy_host()).await
+    }
+
+    /// Block 7 (INV-1): a `delivery = proxy` profile run carries the resolved lease to the host and stages nothing:
+    /// no token secret, no staged `credential_spec`, and an egress policy (deny-all with no preset) so the proxy runs.
+    #[tokio::test]
+    async fn a_proxy_profile_run_dispatches_the_lease_and_stages_nothing() -> anyhow::Result<()> {
+        let run = run_proxy_submit("agent", None).await?;
+        let dispatch = run
+            .dispatch
+            .as_ref()
+            .with_context(|| format!("expected a dispatch, got {:?}", run.response.result))?;
+        let spec = dispatch
+            .proxy_credentials
+            .as_ref()
+            .context("the dispatch carries the proxy credentials")?;
+        assert_eq!(spec.target, "github-main");
+        assert_eq!(spec.repos, ["acme/widget", "acme/gadget"]);
+        assert_eq!(
+            spec.profile, "agent",
+            "the profile reaches the broker as an audit field"
+        );
+        assert_eq!(spec.permissions.get("contents").map(String::as_str), Some("read"));
+        assert_eq!(spec.permissions.get("pull_requests").map(String::as_str), Some("write"));
+        assert!(dispatch.credential_spec.is_none(), "no staged mint on the host");
+        assert!(
+            dispatch.secrets.is_empty(),
+            "no secret reaches the guest: {:?}",
+            dispatch.secrets
+        );
+        assert_eq!(dispatched_rules(&run)?, Some(Vec::new()), "deny-all, so the proxy runs");
+        Ok(())
+    }
+
+    /// The forge write gate follows the profile: `write_code` asks the lease for `contents: write`.
+    #[tokio::test]
+    async fn a_proxy_profile_with_write_code_asks_for_contents_write() -> anyhow::Result<()> {
+        let run = run_proxy_submit("writer", None).await?;
+        let spec = run
+            .dispatch
+            .as_ref()
+            .and_then(|d| d.proxy_credentials.as_ref())
+            .with_context(|| format!("expected proxy credentials, got {:?}", run.response.result))?;
+        assert_eq!(spec.permissions.get("contents").map(String::as_str), Some("write"));
+        Ok(())
+    }
+
+    /// A proxy profile with a preset runs behind the preset and the proxy holds the lease.
+    #[tokio::test]
+    async fn a_proxy_profile_with_a_preset_runs_behind_the_preset() -> anyhow::Result<()> {
+        let run = run_proxy_submit("bounded", None).await?;
+        assert_eq!(
+            dispatched_rules(&run)?,
+            rules(&[("github.com", 443), ("api.github.com", 443)])
+        );
+        anyhow::ensure!(
+            run.dispatch.as_ref().is_some_and(|d| d.proxy_credentials.is_some()),
+            "proxy credentials ride along"
+        );
+        Ok(())
+    }
+
+    /// A proxy profile never falls back to a staged token: naming a `credential` too is refused before any row.
+    #[tokio::test]
+    async fn a_proxy_profile_with_a_credential_field_is_refused() -> anyhow::Result<()> {
+        let run = run_proxy_submit("agent", Some("github-main")).await?;
+        assert_profile_refused("credential", &run, "delivery", &["github-main", "agent"])
+    }
+
+    /// INV-1 (review M1): a proxy profile run carries no submitter secret into the guest share either, so a token
+    /// file named in `secrets` cannot ride along. Refused before any row, naming the field, never the secret.
+    #[tokio::test]
+    async fn a_proxy_profile_with_secrets_is_refused() -> anyhow::Result<()> {
+        let mut request = submit_req_with_profile(Some("agent"), None);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.secrets = vec![sandy_control_proto::SecretRef {
+                root: None,
+                name: "GH_TOKEN".to_owned(),
+                host_path: "/home/op/.config/gh/token".to_owned(),
+            }];
+        }
+        let capabilities = sandy_executor_proto::Capabilities {
+            shares_submitter_filesystem: true,
+            ..proxy_host()
+        };
+        let run = run_profile_submit_on(registry_with_proxy_profiles()?, request, capabilities).await?;
+        assert_profile_refused("secrets", &run, "secrets", &["GH_TOKEN", "gh/token", "agent"])
+    }
+
+    /// The proxy leases with the host's runner certificate, so a host without `broker_credential_mint` cannot run it.
+    #[tokio::test]
+    async fn a_proxy_profile_with_no_broker_host_is_refused() -> anyhow::Result<()> {
+        let request = submit_req_with_profile(Some("agent"), None);
+        let run = run_profile_submit_on(registry_with_proxy_profiles()?, request, egress_host(true)).await?;
+        assert_profile_refused("no broker host", &run, "broker_credential_mint", &["agent"])
+    }
+
+    /// #982: an executor that predates `proxy_credentials` would drop the spec and run with no lease. A broker host
+    /// that does not declare the bit is never chosen for a proxy run, and the Submit is refused before any row.
+    #[tokio::test]
+    async fn a_proxy_profile_with_no_proxy_credentials_host_is_refused() -> anyhow::Result<()> {
+        let request = submit_req_with_profile(Some("agent"), None);
+        let older = sandy_executor_proto::Capabilities {
+            proxy_credentials: false,
+            ..proxy_host()
+        };
+        let run = run_profile_submit_on(registry_with_proxy_profiles()?, request, older).await?;
+        assert_profile_refused("older executor", &run, "proxy_credentials", &["agent"])
+    }
+
+    /// Staged delivery still places on `broker_credential_mint` alone: the new bit gates proxy runs only.
+    #[tokio::test]
+    async fn a_staged_credential_still_places_on_a_broker_host_without_proxy_credentials() -> anyhow::Result<()> {
+        let mut request = submit_req_with_profile(None, None);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.credential = Some("github-main".to_owned());
+        }
+        let broker_only = sandy_executor_proto::Capabilities {
+            proxy_credentials: false,
+            ..proxy_host()
+        };
+        let run = run_profile_submit_on(registry_with_proxy_profiles()?, request, broker_only).await?;
+        let dispatch = run
+            .dispatch
+            .as_ref()
+            .with_context(|| format!("expected a dispatch, got {:?}", run.response.result))?;
+        anyhow::ensure!(dispatch.credential_spec.is_some(), "minted on the broker host");
+        Ok(())
+    }
+
+    /// Targets the forge route cannot serve are refused before any row, naming the field, never a value.
+    #[tokio::test]
+    async fn a_proxy_profile_the_forge_route_cannot_serve_is_refused() -> anyhow::Result<()> {
+        for profile in ["nested", "split"] {
+            let run = run_proxy_submit(profile, None).await?;
+            assert_profile_refused(profile, &run, "targets", &[profile, "group", "other"])?;
+        }
+        Ok(())
+    }
+
+    /// INV-7: a profile with the default delivery runs exactly as before: no proxy credentials, no forced policy.
+    #[tokio::test]
+    async fn a_staged_profile_run_is_unchanged() -> anyhow::Result<()> {
+        let run = run_proxy_submit("staged", None).await?;
+        let dispatch = run
+            .dispatch
+            .as_ref()
+            .with_context(|| format!("expected a dispatch, got {:?}", run.response.result))?;
+        assert!(dispatch.proxy_credentials.is_none());
+        assert!(dispatch.credential_spec.is_none());
+        assert_eq!(dispatched_rules(&run)?, None);
+        Ok(())
+    }
+
     /// A profile with no preset keeps the free-form allow-list too (INV-7).
     #[tokio::test]
     async fn a_profile_without_a_preset_keeps_its_free_form_allow_list() -> anyhow::Result<()> {
@@ -5291,6 +5576,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         };
         let mut dispatch_rx = register_test_host(&host_registry, "remote-host", peer_ip, untrusted_only);
 
@@ -5504,6 +5790,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 
@@ -5881,6 +6168,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 

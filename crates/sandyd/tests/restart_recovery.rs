@@ -128,6 +128,7 @@ async fn start_with_host(dir: &Path) -> anyhow::Result<Daemon> {
                         egress_proxy: false,
                         acp_bridge: false,
                         broker_credential_mint: false,
+                        proxy_credentials: false,
                     }),
                 })),
             },
