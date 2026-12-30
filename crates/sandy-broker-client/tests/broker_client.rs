@@ -649,3 +649,100 @@ async fn transport_errors_never_name_the_lease_id() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// A config whose CA file holds `pem`, next to the standard client files.
+fn config_with_ca(broker: &FakeBroker, files: &Files, pem: &str) -> anyhow::Result<ClientConfig> {
+    let ca = files.dir.path().join("bundle.pem");
+    write_mode(&ca, pem, 0o644)?;
+    Ok(ClientConfig {
+        ca_path: Some(ca),
+        ..config(broker, files)
+    })
+}
+
+/// A PEM block that frames valid base64 which is not a certificate.
+const NOT_A_CERT_DER: &str = "-----BEGIN CERTIFICATE-----\nAAAAAAAAAAAAAAAA\n-----END CERTIFICATE-----\n";
+/// A PEM block whose body is not base64 at all.
+const BAD_BASE64: &str = "-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n";
+
+#[tokio::test]
+async fn a_bundle_trusts_the_broker_root_wherever_it_sits() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |_| lease_reply())?;
+    let files = write_files(&pki, &pki.client)?;
+    for (name, bundle) in [
+        ("second", format!("{}{}", pki.rogue_ca_pem, pki.ca_pem)),
+        ("last of three", format!("{0}{0}{1}", pki.rogue_ca_pem, pki.ca_pem)),
+        (
+            "with comments between",
+            format!("# system roots\n{}\n# broker\n{}", pki.rogue_ca_pem, pki.ca_pem),
+        ),
+    ] {
+        let client = BrokerClient::new(&config_with_ca(&broker, &files, &bundle)?).with_context(|| name.to_string())?;
+        let lease = client
+            .mint(&request())
+            .await
+            .with_context(|| format!("mint, root {name}"))?;
+        assert_eq!(lease.lease_id, "lease-1", "root {name}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_bundle_without_the_broker_root_is_refused_at_the_handshake() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |_| lease_reply())?;
+    let files = write_files(&pki, &pki.client)?;
+    for bundle in [pki.rogue_ca_pem.clone(), format!("{0}{0}", pki.rogue_ca_pem)] {
+        let client = BrokerClient::new(&config_with_ca(&broker, &files, &bundle)?)?;
+        let err = client.mint(&request()).await.expect_err("wrong CA must not verify");
+        assert!(matches!(err, BrokerError::Transport(_)), "got {err:?}");
+    }
+    assert!(broker.recorded().is_empty(), "no request reached the broker");
+    Ok(())
+}
+
+#[test]
+fn a_ca_file_with_no_certificate_fails_closed_without_echoing_its_content() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |_| lease_reply())?;
+    let files = write_files(&pki, &pki.client)?;
+    for content in [
+        "",
+        "  \n\t\n",
+        "hunter2-garbage-not-a-pem",
+        "-----BEGIN PRIVATE KEY-----\nc2VjcmV0LWtleS1tYXRlcmlhbA==\n-----END PRIVATE KEY-----\n",
+    ] {
+        let err = BrokerClient::new(&config_with_ca(&broker, &files, content)?).expect_err("no certificate");
+        let BrokerError::Config(msg) = &err else {
+            anyhow::bail!("want Config, got {err:?}")
+        };
+        assert!(msg.contains("SANDY_CRED_CA"), "error names the variable: {msg}");
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(
+                !text.contains("hunter2") && !text.contains("c2VjcmV0"),
+                "file content in error: {text}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_malformed_certificate_among_valid_ones_fails_closed() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |_| lease_reply())?;
+    let files = write_files(&pki, &pki.client)?;
+    for bad in [NOT_A_CERT_DER, BAD_BASE64] {
+        for bundle in [
+            format!("{}{bad}{}", pki.ca_pem, pki.rogue_ca_pem),
+            format!("{bad}{}", pki.ca_pem),
+            format!("{}{bad}", pki.ca_pem),
+        ] {
+            let err = BrokerClient::new(&config_with_ca(&broker, &files, &bundle)?).expect_err("malformed entry");
+            assert!(matches!(err, BrokerError::Config(_)), "got {err:?}");
+            assert!(err.to_string().contains("SANDY_CRED_CA"), "names the variable: {err}");
+        }
+    }
+    Ok(())
+}
