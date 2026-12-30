@@ -1024,15 +1024,10 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_setting_delivery_proxy_is_refused_until_it_is_enforced() -> anyhow::Result<()> {
-        let err = refused(&with_fields(&json!({"delivery": "proxy"})))?;
-        assert!(
-            matches!(&err, IdentityProfileError::Invalid { at, .. } if at == "#0"),
-            "{err}"
-        );
-        let text = err.to_string();
-        assert!(text.contains("delivery") && text.contains("not enforced"), "{text}");
-        assert!(!text.contains("proxy"), "{text}");
+    fn a_profile_setting_delivery_proxy_is_accepted_now_it_is_enforced() -> anyhow::Result<()> {
+        // sandyd hands the profile's lease to the host egress proxy and refuses it for environments (sandy#954).
+        let profiles = IdentityProfiles::parse(&with_fields(&json!({"delivery": "proxy"}))).context("parse")?;
+        assert_eq!(profiles.resolve("dev")?.delivery(), Delivery::Proxy);
         Ok(())
     }
 

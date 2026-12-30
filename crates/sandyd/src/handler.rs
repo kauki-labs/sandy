@@ -4898,6 +4898,147 @@ mod tests {
         Ok(())
     }
 
+    /// Profiles for the proxy delivery tests (Block 7): `agent` opts in, `bounded` also names the `forge` preset,
+    /// `writer` asks for write, `nested` and `split` name targets the forge route cannot serve, `staged` keeps the
+    /// default delivery.
+    const PROXY_PROFILES: &str = r#"{"profiles":[
+        {"name":"agent","credential":"github-main","targets":["acme/widget","acme/gadget"],
+         "capabilities":["read_code","write_pr"],"delivery":"proxy"},
+        {"name":"bounded","credential":"github-main","targets":["acme/widget"],"capabilities":["read_code"],
+         "egress_preset":"forge","delivery":"proxy"},
+        {"name":"writer","credential":"github-main","targets":["acme/widget"],"capabilities":["write_code"],
+         "delivery":"proxy"},
+        {"name":"nested","credential":"github-main","targets":["group/sub/repo"],"capabilities":["read_code"],
+         "delivery":"proxy"},
+        {"name":"split","credential":"github-main","targets":["acme/widget","other/gadget"],
+         "capabilities":["read_code"],"delivery":"proxy"},
+        {"name":"staged","credential":"github-main","targets":["acme/widget"],"capabilities":["read_code"]}
+    ]}"#;
+
+    fn registry_with_proxy_profiles() -> anyhow::Result<Arc<JobRegistry>> {
+        let profiles = sandy::IdentityProfiles::parse_unenforced(PROXY_PROFILES).context("profiles")?;
+        let presets = sandy::EgressPresets::parse(FORGE_PRESET).context("presets")?;
+        Ok(Arc::new(
+            JobRegistry::new()
+                .context("registry")?
+                .with_profiles(Arc::new(profiles), Arc::new(presets)),
+        ))
+    }
+
+    /// A VM host that runs the egress proxy and holds a broker runner certificate.
+    fn proxy_host() -> sandy_executor_proto::Capabilities {
+        sandy_executor_proto::Capabilities {
+            broker_credential_mint: true,
+            ..egress_host(true)
+        }
+    }
+
+    async fn run_proxy_submit(profile: &str, credential: Option<&str>) -> anyhow::Result<ProfileRun> {
+        let mut request = submit_req_with_profile(Some(profile), None);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.credential = credential.map(str::to_owned);
+        }
+        run_profile_submit_on(registry_with_proxy_profiles()?, request, proxy_host()).await
+    }
+
+    /// Block 7 (INV-1): a `delivery = proxy` profile run carries the resolved lease to the host and stages nothing:
+    /// no token secret, no staged `credential_spec`, and an egress policy (deny-all with no preset) so the proxy runs.
+    #[tokio::test]
+    async fn a_proxy_profile_run_dispatches_the_lease_and_stages_nothing() -> anyhow::Result<()> {
+        let run = run_proxy_submit("agent", None).await?;
+        let dispatch = run
+            .dispatch
+            .as_ref()
+            .with_context(|| format!("expected a dispatch, got {:?}", run.response.result))?;
+        let spec = dispatch
+            .proxy_credentials
+            .as_ref()
+            .context("the dispatch carries the proxy credentials")?;
+        assert_eq!(spec.target, "github-main");
+        assert_eq!(spec.repos, ["acme/widget", "acme/gadget"]);
+        assert_eq!(
+            spec.profile, "agent",
+            "the profile reaches the broker as an audit field"
+        );
+        assert_eq!(spec.permissions.get("contents").map(String::as_str), Some("read"));
+        assert_eq!(spec.permissions.get("pull_requests").map(String::as_str), Some("write"));
+        assert!(dispatch.credential_spec.is_none(), "no staged mint on the host");
+        assert!(
+            dispatch.secrets.is_empty(),
+            "no secret reaches the guest: {:?}",
+            dispatch.secrets
+        );
+        assert_eq!(dispatched_rules(&run)?, Some(Vec::new()), "deny-all, so the proxy runs");
+        Ok(())
+    }
+
+    /// The forge write gate follows the profile: `write_code` asks the lease for `contents: write`.
+    #[tokio::test]
+    async fn a_proxy_profile_with_write_code_asks_for_contents_write() -> anyhow::Result<()> {
+        let run = run_proxy_submit("writer", None).await?;
+        let spec = run
+            .dispatch
+            .as_ref()
+            .and_then(|d| d.proxy_credentials.as_ref())
+            .with_context(|| format!("expected proxy credentials, got {:?}", run.response.result))?;
+        assert_eq!(spec.permissions.get("contents").map(String::as_str), Some("write"));
+        Ok(())
+    }
+
+    /// A proxy profile with a preset runs behind the preset and the proxy holds the lease.
+    #[tokio::test]
+    async fn a_proxy_profile_with_a_preset_runs_behind_the_preset() -> anyhow::Result<()> {
+        let run = run_proxy_submit("bounded", None).await?;
+        assert_eq!(
+            dispatched_rules(&run)?,
+            rules(&[("github.com", 443), ("api.github.com", 443)])
+        );
+        anyhow::ensure!(
+            run.dispatch.as_ref().is_some_and(|d| d.proxy_credentials.is_some()),
+            "proxy credentials ride along"
+        );
+        Ok(())
+    }
+
+    /// A proxy profile never falls back to a staged token: naming a `credential` too is refused before any row.
+    #[tokio::test]
+    async fn a_proxy_profile_with_a_credential_field_is_refused() -> anyhow::Result<()> {
+        let run = run_proxy_submit("agent", Some("github-main")).await?;
+        assert_profile_refused("credential", &run, "delivery", &["github-main", "agent"])
+    }
+
+    /// The proxy leases with the host's runner certificate, so a host without `broker_credential_mint` cannot run it.
+    #[tokio::test]
+    async fn a_proxy_profile_with_no_broker_host_is_refused() -> anyhow::Result<()> {
+        let request = submit_req_with_profile(Some("agent"), None);
+        let run = run_profile_submit_on(registry_with_proxy_profiles()?, request, egress_host(true)).await?;
+        assert_profile_refused("no broker host", &run, "broker_credential_mint", &["agent"])
+    }
+
+    /// Targets the forge route cannot serve are refused before any row, naming the field, never a value.
+    #[tokio::test]
+    async fn a_proxy_profile_the_forge_route_cannot_serve_is_refused() -> anyhow::Result<()> {
+        for profile in ["nested", "split"] {
+            let run = run_proxy_submit(profile, None).await?;
+            assert_profile_refused(profile, &run, "targets", &[profile, "group", "other"])?;
+        }
+        Ok(())
+    }
+
+    /// INV-7: a profile with the default delivery runs exactly as before: no proxy credentials, no forced policy.
+    #[tokio::test]
+    async fn a_staged_profile_run_is_unchanged() -> anyhow::Result<()> {
+        let run = run_proxy_submit("staged", None).await?;
+        let dispatch = run
+            .dispatch
+            .as_ref()
+            .with_context(|| format!("expected a dispatch, got {:?}", run.response.result))?;
+        assert!(dispatch.proxy_credentials.is_none());
+        assert!(dispatch.credential_spec.is_none());
+        assert_eq!(dispatched_rules(&run)?, None);
+        Ok(())
+    }
+
     /// A profile with no preset keeps the free-form allow-list too (INV-7).
     #[tokio::test]
     async fn a_profile_without_a_preset_keeps_its_free_form_allow_list() -> anyhow::Result<()> {

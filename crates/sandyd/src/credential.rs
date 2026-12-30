@@ -58,6 +58,23 @@ pub trait CredentialResolver: Send + Sync {
 
 pub use sandy::BrokerConfig;
 
+/// The broker lease a `delivery = proxy` profile's run gets (proxy credential injection Block 7, design amendment A5):
+/// the profile's `credential` as the broker target, its targets as the repositories, and its capabilities rendered to
+/// explicit GitHub permissions, never left out. The proxy's forge write gate is `contents = write`, so a lease asked
+/// for with no narrowing could be broader than the gate. The profile name rides along as an audit field only; the
+/// broker's lockout stays per runner.
+///
+/// # Errors
+/// The rule the profile's targets break for the proxy's forge route (`<owner>/<repo>`, one owner), checked here with
+/// the proxy's own rule so a Submit is refused before any row, not at proxy start. The text names the rule, never a
+/// target or the profile name.
+pub fn proxy_credential_spec(
+    profile: &sandy::IdentityProfile,
+) -> Result<sandy_executor_proto::ProxyCredentialSpec, String> {
+    let _ = profile;
+    Err("not wired yet".to_owned())
+}
+
 /// A credential resolver backed by [`sandy::BrokerCredentialProvider`].
 pub struct BrokerResolver {
     /// The broker configuration.
@@ -643,6 +660,80 @@ mod tests {
         Capabilities, Dispatch, HostExecutorMessage, IsolationClass, JobResult, OrchestratorMessage, Register,
         SandboxKind, host_executor_message, orchestrator_message,
     };
+
+    /// One `delivery = proxy` profile with `targets` and `capabilities`.
+    fn proxy_profile(targets: &[&str], capabilities: &[&str]) -> anyhow::Result<sandy::IdentityProfile> {
+        let text = serde_json::json!({"profiles": [{
+            "name": "agent",
+            "credential": "github-main",
+            "targets": targets,
+            "capabilities": capabilities,
+            "delivery": "proxy",
+        }]})
+        .to_string();
+        let profiles = sandy::IdentityProfiles::parse_unenforced(&text).context("profiles")?;
+        Ok(profiles.resolve("agent").context("agent")?.clone())
+    }
+
+    /// Block 7: the profile resolves to the broker target, its repositories, explicit permissions and its name.
+    #[test]
+    fn a_proxy_profile_resolves_to_target_repositories_and_explicit_permissions() -> anyhow::Result<()> {
+        let spec = super::proxy_credential_spec(&proxy_profile(
+            &["acme/widget", "acme/gadget"],
+            &["read_code", "write_pr"],
+        )?)
+        .map_err(anyhow::Error::msg)?;
+        assert_eq!(spec.target, "github-main");
+        assert_eq!(spec.repos, ["acme/widget", "acme/gadget"]);
+        assert_eq!(spec.profile, "agent");
+        let mut permissions: Vec<_> = spec.permissions.into_iter().collect();
+        permissions.sort();
+        assert_eq!(
+            permissions,
+            [
+                ("contents".to_owned(), "read".to_owned()),
+                ("metadata".to_owned(), "read".to_owned()),
+                ("pull_requests".to_owned(), "write".to_owned()),
+            ]
+        );
+        Ok(())
+    }
+
+    /// The forge write gate opens only for a profile that asks for `write_code`.
+    #[test]
+    fn only_write_code_asks_the_lease_for_contents_write() -> anyhow::Result<()> {
+        for (capabilities, contents) in [
+            (&["write_code"][..], Some("write")),
+            (&["read_code"][..], Some("read")),
+            (&["read_pr"][..], None),
+        ] {
+            let spec = super::proxy_credential_spec(&proxy_profile(&["acme/widget"], capabilities)?)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(
+                spec.permissions.get("contents").map(String::as_str),
+                contents,
+                "{capabilities:?}"
+            );
+            assert_eq!(spec.permissions.get("metadata").map(String::as_str), Some("read"));
+        }
+        Ok(())
+    }
+
+    /// The forge route serves one GitHub owner's `<owner>/<repo>` paths: a nested group or a second owner is refused,
+    /// and the text names neither.
+    #[test]
+    fn a_proxy_profile_the_forge_route_cannot_serve_is_refused() -> anyhow::Result<()> {
+        for targets in [&["group/sub/repo"][..], &["acme/widget", "other/gadget"][..]] {
+            let refused = super::proxy_credential_spec(&proxy_profile(targets, &["read_code"])?)
+                .err()
+                .with_context(|| format!("{targets:?} must be refused"))?;
+            assert!(refused.contains("targets"), "names the field: {refused}");
+            for value in ["group", "sub", "other", "gadget", "agent"] {
+                assert!(!refused.contains(value), "echoed {value}: {refused}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn broker_config_from_get_defaults_and_options() {
