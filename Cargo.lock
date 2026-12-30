@@ -2671,6 +2671,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.26",
 ]
 
 [[package]]
@@ -2678,6 +2679,11 @@ name = "sandy-host-executor"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "rustix",
  "sandy-api",
@@ -2700,6 +2706,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zeroize",
 ]
 

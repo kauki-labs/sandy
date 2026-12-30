@@ -17,6 +17,7 @@
 //! `anyhow`-chained errors), not the typed-error library discipline
 //! `sandy-lib`'s curated public API holds everywhere else.
 
+pub mod agent_profiles;
 mod flake_wrap;
 pub mod host_target;
 pub mod manifest;

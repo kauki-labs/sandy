@@ -45,11 +45,14 @@ sandy-impls-local.workspace = true
 # crate already depends on `sandy-impls-local` the same direct way.
 sandy-impls-vm.workspace = true
 rustix.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+url = "2"
 zeroize.workspace = true
 tokio = { workspace = true, features = [
   "rt",
@@ -58,6 +61,7 @@ tokio = { workspace = true, features = [
   "fs",
   "net",
   "signal",
+  "sync",
   "time",
 ] }
 tracing.workspace = true
