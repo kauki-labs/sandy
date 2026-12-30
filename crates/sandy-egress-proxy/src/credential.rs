@@ -1761,3 +1761,367 @@ mod fake_broker {
         Ok(())
     }
 }
+
+/// Cancel safety under preemption (review round 3, repros S1 to S8): a stop or an abort may drop
+/// a refresh or a release at any await, and no lease may be lost to it.
+#[cfg(test)]
+mod cancel_safety {
+    use std::{
+        collections::VecDeque,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        },
+        time::{Duration, SystemTime},
+    };
+
+    use sandy_broker_client::{BrokerError, DenyReason, Lease, LeaseRequest, Revalidation};
+    use zeroize::Zeroizing;
+
+    use super::*;
+
+    struct StepClock {
+        now: Mutex<(SystemTime, Duration)>,
+    }
+
+    impl StepClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                now: Mutex::new((
+                    SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+                    Duration::ZERO,
+                )),
+            })
+        }
+
+        fn advance(&self, by: Duration) {
+            let mut now = self.now.lock().expect("clock lock");
+            now.0 += by;
+            now.1 += by;
+        }
+    }
+
+    impl Clock for StepClock {
+        fn wall(&self) -> SystemTime {
+            self.now.lock().expect("clock lock").0
+        }
+
+        fn mono(&self) -> Duration {
+            self.now.lock().expect("clock lock").1
+        }
+    }
+
+    /// A broker whose calls can hang; a release counts only once it completes.
+    struct SlowBroker {
+        clock: Arc<StepClock>,
+        ttl: Duration,
+        n: AtomicU32,
+        empty_token_on: Mutex<Vec<u32>>,
+        answers: Mutex<VecDeque<Revalidation>>,
+        hang_release: Arc<AtomicBool>,
+        released_done: Arc<Mutex<Vec<String>>>,
+        hang_ids: Arc<Mutex<Vec<String>>>,
+        mint_err_on: Mutex<Vec<(u32, u16)>>,
+    }
+
+    impl SlowBroker {
+        fn new(clock: &Arc<StepClock>, ttl: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                clock: Arc::clone(clock),
+                ttl,
+                n: AtomicU32::new(0),
+                empty_token_on: Mutex::new(Vec::new()),
+                answers: Mutex::new(VecDeque::new()),
+                hang_release: Arc::new(AtomicBool::new(false)),
+                released_done: Arc::new(Mutex::new(Vec::new())),
+                hang_ids: Arc::new(Mutex::new(Vec::new())),
+                mint_err_on: Mutex::new(Vec::new()),
+            })
+        }
+
+        /// Leases whose `DELETE` completed, sorted.
+        fn done(&self) -> Vec<String> {
+            let mut done = self.released_done.lock().expect("lock").clone();
+            done.sort();
+            done
+        }
+    }
+
+    async fn wait_while(flag: Arc<AtomicBool>) {
+        while flag.load(SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    impl LeaseBroker for SlowBroker {
+        fn mint(&self, _: &LeaseRequest) -> impl Future<Output = Result<Lease, BrokerError>> + Send {
+            let n = self.n.fetch_add(1, SeqCst) + 1;
+            let token = if self.empty_token_on.lock().expect("lock").contains(&n) {
+                String::new()
+            } else {
+                format!("tok-{n}")
+            };
+            let lease = Lease {
+                lease_id: format!("lease-{n}"),
+                token: Zeroizing::new(token),
+                expires_at: self.clock.wall() + self.ttl,
+            };
+            let err = self
+                .mint_err_on
+                .lock()
+                .expect("lock")
+                .iter()
+                .find(|(k, _)| *k == n)
+                .map(|(_, status)| *status);
+            async move {
+                match err {
+                    Some(status) => Err(BrokerError::Status { status }),
+                    None => Ok(lease),
+                }
+            }
+        }
+
+        fn revalidate(&self, _: &str) -> impl Future<Output = Result<Revalidation, BrokerError>> + Send {
+            let answer = self
+                .answers
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .unwrap_or(Revalidation::Active {
+                    expires_at: self.clock.wall() + Duration::from_secs(86_400),
+                });
+            async move { Ok(answer) }
+        }
+
+        fn release(&self, lease_id: &str) -> impl Future<Output = Result<(), BrokerError>> + Send {
+            let id = lease_id.to_string();
+            let hang = Arc::clone(&self.hang_release);
+            let done = Arc::clone(&self.released_done);
+            let ids = Arc::clone(&self.hang_ids);
+            async move {
+                wait_while(hang).await;
+                while ids.lock().expect("lock").contains(&id) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                done.lock().expect("lock").push(id);
+                Ok(())
+            }
+        }
+    }
+
+    fn config(prefixes: &[&str], max_run_secs: Option<u64>) -> CredentialsConfig {
+        CredentialsConfig {
+            broker_url: "https://broker.invalid".into(),
+            ca_path: "/nonexistent".into(),
+            client_cert_path: "/nonexistent".into(),
+            client_key_path: "/nonexistent".into(),
+            run_id: "run-1".into(),
+            profile: None,
+            routes: prefixes
+                .iter()
+                .map(|p| CredentialRoute {
+                    prefix: (*p).into(),
+                    source: "kv".into(),
+                    target: format!("t{p}"),
+                    scope: CredentialScope::default(),
+                })
+                .collect(),
+            max_run_secs,
+        }
+    }
+
+    async fn source(
+        broker: &Arc<SlowBroker>,
+        clock: &Arc<StepClock>,
+        config: &CredentialsConfig,
+    ) -> anyhow::Result<Arc<CredentialSource<Arc<SlowBroker>>>> {
+        let clock: Arc<dyn Clock + Send + Sync> = Arc::clone(clock) as _;
+        Ok(Arc::new(
+            CredentialSource::fetch(Arc::clone(broker), clock, config).await?,
+        ))
+    }
+
+    /// S1: the ceiling starts the release on a slow broker, then a stop arrives.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_the_ceiling_release_should_still_release_every_lease() -> anyhow::Result<()> {
+        let clock = StepClock::new();
+        let broker = SlowBroker::new(&clock, LEASE_TTL);
+        let s = source(&broker, &clock, &config(&["/a", "/b", "/c"], Some(30))).await?;
+        clock.advance(Duration::from_secs(30));
+        broker.hang_release.store(true, SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(run_until(Arc::clone(&s), rx));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = tx.send(());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        broker.hang_release.store(false, SeqCst);
+        let ended = task.await?;
+        s.release_all().await;
+
+        assert_eq!(ended, Ended::RunCeiling, "the ceiling, not a clean stop, ended the run");
+        assert_eq!(
+            broker.done(),
+            vec!["lease-1", "lease-2", "lease-3"],
+            "every lease released"
+        );
+        Ok(())
+    }
+
+    /// S2: the task running `release_all` is aborted mid-release, then released again.
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_release_should_leave_the_rest_for_the_next_release() -> anyhow::Result<()> {
+        let clock = StepClock::new();
+        let broker = SlowBroker::new(&clock, LEASE_TTL);
+        let s = source(&broker, &clock, &config(&["/a", "/b"], None)).await?;
+        broker.hang_release.store(true, SeqCst);
+        let s2 = Arc::clone(&s);
+        let task = tokio::spawn(async move { s2.release_all().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            s.credentials().token("/a"),
+            None,
+            "tokens are unusable once the release starts"
+        );
+        broker.hang_release.store(false, SeqCst);
+        s.release_all().await;
+
+        assert_eq!(broker.done(), vec!["lease-1", "lease-2"]);
+        Ok(())
+    }
+
+    /// S3: a refused lease's `DELETE` is cut off by a stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_a_refusal_release_should_not_lose_the_lease() -> anyhow::Result<()> {
+        let clock = StepClock::new();
+        let broker = SlowBroker::new(&clock, LEASE_TTL);
+        broker
+            .answers
+            .lock()
+            .expect("lock")
+            .push_back(Revalidation::Denied(DenyReason::PolicyDenied));
+        let s = source(&broker, &clock, &config(&["/a"], None)).await?;
+        broker.hang_release.store(true, SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(run_until(Arc::clone(&s), rx));
+        tokio::time::sleep(REFRESH_INTERVAL + Duration::from_secs(1)).await;
+        assert_eq!(s.credentials().token("/a"), None, "refused: unusable at once");
+        let _ = tx.send(());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        broker.hang_release.store(false, SeqCst);
+        task.await?;
+
+        assert_eq!(broker.done(), vec!["lease-1"]);
+        Ok(())
+    }
+
+    /// S4: an expired lease's `DELETE` is cut off by a stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_an_expiry_release_should_not_lose_the_lease() -> anyhow::Result<()> {
+        let clock = StepClock::new();
+        let broker = SlowBroker::new(&clock, LEASE_TTL);
+        let s = source(&broker, &clock, &config(&["/a"], None)).await?;
+        clock.advance(LEASE_TTL + Duration::from_secs(1));
+        broker.hang_release.store(true, SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(run_until(Arc::clone(&s), rx));
+        tokio::time::sleep(REFRESH_INTERVAL + Duration::from_secs(1)).await;
+        let _ = tx.send(());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        broker.hang_release.store(false, SeqCst);
+        task.await?;
+
+        assert_eq!(broker.done(), vec!["lease-1"]);
+        Ok(())
+    }
+
+    /// S5b: a fresh mint returns an unusable lease and its `DELETE` is cut off by a stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_an_unusable_fresh_lease_release_should_not_lose_it() -> anyhow::Result<()> {
+        let clock = StepClock::new();
+        let broker = SlowBroker::new(&clock, LEASE_TTL);
+        broker.empty_token_on.lock().expect("lock").push(2);
+        broker.hang_ids.lock().expect("lock").push("lease-2".into());
+        let s = source(&broker, &clock, &config(&["/a"], None)).await?;
+        clock.advance(LEASE_TTL + Duration::from_secs(1));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(run_until(Arc::clone(&s), rx));
+        tokio::time::sleep(REFRESH_INTERVAL + Duration::from_secs(1)).await;
+        assert_eq!(s.credentials().token("/a"), None, "an unusable lease is never served");
+        let _ = tx.send(());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        broker.hang_ids.lock().expect("lock").clear();
+        task.await?;
+
+        assert_eq!(broker.done(), vec!["lease-1", "lease-2"]);
+        Ok(())
+    }
+
+    /// S6: the broker says the lease ended while the proxy's own deadline is later; the token must
+    /// not be served while its `DELETE` is in flight.
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_the_broker_says_ended_should_not_be_served_during_its_release() -> anyhow::Result<()> {
+        let clock = StepClock::new();
+        let broker = SlowBroker::new(&clock, LEASE_TTL);
+        let s = source(&broker, &clock, &config(&["/a"], None)).await?;
+        broker.answers.lock().expect("lock").push_back(Revalidation::Active {
+            expires_at: clock.wall() - Duration::from_secs(1),
+        });
+        broker.hang_release.store(true, SeqCst);
+        let s2 = Arc::clone(&s);
+        let task = tokio::spawn(async move { s2.refresh().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let served = s.credentials().token("/a").map(|t| t.as_str().to_owned());
+        broker.hang_release.store(false, SeqCst);
+        task.await?;
+
+        assert_eq!(served, None, "token of a lease the broker says ended is still injected");
+        assert_eq!(broker.done(), vec!["lease-1"]);
+        Ok(())
+    }
+
+    /// S7: a `max_run_secs` past any sane bound is a config error, never a panic.
+    #[rstest::rstest]
+    #[case::u64_max(u64::MAX)]
+    #[case::i64_max(i64::MAX as u64)]
+    #[case::two_pow_40(1_u64 << 40)]
+    #[tokio::test]
+    async fn a_huge_max_run_secs_should_be_a_config_error(#[case] secs: u64) -> anyhow::Result<()> {
+        let clock = StepClock::new();
+        let broker = SlowBroker::new(&clock, LEASE_TTL);
+        let cfg = config(&["/a"], Some(secs));
+        let joined = tokio::spawn(async move {
+            let clock: Arc<dyn Clock + Send + Sync> = Arc::new(SystemClock::new());
+            CredentialSource::fetch(broker, clock, &cfg).await.map(|_| ())
+        })
+        .await;
+
+        match joined {
+            Ok(Err(CredentialError::Config(msg))) => assert!(msg.contains("max_run_secs"), "{msg}"),
+            Ok(other) => panic!("expected a config error, got {other:?}"),
+            Err(e) => panic!("fetch panicked: {e}"),
+        }
+        Ok(())
+    }
+
+    /// S8: a refused superseding mint's `DELETE` of the old lease is cut off by a stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_a_refused_supersede_release_should_not_lose_the_lease() -> anyhow::Result<()> {
+        let clock = StepClock::new();
+        let broker = SlowBroker::new(&clock, Duration::from_secs(500));
+        broker.mint_err_on.lock().expect("lock").push((2, 403));
+        broker.hang_ids.lock().expect("lock").push("lease-1".into());
+        let s = source(&broker, &clock, &config(&["/a"], None)).await?;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(run_until(Arc::clone(&s), rx));
+        tokio::time::sleep(REFRESH_INTERVAL + Duration::from_secs(1)).await;
+        let _ = tx.send(());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        broker.hang_ids.lock().expect("lock").clear();
+        task.await?;
+
+        assert_eq!(broker.done(), vec!["lease-1"]);
+        Ok(())
+    }
+}
