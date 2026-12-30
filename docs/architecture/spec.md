@@ -311,7 +311,8 @@ sequenceDiagram
     once and its routes answer `503`. A `404` or `410` drops it and re-mints on the same tick. A broker error keeps the
     credential only until its own expiry. A lease with under 600 s left is replaced by a mint with `supersedes`, and the
     broker releases the old one. Leases are requested for 3600 s and an answered expiry is capped to that. The proxy
-    releases every lease (`DELETE`) on exit and exits when its parent dies. `max_run_secs` is never set by sandyd:
+    releases every lease (`DELETE`) on exit, best effort: if the broker rejects or does not answer the `DELETE`, the
+    proxy logs the error (no lease id) and drops the lease entry anyway. It exits when its parent dies. `max_run_secs` is never set by sandyd:
     an attached run has no deadline, so the lease is bounded by the parent exit and the backend stop.
   - **No lease id in logs.** Log lines carry the route prefix and source, never a lease id, token, key or certificate.
   - **Write access** is derived from the lease scope, `scope.permissions.contents == "write"`, not from a separate
@@ -386,10 +387,11 @@ sequenceDiagram
   URI, a non-loopback `Host` or a path trick (backslash, empty or dot segments, an encoded `.`, `/`, `\`, `%` or control byte) is `400`. The upstreams are pinned
   (`github.com`, `api.github.com`); a redirect answers `502` and is never followed; the guest's `Authorization`,
   `Proxy-Authorization`, `Cookie` and `Host` are stripped. Lease lifecycle: section 4.
-- **Egress policy for a `delivery = proxy` run.** A profile's `egress_preset` (registry file `SANDY_EGRESS_PRESETS`)
-  supplies the allow-list; a Submit may only narrow it, and a rule outside the preset is refused. When neither a preset
-  nor the Submit supplies an allow-list the run gets deny-all egress, so the proxy that holds the lease always runs.
-  A run without `delivery = proxy` keeps the free-form `--allow`.
+- **Egress policy for a profile run.** A profile's `egress_preset` (registry file `SANDY_EGRESS_PRESETS`) supplies the
+  allow-list; a Submit may only narrow it, and a rule outside the preset is refused. This holds for any profile that
+  names a preset, staged or `delivery = proxy`. For a `delivery = proxy` run, when neither a preset nor the Submit
+  supplies an allow-list the run gets deny-all egress, so the proxy that holds the lease always runs. A job with no
+  profile, or a profile with no `egress_preset`, keeps the free-form `--allow`.
 - **Teardown order.** The backend stops the hypervisor first, then the proxy. A credentialed proxy gets SIGTERM and a
   bounded grace (two broker calls per lease plus a margin; 30 s for the one forge lease) to `DELETE` its leases, then
   SIGKILL. A proxy with no credentials is killed at once.
