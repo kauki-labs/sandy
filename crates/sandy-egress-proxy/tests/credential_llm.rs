@@ -74,8 +74,8 @@ impl LeaseBroker for Broker {
         async move { answer }
     }
 
-    fn release(&self, _: &str) -> impl Future<Output = Result<(), BrokerError>> + Send {
-        async { Ok(()) }
+    async fn release(&self, _: &str) -> Result<(), BrokerError> {
+        Ok(())
     }
 }
 

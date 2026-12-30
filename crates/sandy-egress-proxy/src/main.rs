@@ -436,7 +436,7 @@ async fn serve(
         signal(SignalKind::interrupt())?,
         signal(SignalKind::hangup())?,
     );
-    let mut refresh = tokio::spawn(credential::run_refresh(source));
+    let mut refresh = tokio::spawn(credential::run_refresh(Arc::clone(&source)));
 
     ready().map_err(|e| format!("writing READY: {e}"))?;
 
@@ -449,6 +449,9 @@ async fn serve(
         }),
         served = serve_listeners(bound_connect, bound_llm, policy, llm_proxy) => served,
     };
+    // Released before the timer task is cancelled: `release_all` waits out a refresh in flight,
+    // so a superseding lease it is minting is released rather than dropped unseen.
+    source.release_all().await;
     refresh.abort();
     outcome
 }

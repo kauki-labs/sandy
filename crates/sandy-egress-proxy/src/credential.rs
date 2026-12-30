@@ -288,10 +288,80 @@ impl std::fmt::Debug for CredentialSet {
 
 impl CredentialSet {
     /// The token for `prefix`, or `None` when it was dropped, refused or has expired.
+    ///
+    /// Checks the deadline itself, so an expired credential is never served even when no refresh
+    /// runs. A poisoned lock also answers `None`: fail closed.
     pub fn token(&self, prefix: &str) -> Option<Arc<Zeroizing<String>>> {
-        let _ = prefix;
-        None
+        let now = self.clock.mono();
+        let held = self.held.read().ok()?;
+        held.get(normalize_prefix(prefix))
+            .filter(|h| now < h.deadline)
+            .map(|h| Arc::clone(&h.token))
     }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Held>> {
+        // Writers only remove or replace whole entries, so a poisoned map is still consistent.
+        self.held.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn snapshot(&self) -> Vec<(String, String, Duration)> {
+        self.held
+            .read()
+            .map(|held| {
+                held.iter()
+                    .map(|(prefix, h)| (prefix.clone(), h.lease_id.clone(), h.deadline))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Remove `prefix` if it still holds `lease_id` (a superseding mint may have replaced it).
+    fn drop_lease(&self, prefix: &str, lease_id: &str) {
+        let mut held = self.write();
+        if held.get(prefix).is_some_and(|h| h.lease_id == lease_id) {
+            held.remove(prefix);
+        }
+    }
+
+    /// Lower the deadline of `prefix`'s `lease_id`; never raises it.
+    fn shorten(&self, prefix: &str, lease_id: &str, deadline: Duration) {
+        if let Some(h) = self.write().get_mut(prefix).filter(|h| h.lease_id == lease_id) {
+            h.deadline = h.deadline.min(deadline);
+        }
+    }
+
+    /// The monotonic deadline of a lease the broker says ends at `expires_at`, capped at
+    /// [`LEASE_TTL`]; `None` when it has already ended.
+    fn deadline_for(&self, expires_at: SystemTime) -> Option<Duration> {
+        let remaining = expires_at.duration_since(self.clock.wall()).ok()?.min(LEASE_TTL);
+        (!remaining.is_zero()).then(|| self.clock.mono() + remaining)
+    }
+
+    /// Check a freshly minted lease and turn it into a held entry.
+    fn hold(&self, lease: Lease) -> Result<Held, (String, &'static str)> {
+        // The token goes into a header value as is (and after `Bearer `): visible ASCII only.
+        if lease.token.is_empty() || !lease.token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err((lease.lease_id, "token is empty or not a header-safe value"));
+        }
+        let Some(deadline) = self.deadline_for(lease.expires_at) else {
+            return Err((lease.lease_id, "lease has already expired"));
+        };
+        Ok(Held {
+            lease_id: lease.lease_id,
+            token: Arc::new(lease.token),
+            deadline,
+        })
+    }
+}
+
+/// A broker answer to a mint that means "no": the credential must go, not wait for its expiry.
+fn is_refusal(err: &BrokerError) -> bool {
+    matches!(
+        err,
+        BrokerError::Status {
+            status: 403 | 404 | 410
+        }
+    )
 }
 
 /// Fetches, holds, refreshes and releases one lease per credentialed route. `Debug` prints the
@@ -332,7 +402,7 @@ where
         config: &CredentialsConfig,
     ) -> Result<Self, CredentialError> {
         config.validate()?;
-        Ok(Self {
+        let source = Self {
             broker,
             set: Arc::new(CredentialSet {
                 held: RwLock::new(HashMap::new()),
@@ -342,7 +412,54 @@ where
             run_id: config.run_id.clone(),
             profile: config.profile.clone(),
             gate: tokio::sync::Mutex::new(false),
-        })
+        };
+        for route in &source.routes {
+            let failure = match source.broker.mint(&source.request(route, None)).await {
+                Ok(lease) => match source.set.hold(lease) {
+                    Ok(held) => {
+                        source
+                            .set
+                            .write()
+                            .insert(normalize_prefix(&route.prefix).to_string(), held);
+                        tracing::info!(prefix = %route.prefix, source = %route.source, "credential lease minted");
+                        continue;
+                    }
+                    Err((lease_id, reason)) => {
+                        source.release_one(&route.prefix, &lease_id).await;
+                        CredentialError::UnusableLease {
+                            prefix: route.prefix.clone(),
+                            reason,
+                        }
+                    }
+                },
+                Err(err) => CredentialError::Mint {
+                    prefix: route.prefix.clone(),
+                    source: err,
+                },
+            };
+            source.release_all().await;
+            return Err(failure);
+        }
+        Ok(source)
+    }
+
+    fn request(&self, route: &CredentialRoute, supersedes: Option<String>) -> LeaseRequest {
+        LeaseRequest {
+            target: route.target.clone(),
+            ttl_secs: Some(LEASE_TTL.as_secs()),
+            repositories: route.scope.repositories.clone(),
+            permissions: route.scope.permissions.clone(),
+            run_id: Some(self.run_id.clone()),
+            profile: self.profile.clone(),
+            supersedes,
+        }
+    }
+
+    async fn release_one(&self, prefix: &str, lease_id: &str) {
+        match self.broker.release(lease_id).await {
+            Ok(()) => tracing::info!(prefix, lease_id, "credential lease released"),
+            Err(err) => tracing::warn!(prefix, lease_id, error = %err, "credential lease release failed"),
+        }
     }
 
     /// The credentials the request path reads.
@@ -352,11 +469,106 @@ where
 
     /// One refresh step: revalidate each held lease, drop refused and expired ones, and replace a
     /// lease with under [`REMINT_BELOW`] left.
-    pub async fn refresh(&self) {}
+    pub async fn refresh(&self) {
+        let released = self.gate.lock().await;
+        if *released {
+            return;
+        }
+        for (prefix, lease_id, deadline) in self.set.snapshot() {
+            if self.set.clock.mono() >= deadline {
+                self.set.drop_lease(&prefix, &lease_id);
+                tracing::warn!(prefix, lease_id, "credential expired; dropped");
+                continue;
+            }
+            match self.broker.revalidate(&lease_id).await {
+                Ok(Revalidation::Active { expires_at }) => match self.set.deadline_for(expires_at) {
+                    Some(broker_deadline) => self.set.shorten(&prefix, &lease_id, broker_deadline),
+                    None => {
+                        self.set.drop_lease(&prefix, &lease_id);
+                        tracing::warn!(prefix, lease_id, "broker reports the lease ended; credential dropped");
+                        continue;
+                    }
+                },
+                Ok(refusal) => {
+                    self.set.drop_lease(&prefix, &lease_id);
+                    tracing::warn!(prefix, lease_id, answer = ?refusal, "broker refused the lease; credential dropped");
+                    continue;
+                }
+                // INV-4: kept, but only until its own deadline, which nothing here raises.
+                Err(err) => {
+                    tracing::warn!(prefix, lease_id, error = %err, "revalidation failed; credential kept until expiry");
+                }
+            }
+            self.remint_if_due(&prefix, &lease_id).await;
+        }
+    }
+
+    /// Mint a superseding lease for `prefix` when its lease has under [`REMINT_BELOW`] left.
+    async fn remint_if_due(&self, prefix: &str, lease_id: &str) {
+        let now = self.set.clock.mono();
+        let due = self
+            .set
+            .snapshot()
+            .into_iter()
+            .any(|(p, id, deadline)| p == prefix && id == lease_id && deadline.saturating_sub(now) < REMINT_BELOW);
+        let Some(route) = self.routes.iter().find(|r| normalize_prefix(&r.prefix) == prefix) else {
+            return;
+        };
+        if !due {
+            return;
+        }
+        match self.broker.mint(&self.request(route, Some(lease_id.to_string()))).await {
+            Ok(lease) => match self.set.hold(lease) {
+                Ok(held) => {
+                    // The broker released the superseded lease; it is not released again here.
+                    let orphan = {
+                        let mut map = self.set.write();
+                        if map.get(prefix).is_some_and(|h| h.lease_id == lease_id) {
+                            tracing::info!(prefix, old = lease_id, new = %held.lease_id, "credential lease superseded");
+                            map.insert(prefix.to_string(), held);
+                            None
+                        } else {
+                            Some(held.lease_id.clone())
+                        }
+                    };
+                    // Unreachable while the gate serializes refresh, but never hold a lease unseen.
+                    if let Some(new_id) = orphan {
+                        self.release_one(prefix, &new_id).await;
+                    }
+                }
+                Err((new_id, reason)) => {
+                    // The old lease is already released by the broker: nothing usable is left.
+                    self.set.drop_lease(prefix, lease_id);
+                    tracing::warn!(prefix, reason, "superseding lease unusable; credential dropped");
+                    self.release_one(prefix, &new_id).await;
+                }
+            },
+            Err(err) if is_refusal(&err) => {
+                self.set.drop_lease(prefix, lease_id);
+                tracing::warn!(prefix, lease_id, error = %err, "broker refused the superseding mint; credential dropped");
+            }
+            Err(err) => {
+                tracing::warn!(prefix, lease_id, error = %err, "superseding mint failed; credential kept until expiry");
+            }
+        }
+    }
 
     /// Release every held lease with the broker, best effort, and drop the tokens. Later
-    /// refreshes do nothing.
-    pub async fn release_all(&self) {}
+    /// refreshes and releases do nothing.
+    ///
+    /// Waits for a refresh in flight, so a superseding mint it is making is released too.
+    pub async fn release_all(&self) {
+        let mut released = self.gate.lock().await;
+        if *released {
+            return;
+        }
+        *released = true;
+        // Out of the request path first, then released with the broker.
+        let held: Vec<(String, Held)> = self.set.write().drain().collect();
+        for (prefix, h) in held {
+            self.release_one(&prefix, &h.lease_id).await;
+        }
+    }
 }
 
 /// Call [`CredentialSource::refresh`] every [`REFRESH_INTERVAL`], starting one interval from now.
@@ -365,8 +577,13 @@ pub async fn run_refresh<B>(source: Arc<CredentialSource<B>>)
 where
     B: LeaseBroker + Sync,
 {
-    let _ = source;
-    std::future::pending::<()>().await;
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + REFRESH_INTERVAL, REFRESH_INTERVAL);
+    // A refresh slower than the interval is not followed by a burst of catch-up refreshes.
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        source.refresh().await;
+    }
 }
 
 #[cfg(test)]
@@ -761,7 +978,7 @@ mod fake_broker {
         // The next refresh revalidates the new lease, not the superseded one.
         clock.advance(REFRESH_INTERVAL);
         source.refresh().await;
-        assert_eq!(broker.calls().last(), Some(&Call::Revalidate("lease-2".into())));
+        assert_eq!(broker.calls().get(3), Some(&Call::Revalidate("lease-2".into())));
         Ok(())
     }
 
