@@ -312,6 +312,48 @@ async fn the_guest_authorization_header_should_be_replaced_by_the_broker_token()
     Ok(())
 }
 
+#[tokio::test]
+async fn a_stop_during_the_fetch_should_release_and_exit_without_ready() -> Result<()> {
+    let pki = Pki::new()?;
+    let files = common::write_files(&pki, &pki.client)?;
+    let mints = Arc::new(AtomicUsize::new(0));
+    let broker = FakeBroker::start(&pki, move |req: &Recorded| match req.method.as_str() {
+        "POST" => {
+            // Slow mint: the stop lands while the proxy waits for it.
+            std::thread::sleep(Duration::from_millis(1500));
+            let n = mints.fetch_add(1, Ordering::SeqCst) + 1;
+            Reply::json(
+                201,
+                serde_json::json!({"lease_id": format!("lease-{n}"), "token": format!("{TOKEN}-{n}"), "expires_at": epoch_in(3600)}),
+            )
+        }
+        "DELETE" => Reply::empty(204),
+        _ => Reply::empty(500),
+    })?;
+    let mut proxy = spawn(
+        &policy(&broker.url(), &files, "http://127.0.0.1:9", &["/anthropic"]),
+        &[],
+        files.dir.path(),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while broker.accepts.load(Ordering::SeqCst) == 0 {
+        anyhow::ensure!(Instant::now() < deadline, "proxy never reached the broker");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    signal(&proxy.child, Signal::TERM)?;
+    assert_eq!(first_line(&mut proxy.child)?, "", "no READY after a stop");
+    assert!(wait_exit(&mut proxy.child, Duration::from_secs(20))?.success());
+    let released: Vec<String> = broker
+        .recorded()
+        .into_iter()
+        .filter(|r| r.method == "DELETE")
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(released, vec!["/v1/leases/lease-1"]);
+    Ok(())
+}
+
 #[rstest]
 #[case::term(Signal::TERM)]
 #[case::int(Signal::INT)]
@@ -418,6 +460,24 @@ async fn no_token_or_key_bytes_should_reach_env_argv_logs_or_the_run_directory()
 
     let surface = process_surface(&proxy.child)?;
     assert!(!leaks(&surface, &needles), "secret in argv or environment");
+
+    // Positive control for the argv/environment surface: the same binary, waiting on stdin, with
+    // the token planted in its environment, must be found.
+    let mut control = Command::new(env!("CARGO_BIN_EXE_sandy-egress-proxy"));
+    control.env_clear().env("PLANTED", format!("{TOKEN}-1"));
+    let mut control = control
+        .args(["--llm-unix", "/nonexistent/control.sock"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let control_surface = process_surface(&control);
+    let _ = control.kill();
+    let _ = control.wait();
+    assert!(
+        leaks(&control_surface?, &needles),
+        "scanner must find a token planted in the environment"
+    );
 
     let run_files = tree_bytes(proxy.run_dir.path())?;
 

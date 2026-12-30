@@ -13,6 +13,7 @@ use std::{
     sync::Arc,
 };
 
+use futures_util::FutureExt;
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use sandy_api::egress::AllowList;
@@ -163,24 +164,47 @@ struct ParsedPolicy {
 fn parse_policy_json(json: &str) -> Result<ParsedPolicy, String> {
     let mut value: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("policy is not valid JSON: {e}"))?;
-    // Parsed on its own and strictly: the untagged envelope below would read a malformed
-    // `credentials` object as `Empty {}` and start with no credentials at all.
-    let credentials = match value.as_object_mut().and_then(|o| o.remove("credentials")) {
+    // `credentials` and `llm_routes` are parsed on their own and strictly: the untagged envelope
+    // below reads any object it cannot match as `Empty {}`, which would start the proxy with no
+    // credentials, no routes and no allow-list instead of refusing the envelope. serde's message
+    // can quote a value, so only the field name is reported.
+    let object = value.as_object_mut();
+    let (raw_credentials, raw_routes) = match object {
+        Some(o) => (o.remove("credentials"), o.remove("llm_routes")),
+        None => (None, None),
+    };
+    let credentials = match raw_credentials {
         Some(raw) => {
-            let config: CredentialsConfig =
-                serde_json::from_value(raw).map_err(|e| format!("policy credentials: {e}"))?;
+            let config: CredentialsConfig = serde_json::from_value(raw)
+                .map_err(|_| "policy credentials: not a valid credentials envelope".to_string())?;
             config.validate().map_err(|e| format!("policy credentials: {e}"))?;
             Some(config)
         }
         None => None,
     };
+    let strict_routes: Option<Vec<LlmRoute>> = match raw_routes {
+        Some(raw) => {
+            let routes = serde_json::from_value(raw).map_err(|_| {
+                "policy llm_routes: each route needs prefix, upstream, auth_header and exactly one of secret_file and \
+                 source"
+                    .to_string()
+            })?;
+            // Put an empty list back so the envelope variant chosen below is the same as before.
+            if let Some(o) = value.as_object_mut() {
+                o.insert("llm_routes".into(), serde_json::Value::Array(Vec::new()));
+            }
+            Some(routes)
+        }
+        None => None,
+    };
     let input: RawPolicyInput = serde_json::from_value(value).map_err(|e| format!("policy is not valid JSON: {e}"))?;
-    let (allow_list, llm_routes) = match input {
+    let (allow_list, enum_routes) = match input {
         RawPolicyInput::EnvelopeWithLlm { allow, llm_routes } => (allow.unwrap_or_default(), llm_routes),
         RawPolicyInput::EnvelopeWithAllow { allow, llm_routes } => (allow, llm_routes),
         RawPolicyInput::Bare(allow) => (allow, Vec::new()),
         RawPolicyInput::Empty {} => (AllowList::default(), Vec::new()),
     };
+    let llm_routes = strict_routes.unwrap_or(enum_routes);
     check_credential_pairing(&llm_routes, credentials.as_ref())?;
     let policy = Policy::from_allow_list(&allow_list).map_err(|e| e.to_string())?;
     Ok(ParsedPolicy {
@@ -393,6 +417,20 @@ async fn serve_listeners(
     Ok(())
 }
 
+/// The pending stop: [`stop_signal`] over handlers installed before the fetch.
+type StopSignal = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Install the stop handlers. Done before the fetch, so a stop during it does not kill the proxy
+/// with leases minted and unreleased.
+fn install_stop_signal() -> Result<StopSignal, String> {
+    let signal = |kind| tokio::signal::unix::signal(kind).map_err(|e| format!("installing signal handler: {e}"));
+    Ok(Box::pin(stop_signal(
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::interrupt())?,
+        signal(SignalKind::hangup())?,
+    )))
+}
+
 /// Resolves on the first SIGTERM, SIGINT or SIGHUP: the backend's stop at run end or after a
 /// failed hypervisor launch.
 async fn stop_signal(
@@ -411,7 +449,7 @@ async fn serve(
     config: CliConfig,
     policy: Policy,
     llm_proxy: Option<Arc<LlmProxy>>,
-    credentials: Option<Arc<CredentialSource<BrokerClient>>>,
+    credentials: Option<(Arc<CredentialSource<BrokerClient>>, StopSignal)>,
 ) -> Result<(), String> {
     let bound_connect = match &config.connect_listen {
         Some(listen) => Some(BoundListener::bind(listen)?),
@@ -423,25 +461,22 @@ async fn serve(
         None => None,
     };
 
-    let Some(source) = credentials else {
+    let Some((source, mut stop)) = credentials else {
         // Both listeners (if configured) are bound; write READY
         ready().map_err(|e| format!("writing READY: {e}"))?;
         return serve_listeners(bound_connect, bound_llm, policy, llm_proxy).await;
     };
 
-    // Handlers go in before READY, so a stop sent right after it still releases the leases.
-    let signal = |kind| tokio::signal::unix::signal(kind).map_err(|e| format!("installing signal handler: {e}"));
-    let stop = stop_signal(
-        signal(SignalKind::terminate())?,
-        signal(SignalKind::interrupt())?,
-        signal(SignalKind::hangup())?,
-    );
+    // A stop that arrived during the fetch: release and exit without READY.
+    if (&mut stop).now_or_never().is_some() {
+        return Ok(());
+    }
     let mut refresh = tokio::spawn(credential::run_refresh(Arc::clone(&source)));
 
     ready().map_err(|e| format!("writing READY: {e}"))?;
 
     let outcome = tokio::select! {
-        () = stop => Ok(()),
+        () = &mut stop => Ok(()),
         // Revocation can no longer be seen once the timer stops: fail closed.
         joined = &mut refresh => Err(match joined {
             Ok(()) => "credential refresh stopped".to_string(),
@@ -467,15 +502,17 @@ async fn run() -> Result<(), String> {
     } = read_policy()?;
 
     // Fetched before any listener binds and before READY: a failure exits with no READY (INV-4).
-    let source = match &credentials {
+    // Only a credentialed proxy handles stop signals; others keep the default action (INV-7).
+    let (source, stop) = match &credentials {
         Some(envelope) => {
+            let stop = install_stop_signal()?;
             let client = BrokerClient::new(&envelope.client_config()).map_err(|e| format!("broker client: {e}"))?;
             let source = CredentialSource::fetch(client, Arc::new(SystemClock::new()), envelope)
                 .await
                 .map_err(|e| format!("fetching credentials: {e}"))?;
-            Some(Arc::new(source))
+            (Some(Arc::new(source)), Some(stop))
         }
-        None => None,
+        None => (None, None),
     };
 
     let served = async {
@@ -490,7 +527,8 @@ async fn run() -> Result<(), String> {
         } else {
             None
         };
-        serve(config, policy, llm_proxy, source.clone()).await
+        let credentialed = source.clone().zip(stop);
+        serve(config, policy, llm_proxy, credentialed).await
     }
     .await;
 
@@ -627,6 +665,16 @@ mod tests {
         r#"{{"llm_routes": [{SOURCE_ROUTE}], "credentials": {}}}"#,
         credentials_json("[]")
     ))]
+    #[case::route_with_both(
+        r#"{"allow": {"rules": []}, "llm_routes": [{"prefix": "/a", "upstream": "https://a", "auth_header": "x-api-key", "secret_file": "/k", "source": "broker"}]}"#.to_string()
+    )]
+    #[case::route_with_neither(
+        r#"{"llm_routes": [{"prefix": "/a", "upstream": "https://a", "auth_header": "x-api-key"}]}"#.to_string()
+    )]
+    #[case::route_with_unknown_source(
+        r#"{"allow": {"rules": [{"host": "example.com", "port": 443}]}, "llm_routes": [{"prefix": "/a", "upstream": "https://a", "auth_header": "x-api-key", "source": "vault"}]}"#.to_string()
+    )]
+    #[case::llm_routes_not_a_list(r#"{"llm_routes": {"prefix": "/a"}}"#.to_string())]
     fn refuses_a_malformed_or_unpaired_credentials_envelope(#[case] json: String) {
         assert!(parse_policy_json(&json).is_err(), "{json}");
     }

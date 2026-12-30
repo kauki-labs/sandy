@@ -236,9 +236,11 @@ async fn a_broker_error_should_keep_serving_until_expiry_then_answer_503() -> Re
 #[tokio::test]
 async fn a_released_credential_should_answer_503() -> Result<()> {
     let h = harness(Duration::from_secs(3600)).await?;
+    let resp = request(&h.sock).await?;
+    assert!(resp.contains("key:tok-live"), "served before release: {resp}");
     h.source.release_all().await;
     let resp = request(&h.sock).await?;
     assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
-    assert_eq!(h.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(h.hits.load(Ordering::SeqCst), 1, "never forwarded after release");
     Ok(())
 }

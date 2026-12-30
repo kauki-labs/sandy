@@ -16,8 +16,9 @@
 //! request lets go of it.
 //!
 //! Clock (INV-4): a broker expiry is wall-clock time. It is turned into a remaining duration once,
-//! when the lease arrives, capped at the requested [`LEASE_TTL`], and from then on measured on the
-//! monotonic clock, so a wall-clock step cannot extend a credential. The request path
+//! when the lease arrives, capped at the requested [`LEASE_TTL`], and from then on bounded on both
+//! the monotonic and the wall clock, whichever ends first: a wall-clock step back cannot extend a
+//! credential, and neither can a host suspend (which stops the monotonic clock). The request path
 //! ([`CredentialSet::token`]) checks the deadline itself: a stopped timer cannot leave an expired
 //! credential live.
 
@@ -39,7 +40,7 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 /// A lease with less than this left is replaced by a superseding mint.
 ///
-/// Two refresh intervals, so one failed refresh still leaves time for the next (REQ-5, OI-6).
+/// Two refresh intervals, so a lease is re-minted at least one interval before it ends (REQ-5, OI-6).
 pub const REMINT_BELOW: Duration = Duration::from_secs(600);
 
 /// Lifetime requested for every lease, and the cap on any expiry the broker answers.
@@ -263,8 +264,33 @@ impl Clock for SystemClock {
 struct Held {
     lease_id: String,
     token: Arc<Zeroizing<String>>,
-    /// Monotonic deadline (see [`Clock::mono`]).
-    deadline: Duration,
+    deadline: Deadline,
+}
+
+/// When a held lease ends, on both clocks; it ends at whichever comes first.
+///
+/// The monotonic bound keeps a wall-clock step back from extending a credential; the wall bound
+/// keeps a host suspend (during which the monotonic clock stops on Linux and macOS) from doing so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Deadline {
+    mono: Duration,
+    wall: SystemTime,
+}
+
+impl Deadline {
+    /// Time left, zero once either bound has passed.
+    fn remaining(&self, clock: &dyn Clock) -> Duration {
+        let mono = self.mono.saturating_sub(clock.mono());
+        let wall = self.wall.duration_since(clock.wall()).unwrap_or(Duration::ZERO);
+        mono.min(wall)
+    }
+
+    fn min(self, other: Self) -> Self {
+        Self {
+            mono: self.mono.min(other.mono),
+            wall: self.wall.min(other.wall),
+        }
+    }
 }
 
 /// The live credentials, shared with the request path. `Debug` prints prefixes only.
@@ -292,10 +318,9 @@ impl CredentialSet {
     /// Checks the deadline itself, so an expired credential is never served even when no refresh
     /// runs. A poisoned lock also answers `None`: fail closed.
     pub fn token(&self, prefix: &str) -> Option<Arc<Zeroizing<String>>> {
-        let now = self.clock.mono();
         let held = self.held.read().ok()?;
         held.get(normalize_prefix(prefix))
-            .filter(|h| now < h.deadline)
+            .filter(|h| !h.deadline.remaining(self.clock.as_ref()).is_zero())
             .map(|h| Arc::clone(&h.token))
     }
 
@@ -304,7 +329,7 @@ impl CredentialSet {
         self.held.write().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn snapshot(&self) -> Vec<(String, String, Duration)> {
+    fn snapshot(&self) -> Vec<(String, String, Deadline)> {
         self.held
             .read()
             .map(|held| {
@@ -324,21 +349,30 @@ impl CredentialSet {
     }
 
     /// Lower the deadline of `prefix`'s `lease_id`; never raises it.
-    fn shorten(&self, prefix: &str, lease_id: &str, deadline: Duration) {
+    fn shorten(&self, prefix: &str, lease_id: &str, deadline: Deadline) {
         if let Some(h) = self.write().get_mut(prefix).filter(|h| h.lease_id == lease_id) {
             h.deadline = h.deadline.min(deadline);
         }
     }
 
-    /// The monotonic deadline of a lease the broker says ends at `expires_at`, capped at
-    /// [`LEASE_TTL`]; `None` when it has already ended.
-    fn deadline_for(&self, expires_at: SystemTime) -> Option<Duration> {
-        let remaining = expires_at.duration_since(self.clock.wall()).ok()?.min(LEASE_TTL);
-        (!remaining.is_zero()).then(|| self.clock.mono() + remaining)
+    /// The deadline of a lease the broker says ends at `expires_at`, capped at [`LEASE_TTL`];
+    /// `None` when it has already ended.
+    fn deadline_for(&self, expires_at: SystemTime) -> Option<Deadline> {
+        let wall_now = self.clock.wall();
+        let remaining = expires_at.duration_since(wall_now).ok()?.min(LEASE_TTL);
+        (!remaining.is_zero()).then(|| Deadline {
+            mono: self.clock.mono() + remaining,
+            wall: wall_now + remaining,
+        })
     }
 
     /// Check a freshly minted lease and turn it into a held entry.
     fn hold(&self, lease: Lease) -> Result<Held, (String, &'static str)> {
+        // Every later revalidate and release takes this id; one the client refuses would leave the
+        // credential unrevocable until its expiry.
+        if !usable_lease_id(&lease.lease_id) {
+            return Err((lease.lease_id, "lease id cannot be revalidated or released"));
+        }
         // The token goes into a header value as is (and after `Bearer `): visible ASCII only.
         if lease.token.is_empty() || !lease.token.bytes().all(|b| b.is_ascii_graphic()) {
             return Err((lease.lease_id, "token is empty or not a header-safe value"));
@@ -352,6 +386,11 @@ impl CredentialSet {
             deadline,
         })
     }
+}
+
+/// Whether the broker client accepts `id` as a lease path segment (its `lease_url` rules).
+fn usable_lease_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && !id.chars().any(|c| c.is_ascii_control())
 }
 
 /// A broker answer to a mint that means "no": the credential must go, not wait for its expiry.
@@ -475,7 +514,7 @@ where
             return;
         }
         for (prefix, lease_id, deadline) in self.set.snapshot() {
-            if self.set.clock.mono() >= deadline {
+            if deadline.remaining(self.set.clock.as_ref()).is_zero() {
                 self.set.drop_lease(&prefix, &lease_id);
                 tracing::warn!(prefix, lease_id, "credential expired; dropped");
                 continue;
@@ -492,6 +531,8 @@ where
                 Ok(refusal) => {
                     self.set.drop_lease(&prefix, &lease_id);
                     tracing::warn!(prefix, lease_id, answer = ?refusal, "broker refused the lease; credential dropped");
+                    // Best effort, so the broker can revoke the upstream token now, not at its expiry.
+                    self.release_one(&prefix, &lease_id).await;
                     continue;
                 }
                 // INV-4: kept, but only until its own deadline, which nothing here raises.
@@ -505,12 +546,12 @@ where
 
     /// Mint a superseding lease for `prefix` when its lease has under [`REMINT_BELOW`] left.
     async fn remint_if_due(&self, prefix: &str, lease_id: &str) {
-        let now = self.set.clock.mono();
+        let clock = self.set.clock.as_ref();
         let due = self
             .set
             .snapshot()
             .into_iter()
-            .any(|(p, id, deadline)| p == prefix && id == lease_id && deadline.saturating_sub(now) < REMINT_BELOW);
+            .any(|(p, id, deadline)| p == prefix && id == lease_id && deadline.remaining(clock) < REMINT_BELOW);
         let Some(route) = self.routes.iter().find(|r| normalize_prefix(&r.prefix) == prefix) else {
             return;
         };
@@ -543,7 +584,9 @@ where
                     self.release_one(prefix, &new_id).await;
                 }
             },
-            Err(err) if is_refusal(&err) => {
+            // A refusal, or a 201 the client could not read (the broker committed the mint and so
+            // released the old lease): the held token is no longer good.
+            Err(err) if is_refusal(&err) || matches!(err, BrokerError::Malformed(_)) => {
                 self.set.drop_lease(prefix, lease_id);
                 tracing::warn!(prefix, lease_id, error = %err, "broker refused the superseding mint; credential dropped");
             }
@@ -619,6 +662,12 @@ mod fake_broker {
             let mut now = self.now.lock().expect("clock lock");
             now.0 += by;
             now.1 += by;
+        }
+
+        /// Step the wall clock only forward, as a host suspend looks to the monotonic clock.
+        fn step_wall_forward(&self, by: Duration) {
+            let mut now = self.now.lock().expect("clock lock");
+            now.0 += by;
         }
 
         /// Step the wall clock only, as an NTP correction would.
@@ -906,6 +955,34 @@ mod fake_broker {
     }
 
     #[rstest]
+    #[case::empty("")]
+    #[case::dot_dot("..")]
+    #[case::control("lease\n1")]
+    #[tokio::test]
+    async fn fetch_should_refuse_a_lease_id_the_client_cannot_revalidate(
+        #[case] id: &'static str,
+    ) -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let c = Arc::clone(&clock);
+        let broker = FakeBroker::with_mint(
+            &clock,
+            Box::new(move |_, _| {
+                Ok(Lease {
+                    lease_id: id.into(),
+                    token: Zeroizing::new("tok-1".into()),
+                    expires_at: c.at(LEASE_TTL),
+                })
+            }),
+        );
+        let result = fetched(&broker, &clock, &one_route()).await;
+        assert!(
+            matches!(result, Err(CredentialError::UnusableLease { .. })),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
+    #[rstest]
     #[case::no_routes(config(vec![]))]
     #[case::relative_prefix(config(vec![route("anthropic", "a")]))]
     #[case::duplicate_prefix(config(vec![route("/a", "x"), route("/a/", "y")]))]
@@ -1000,6 +1077,7 @@ mod fake_broker {
         source.refresh().await;
 
         assert_eq!(token(&source, "/anthropic"), None);
+        assert_eq!(broker.releases(), vec!["lease-1".to_string()], "released best effort");
         // A dropped route is not revalidated or re-minted again.
         clock.advance(REFRESH_INTERVAL);
         source.refresh().await;
@@ -1042,7 +1120,13 @@ mod fake_broker {
         let broker = FakeBroker::minting(&clock, Duration::from_secs(900));
         let source = fetched(&broker, &clock, &one_route()).await?;
 
-        clock.advance(Duration::from_secs(900));
+        clock.advance(Duration::from_secs(899));
+        assert_eq!(
+            token(&source, "/anthropic").as_deref(),
+            Some("tok-1"),
+            "1 s before expiry"
+        );
+        clock.advance(Duration::from_secs(1));
         assert_eq!(token(&source, "/anthropic"), None);
         Ok(())
     }
@@ -1057,9 +1141,16 @@ mod fake_broker {
         broker.answer(Ok(Revalidation::Active {
             expires_at: clock.at(Duration::from_secs(86_400)),
         }));
-        // Minting is refused from here on, so only the first expiry can end the credential.
+        // 900 s left after the refresh: no re-mint, so only the first expiry can end it.
         source.refresh().await;
-        clock.advance(Duration::from_secs(900));
+        assert_eq!(broker.mints(), 1);
+        clock.advance(Duration::from_secs(899));
+        assert_eq!(
+            token(&source, "/anthropic").as_deref(),
+            Some("tok-1"),
+            "1 s before expiry"
+        );
+        clock.advance(Duration::from_secs(1));
         assert_eq!(token(&source, "/anthropic"), None);
         Ok(())
     }
@@ -1071,7 +1162,31 @@ mod fake_broker {
         let source = fetched(&broker, &clock, &one_route()).await?;
 
         clock.step_wall_back(Duration::from_secs(3600));
-        clock.advance(Duration::from_secs(900));
+        clock.advance(Duration::from_secs(899));
+        assert_eq!(
+            token(&source, "/anthropic").as_deref(),
+            Some("tok-1"),
+            "1 s before expiry"
+        );
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(token(&source, "/anthropic"), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_host_suspend_should_not_extend_a_credential() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = FakeBroker::minting(&clock, Duration::from_secs(900));
+        let source = fetched(&broker, &clock, &one_route()).await?;
+
+        // Suspended: wall time moves on, the monotonic clock does not.
+        clock.step_wall_forward(Duration::from_secs(899));
+        assert_eq!(
+            token(&source, "/anthropic").as_deref(),
+            Some("tok-1"),
+            "1 s before expiry"
+        );
+        clock.step_wall_forward(Duration::from_secs(1));
         assert_eq!(token(&source, "/anthropic"), None);
         Ok(())
     }
@@ -1082,7 +1197,13 @@ mod fake_broker {
         let broker = FakeBroker::minting(&clock, Duration::from_secs(10 * 86_400));
         let source = fetched(&broker, &clock, &one_route()).await?;
 
-        clock.advance(LEASE_TTL);
+        clock.advance(LEASE_TTL - Duration::from_secs(1));
+        assert_eq!(
+            token(&source, "/anthropic").as_deref(),
+            Some("tok-1"),
+            "1 s before the cap"
+        );
+        clock.advance(Duration::from_secs(1));
         assert_eq!(token(&source, "/anthropic"), None);
         Ok(())
     }
@@ -1090,6 +1211,7 @@ mod fake_broker {
     #[rstest]
     #[case::refused(BrokerError::Status { status: 403 }, false)]
     #[case::gone(BrokerError::Status { status: 410 }, false)]
+    #[case::malformed(BrokerError::Malformed("lease body is not the expected JSON"), false)]
     #[case::broker_error(BrokerError::Status { status: 502 }, true)]
     #[case::transport(BrokerError::Transport("reset".into()), true)]
     #[tokio::test]

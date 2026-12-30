@@ -334,8 +334,8 @@ impl From<LlmRouteConfig> for LlmRoute {
     }
 }
 
+// Unknown fields are ignored, as `LlmRouteConfig` always has (INV-7).
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawLlmRoute {
     prefix: String,
     upstream: String,
@@ -913,9 +913,6 @@ mod route_loader_tests {
     )]
     #[case::neither(r#"{"prefix":"/a","upstream":"https://a","auth_header":"x-api-key"}"#)]
     #[case::unknown_source(r#"{"prefix":"/a","upstream":"https://a","auth_header":"x-api-key","source":"vault"}"#)]
-    #[case::unknown_field(
-        r#"{"prefix":"/a","upstream":"https://a","auth_header":"x-api-key","source":"broker","token":"t"}"#
-    )]
     fn llm_route_should_refuse_an_ambiguous_or_unknown_credential(#[case] json: &str) {
         assert!(serde_json::from_str::<LlmRoute>(json).is_err(), "{json}");
     }
