@@ -386,6 +386,36 @@ impl VfkitBackend {
         self
     }
 
+    /// The proxy credentials this backend hands its egress proxy, if any.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn proxy_credentials(&self) -> Option<&ProxyCredentials> {
+        self.proxy_credentials.as_ref()
+    }
+
+    /// The egress proxy launch for one run: this backend's LLM routes and proxy credentials on `policy`, with the
+    /// plain-HTTP listener at `llm_socket()` when either needs it (the LLM routes, or a credentialed run's forge
+    /// route).
+    fn egress_launch<'a>(
+        &self,
+        policy: &'a sandy_api::egress::AllowList,
+        socket: PathBuf,
+        program: &'a Path,
+        llm_socket: impl FnOnce() -> Result<PathBuf, BackendError>,
+    ) -> Result<EgressLaunch<'a>, BackendError> {
+        let mut launch = EgressLaunch::new_unix(policy, socket, program);
+        if !self.llm_routes.is_empty() {
+            launch = launch.with_llm_routes(self.llm_routes.clone());
+        }
+        if let Some(credentials) = &self.proxy_credentials {
+            launch = launch.with_credentials(credentials.clone());
+        }
+        if !self.llm_routes.is_empty() || self.proxy_credentials.is_some() {
+            launch = launch.with_llm_socket(llm_socket()?);
+        }
+        Ok(launch)
+    }
+
     /// Expose the guest's `sandy-agent acp-bridge` (listening on [`ACP_VSOCK_PORT`]) at the host
     /// Unix socket `socket`.
     ///
@@ -834,17 +864,9 @@ impl VfkitBackend {
                             .to_string(),
                     )
                 })?;
-                let mut launch = EgressLaunch::new_unix(policy, egress_socket(&base, run_id)?, program);
-                if !self.llm_routes.is_empty() {
-                    launch = launch.with_llm_routes(self.llm_routes.clone());
-                }
-                if let Some(credentials) = &self.proxy_credentials {
-                    launch = launch.with_credentials(credentials.clone());
-                }
-                // The plain-HTTP listener serves the LLM routes and a credentialed run's forge route.
-                if !self.llm_routes.is_empty() || self.proxy_credentials.is_some() {
-                    launch = launch.with_llm_socket(llm_socket(&base, run_id)?);
-                }
+                let mut launch = self.egress_launch(policy, egress_socket(&base, run_id)?, program, || {
+                    llm_socket(&base, run_id)
+                })?;
                 if let Some((bin, ready_deadline)) = proxy_override {
                     launch.bin = bin.to_path_buf();
                     launch.ready_deadline = ready_deadline;
@@ -1338,6 +1360,33 @@ mod tests {
         let socket_path = PathBuf::from("/tmp/caller/comms.sock");
         let backend = backend.with_comms_socket(&socket_path);
         assert_eq!(backend.comms_socket, Some(socket_path));
+    }
+
+    /// Review M3: the backend's proxy credentials reach the egress launch `run` builds, and a credentialed run gets the
+    /// plain-HTTP socket for its forge route even with no LLM route.
+    #[test]
+    fn the_egress_launch_carries_the_backends_proxy_credentials() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let credentials = crate::egress_proxy::tests::credentials(dir.path())?;
+        let allow = sandy_api::egress::AllowList::default();
+        let program = PathBuf::from("/nix/store/a-sandy-agent/bin/sandy-agent");
+        let llm = dir.path().join("lm.sock");
+        let backend = VfkitBackend::new("vfkit").with_proxy_credentials(credentials.clone());
+        let launch = backend
+            .egress_launch(&allow, dir.path().join("eg.sock"), &program, || Ok(llm.clone()))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(launch.credentials.as_ref(), Some(&credentials));
+        assert_eq!(launch.llm_socket(), Some(llm.as_path()));
+        assert_eq!(launch.forge_targets(), credentials.repos.as_slice());
+        let plain = VfkitBackend::new("vfkit").egress_launch(&allow, dir.path().join("eg.sock"), &program, || {
+            Err(BackendError::Spawn("no LLM socket for a plain launch".to_owned()))
+        });
+        let plain = plain.map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(
+            plain.credentials.is_none() && plain.llm_socket().is_none(),
+            "INV-7: unchanged"
+        );
+        Ok(())
     }
 
     #[test]

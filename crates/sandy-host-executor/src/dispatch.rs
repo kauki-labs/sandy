@@ -2595,6 +2595,26 @@ mod tests {
         ));
     }
 
+    /// Review M3: a proxy dispatch's credentials reach the backend whichever hypervisor runs it.
+    #[test]
+    fn the_vm_runner_hands_proxy_credentials_to_either_backend() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        let credentials = proxy_credentials_from(&proxy_spec(), "job-1", |k| env.get(k).cloned())?;
+        let agent = || AgentLaunch {
+            program: PathBuf::from("/nonexistent/sandy-agent"),
+            on_link: Arc::new(|_, _, _| {}),
+        };
+        for hypervisor in [Hypervisor::Qemu, Hypervisor::Vfkit] {
+            let held = match VmRunner::new(hypervisor, agent(), Vec::new(), Some(credentials.clone())) {
+                VmRunner::Qemu(backend) => backend.proxy_credentials().cloned(),
+                VmRunner::Vfkit(backend) => backend.proxy_credentials().cloned(),
+            };
+            assert_eq!(held.as_ref(), Some(&credentials), "{hypervisor:?}");
+        }
+        Ok(())
+    }
+
     /// A host with no process containment (a Mac, which declares VM only) refuses a process dispatch instead of
     /// running the job uncontained, even for a trusted one.
     #[tokio::test]
@@ -3701,6 +3721,25 @@ mod tests {
             anyhow::ensure!(
                 matches!(refused, Err(DispatchError::ProxyCredentialsInvalid(_))),
                 "{spec:?}: {:?}",
+                refused.err().map(|e| e.to_string())
+            );
+        }
+        Ok(())
+    }
+
+    /// Review M4: the executor re-checks the narrowing as it does capabilities on the staged path: only the
+    /// permissions a profile's capabilities render to (`metadata`, `contents`, `pull_requests`) at `read` or `write`.
+    #[test]
+    fn a_proxy_spec_with_a_permission_no_capability_renders_is_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        for (key, level) in [("administration", "write"), ("contents", "admin"), ("metadata", "")] {
+            let mut spec = proxy_spec();
+            spec.permissions.insert(key.to_owned(), level.to_owned());
+            let refused = proxy_credentials_from(&spec, "job-1", |k| env.get(k).cloned());
+            anyhow::ensure!(
+                matches!(refused, Err(DispatchError::ProxyCredentialsInvalid(_))),
+                "{key}={level}: {:?}",
                 refused.err().map(|e| e.to_string())
             );
         }

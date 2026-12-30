@@ -5085,6 +5085,26 @@ mod tests {
         assert_profile_refused("credential", &run, "delivery", &["github-main", "agent"])
     }
 
+    /// INV-1 (review M1): a proxy profile run carries no submitter secret into the guest share either, so a token
+    /// file named in `secrets` cannot ride along. Refused before any row, naming the field, never the secret.
+    #[tokio::test]
+    async fn a_proxy_profile_with_secrets_is_refused() -> anyhow::Result<()> {
+        let mut request = submit_req_with_profile(Some("agent"), None);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.secrets = vec![sandy_control_proto::SecretRef {
+                root: None,
+                name: "GH_TOKEN".to_owned(),
+                host_path: "/home/op/.config/gh/token".to_owned(),
+            }];
+        }
+        let capabilities = sandy_executor_proto::Capabilities {
+            shares_submitter_filesystem: true,
+            ..proxy_host()
+        };
+        let run = run_profile_submit_on(registry_with_proxy_profiles()?, request, capabilities).await?;
+        assert_profile_refused("secrets", &run, "secrets", &["GH_TOKEN", "gh/token", "agent"])
+    }
+
     /// The proxy leases with the host's runner certificate, so a host without `broker_credential_mint` cannot run it.
     #[tokio::test]
     async fn a_proxy_profile_with_no_broker_host_is_refused() -> anyhow::Result<()> {

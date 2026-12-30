@@ -367,6 +367,30 @@ impl QemuBackend {
         self
     }
 
+    /// The egress proxy launch for one attempt: this backend's LLM routes and proxy credentials on `policy`.
+    fn egress_launch<'a>(
+        &self,
+        policy: &'a sandy_api::egress::AllowList,
+        cid: u32,
+        program: &'a Path,
+    ) -> EgressLaunch<'a> {
+        let mut launch = EgressLaunch::new(policy, cid, program);
+        if !self.llm_routes.is_empty() {
+            launch = launch.with_llm_routes(self.llm_routes.clone());
+        }
+        if let Some(credentials) = &self.proxy_credentials {
+            launch = launch.with_credentials(credentials.clone());
+        }
+        launch
+    }
+
+    /// The proxy credentials this backend hands its egress proxy, if any.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn proxy_credentials(&self) -> Option<&ProxyCredentials> {
+        self.proxy_credentials.as_ref()
+    }
+
     /// Expose the guest's `sandy-agent acp-bridge` (listening on [`ACP_VSOCK_PORT`]) at the host
     /// Unix socket `socket`.
     ///
@@ -1216,16 +1240,11 @@ impl VirtualizationBackend for QemuBackend {
             let acp = acp_program.as_deref().zip(cid);
             let comms_cid = self.comms_socket.as_ref().map(|_| ()).zip(cid).map(|(_, c)| c);
             let memory = memory_program.as_deref().zip(cid);
-            let egress = spec.egress.zip(relay_program).zip(cid).map(|((policy, program), cid)| {
-                let mut launch = EgressLaunch::new(policy, cid, program);
-                if !self.llm_routes.is_empty() {
-                    launch = launch.with_llm_routes(self.llm_routes.clone());
-                }
-                if let Some(credentials) = &self.proxy_credentials {
-                    launch = launch.with_credentials(credentials.clone());
-                }
-                launch
-            });
+            let egress = spec
+                .egress
+                .zip(relay_program)
+                .zip(cid)
+                .map(|((policy, program), cid)| self.egress_launch(policy, cid, program));
             staged.agent_cid = cid;
             outcome = qemu_args(&topology, spec, &staged).and_then(|args| {
                 self.boot(
@@ -2567,6 +2586,22 @@ exec sleep 30"#,
             matches!(result, Err(BackendError::Spawn(ref msg)) if msg.contains("LLM proxy routes require")),
             "got {result:?}"
         );
+    }
+
+    /// Review M3: the backend's proxy credentials reach the egress launch `run` builds, with the relay's forge targets.
+    #[test]
+    fn the_egress_launch_carries_the_backends_proxy_credentials() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let credentials = crate::egress_proxy::tests::credentials(dir.path())?;
+        let allow = allow_all_github();
+        let program = PathBuf::from("/nix/store/a-sandy-agent/bin/sandy-agent");
+        let backend = QemuBackend::new().with_proxy_credentials(credentials.clone());
+        let launch = backend.egress_launch(&allow, 77, &program);
+        assert_eq!(launch.credentials.as_ref(), Some(&credentials));
+        assert_eq!(launch.forge_targets(), credentials.repos.as_slice());
+        let plain = QemuBackend::new().egress_launch(&allow, 77, &program);
+        assert!(plain.credentials.is_none(), "INV-7: no credentials, none launched");
+        Ok(())
     }
 
     /// Block 7: proxy credentials with no egress policy would have no proxy to hold them; refused before boot.
