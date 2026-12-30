@@ -347,11 +347,15 @@ pub fn proxy_credentials_from(
                 "no credential broker configured on this host (SANDY_CRED_BROKER_URL unset)".to_string(),
             )
         })?;
-    let ca_path = config.ca_path.ok_or_else(|| {
-        DispatchError::CredentialBrokerUnavailable(
-            "SANDY_CRED_CA is unset: the egress proxy trusts only the broker CA it is given".to_string(),
-        )
-    })?;
+    // Fail closed even though the executor declares `proxy_credentials` only with a CA: the dispatch is re-checked.
+    let ca_path = config
+        .ca_path
+        .filter(|ca| !ca.as_os_str().to_string_lossy().trim().is_empty())
+        .ok_or_else(|| {
+            DispatchError::CredentialBrokerUnavailable(
+                "SANDY_CRED_CA is unset: the egress proxy trusts only the broker CA it is given".to_string(),
+            )
+        })?;
     check_credential_ceiling(
         &sandy_executor_proto::CredentialSpec {
             target: spec.target.clone(),

@@ -148,6 +148,10 @@ pub fn detect_capabilities() -> Result<Capabilities, DetectError> {
 /// declaration, so a host gaining VM capability never silently stops
 /// declaring the process backend it already had (the existing
 /// `ProcessBackend`/`argv/v1` dispatch path must be completely unaffected).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one flag per declared capability, all distinct"
+)]
 fn to_wire_capabilities(
     capabilities: Capabilities,
     status: &ContainmentStatus,
@@ -192,7 +196,8 @@ fn to_wire_capabilities(
         egress_proxy: vm_available && egress_proxy,
         acp_bridge: true,
         broker_credential_mint,
-        proxy_credentials: false,
+        // Its egress proxy holds the lease, so it needs the egress proxy, hence a VM, as well as the broker CA.
+        proxy_credentials: vm_available && egress_proxy && proxy_credentials,
     }
 }
 
@@ -242,8 +247,10 @@ fn detect_broker_credential_mint_from(get: impl Fn(&str) -> Option<String>) -> R
 /// `SANDY_CRED_CA` set, the only CA its egress proxy trusts for the broker. A broken broker configuration is
 /// [`detect_broker_credential_mint_from`]'s error to report, so it reads as `false` here.
 fn detect_proxy_credentials_from(get: impl Fn(&str) -> Option<String>) -> bool {
-    let _ = get;
-    false
+    matches!(
+        sandy::BrokerConfig::from_get(get),
+        Ok(Some(config)) if config.ca_path.as_ref().is_some_and(|ca| !ca.as_os_str().to_string_lossy().trim().is_empty())
+    )
 }
 
 /// Detect this host's real capabilities in the wire shape `Register` carries

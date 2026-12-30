@@ -341,9 +341,9 @@ fn proxy_delivery(
 
 /// The refusal for a `delivery = proxy` profile run with no host to place on.
 fn proxy_placement_refusal() -> String {
-    "no registered host declares egress_proxy and broker_credential_mint with the required isolation class and sandbox \
-     kind; this Submit's profile has delivery = proxy, so the host egress proxy leases its credential with the host's \
-     runner certificate"
+    "no registered host declares egress_proxy, broker_credential_mint and proxy_credentials with the required \
+     isolation class and sandbox kind; this Submit's profile has delivery = proxy, so the host egress proxy leases its \
+     credential with the host's runner certificate"
         .to_owned()
 }
 
@@ -979,9 +979,10 @@ pub async fn handle(
             let placeable = if forward_back_addr.is_none() {
                 false
             } else if proxy_credentials.is_some() {
-                // The host's egress proxy leases with the host's runner certificate (Block 7).
+                // The host's egress proxy leases with the host's runner certificate (Block 7), on an executor that
+                // declared it honours the spec (#982).
                 host_registry
-                    .pick_host_broker_mint(
+                    .pick_host_proxy_delivery(
                         required_isolation_class.into(),
                         required_sandbox_kind.into(),
                         other_path_needs,
@@ -1141,8 +1142,8 @@ pub async fn handle(
             // recorded.
             let dispatch_plan = forward_back_addr.and_then(|forward_back| {
                 let (candidate, is_broker_mint) = if proxy_credentials.is_some() {
-                    // A broker-capable host, but nothing is minted on it: its egress proxy leases (Block 7).
-                    let cand = host_registry.pick_host_broker_mint(
+                    // A proxy-delivery host, but nothing is minted on it: its egress proxy leases (Block 7, #982).
+                    let cand = host_registry.pick_host_proxy_delivery(
                         required_isolation_class.into(),
                         required_sandbox_kind.into(),
                         other_path_needs,
