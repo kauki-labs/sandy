@@ -305,7 +305,14 @@ on the job.
 
 ## 4. No TLS termination in v1
 
-**Status:** accepted.
+**Status:** accepted for the CONNECT path. The credential-handling text below is **superseded** for `delivery = proxy`
+runs.
+
+> **Superseded by** [`operator-egress-policy-and-telemetry.md`](operator-egress-policy-and-telemetry.md) decision 1 and
+> the built design in [`../architecture/spec.md`](../architecture/spec.md) sections 4 and 5: for a profile with
+> `delivery = proxy` the host proxy leases the credential from the broker and injects it on a plain-HTTP base-URL
+> route, so the token is no longer "in the guest". The CONNECT path still never terminates TLS. The text below is kept
+> as history.
 
 **Context.** Swapping the forge token in flight needs the proxy to see
 plaintext.

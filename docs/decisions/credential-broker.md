@@ -1,8 +1,8 @@
 ---
 title: "Decisions: credential broker"
-status: proposed
+status: accepted
 project: sandy
-updated: 2026-11-11
+updated: 2026-12-30
 ---
 
 # Decisions: credential broker
@@ -11,9 +11,11 @@ How sandy's credential seam uses the `credential-broker` (#707, from #372 item 1
 proposal of a sandy-owned injector. Sandy never terminates TLS for guest traffic: not in the egress proxy, and not in a
 separate component.
 
-**Status: proposed.** Nothing here is built. The owner's answers below reached this session through a peer relay
-(sandy-63, 2026-11-11), not through a pinned or recorded owner comment. A recorded comment on #749 replaces the relay
-when it exists.
+**Status: partly built.** The broker is a running service with a lease API, and sandy is a client of it in two
+places: the staged-token adapter (`BrokerCredentialProvider`, mode B) and the host egress proxy (`delivery = proxy`,
+see "Built: the proxy lease path" below). Mode A with a per-run guest certificate (section 3) was not built and is
+superseded by the proxy path. The owner's answers below reached the first session through a peer relay (sandy-63,
+2026-11-11), not through a pinned or recorded owner comment.
 
 ## Context
 
@@ -34,10 +36,11 @@ The owner's answers on #749:
 
 ## What the broker is today
 
-From its README, `docs/overview.md`, `docs/decisions/` and `docs/design/credential-broker/` (read 2026-11-11):
+From its README, `docs/overview.md`, `docs/decisions/`, `docs/design/credential-broker/` and `crates/broker/src/server.rs` (design read 2026-11-11, lease API re-read 2026-12-30):
 
-- Status: design only. No service, no API contract, no deployment. The repo holds an interim operator-side token
-  minter for the `external` App (`scripts/github-app-token`) and offline acceptance tests.
+- Status: a service with an mTLS lease API (below). Its sources are `github`, `kv` and `openrouter`; there is no
+  llm-gateway source. The repo also holds an interim operator-side token minter for the `external` App
+  (`scripts/github-app-token`) and acceptance tests.
 - A runner authenticates with an mTLS client certificate from an OpenBao PKI engine, short TTL (decision
   `mtls-runner-identity`). The broker explicitly names a sandy microVM as a runner type.
 - The App key sits in OpenBao transit, non-exportable. A runner never holds it.
@@ -48,6 +51,40 @@ From its README, `docs/overview.md`, `docs/decisions/` and `docs/design/credenti
 - Mode B: a lease. The runner gets a credential, the broker records a lease, revokes it at release or expiry, and probes
   for a 401. A failed revoke marks the runner revoke-failed and denies it new leases (REQ-7).
 - Mode C is a seam only.
+
+## Built: the proxy lease path
+
+The lease API, as the broker serves it over mTLS (the runner's identity is the SPIFFE id in its client certificate):
+
+- `POST /v1/leases` takes the target, the narrowing (`repositories`, `permissions`) and a lifetime, plus `run_id`
+  (1 to 64 chars of `A-Za-z0-9_-`), `profile` (the profile-name grammar, or empty), `supersedes` (a lease id owned by the
+  same SPIFFE id and profile) and a W3C `traceparent` header. A body without the new fields behaves as before.
+  `run_id`, `profile` and the trace id go to the audit line and the lease record only.
+- With `supersedes` the broker mints the new lease first, then releases the old one. The claim on the old lease is
+  atomic: a second superseding mint for the same lease while one is in flight gets `409 supersede-in-progress`. That
+  code is in the broker source (`server.rs`) but not in its docs. A gone old lease answers `410 superseded-lease-gone`.
+  A failed upstream release of the old lease locks the runner.
+- `GET /v1/leases/{id}` revalidates: it re-runs the policy for `(spiffe_id, target)`, the lockout and the revoked check,
+  and makes no upstream call. `200` (active), `403` with `runner-locked` or `policy-denied`, `404` for an unknown lease or
+  another identity's, `410` for revoked or expired.
+- `DELETE /v1/leases/{id}` releases. A failed release marks the runner locked.
+- The lockout is per runner, keyed by `sha256(spiffe_id)` whatever the profile, so a failed release under one profile
+  denies every profile of that host. This is the "per runner" answer to the open point in section 5.
+
+The adapter: `crates/sandy-broker-client` is the one mTLS client (mint, revalidate, release, `supersedes`). The
+`BrokerCredentialProvider` (mode B, staged token) wraps it. The host egress proxy (`sandy-egress-proxy`) uses it for a
+profile with `delivery = proxy`: the proxy, not the guest and not sandyd, holds the host runner certificate, mints one
+lease per credentialed route, and injects the token on the plain-HTTP `/forge` base-URL route. The TLS path is
+untouched (no interception, no guest CA). Details and the route rules: [`../architecture/spec.md`](../architecture/spec.md)
+sections 4 and 5, and [`operator-egress-policy-and-telemetry.md`](operator-egress-policy-and-telemetry.md) decision 1.
+
+Gaps that stay open:
+
+- A lease for an LLM provider key needs a profile field that does not exist yet. Only the forge lease is wired from a
+  profile today; the proxy's LLM route can take a lease but no profile asks for one.
+- A profile's `pull_requests: write` is requested from the broker, but the `/forge` write gate opens only on
+  `contents: write`.
+- A sibling repository reached under an `insteadOf` prefix the run has no lease for fails closed (sandy#980).
 
 ## 1. Sandy is a client of the broker, not a holder of the App key
 
@@ -121,7 +158,8 @@ This is the mode that closes the exfiltration. It works without any sandy compon
   reads the staged file at use time keeps working. A profile that opts in loses the staged file, so every client it
   runs must be one of the converted clients above. `gh` needs a credential configured before most commands run, which
   the wrapper and its shim supply.
-- This mode depends on broker blocks 2, 4 and 5, none of which exist.
+- Not built as written. The per-run guest certificate and capability were replaced by the proxy lease path above, where
+  the guest holds no credential at all. Broker mode A is still a broker feature; sandy does not use it.
 
 ## 4. Capability table
 
@@ -166,8 +204,8 @@ reads a request only because the guest addressed it as the endpoint.
 
 ## Work, in order
 
-1. Ask the broker repo for a lease API (mint, renew, release, revoke-all) and typed errors. Sandy cannot start
-   without a contract; the broker has none. The contract must also fix the request shape: a sandy profile carries
+1. Ask the broker repo for a lease API (mint, renew, release, revoke-all) and typed errors. Done: the lease API above
+   exists (mint, revalidate, supersede, release). The contract must also fix the request shape: a sandy profile carries
    repositories and permission sets, and the broker policy speaks `{identity, action, target}`. State the mapping and
    who narrows.
 2. `BrokerCredentialProvider` against a fake broker (tier 2), the `broker` trust-root kind, and the registry entry.
