@@ -21,7 +21,8 @@ use sandy_broker_client::BrokerClient;
 use sandy_egress_proxy::{
     Policy,
     credential::{self, CredentialSource, CredentialsConfig, Ended, SystemClock, normalize_prefix},
-    llm::{LlmProxy, LlmRoute},
+    forge::{self, FORGE_PREFIX, ForgeConfig, ForgeProxy, ForgeScope},
+    llm::{BoxedBody, LlmProxy, LlmRoute},
 };
 use serde::Deserialize;
 use tokio::{
@@ -159,6 +160,7 @@ struct ParsedPolicy {
     policy: Policy,
     llm_routes: Vec<LlmRoute>,
     credentials: Option<CredentialsConfig>,
+    forge: Option<ForgeConfig>,
 }
 
 fn parse_policy_json(json: &str) -> Result<ParsedPolicy, String> {
@@ -169,9 +171,15 @@ fn parse_policy_json(json: &str) -> Result<ParsedPolicy, String> {
     // credentials, no routes and no allow-list instead of refusing the envelope. serde's message
     // can quote a value, so only the field name is reported.
     let object = value.as_object_mut();
-    let (raw_credentials, raw_routes) = match object {
-        Some(o) => (o.remove("credentials"), o.remove("llm_routes")),
-        None => (None, None),
+    let (raw_credentials, raw_routes, raw_forge) = match object {
+        Some(o) => (o.remove("credentials"), o.remove("llm_routes"), o.remove("forge")),
+        None => (None, None, None),
+    };
+    let forge: Option<ForgeConfig> = match raw_forge {
+        Some(raw) => {
+            Some(serde_json::from_value(raw).map_err(|_| "policy forge: needs targets, nothing unknown".to_string())?)
+        }
+        None => None,
     };
     let credentials = match raw_credentials {
         Some(raw) => {
@@ -205,30 +213,49 @@ fn parse_policy_json(json: &str) -> Result<ParsedPolicy, String> {
         RawPolicyInput::Empty {} => (AllowList::default(), Vec::new()),
     };
     let llm_routes = strict_routes.unwrap_or(enum_routes);
-    check_credential_pairing(&llm_routes, credentials.as_ref())?;
+    check_credential_pairing(&llm_routes, credentials.as_ref(), forge.is_some())?;
+    if let (Some(forge_config), Some(envelope)) = (&forge, &credentials) {
+        // Checked before any lease is minted. Pairing guarantees the forge lease exists.
+        let lease = envelope
+            .routes
+            .iter()
+            .find(|r| normalize_prefix(&r.prefix) == FORGE_PREFIX)
+            .ok_or_else(|| "policy credentials: no /forge route".to_string())?;
+        ForgeScope::new(forge_config, &lease.scope).map_err(|e| format!("policy forge: {e}"))?;
+    }
     let policy = Policy::from_allow_list(&allow_list).map_err(|e| e.to_string())?;
     Ok(ParsedPolicy {
         policy,
         llm_routes,
         credentials,
+        forge,
     })
 }
 
-/// Every broker-sourced LLM route has exactly one credentials route with its prefix, and every
-/// credentials route serves one: no route without a lease, no lease without a route.
-fn check_credential_pairing(llm_routes: &[LlmRoute], credentials: Option<&CredentialsConfig>) -> Result<(), String> {
+/// Every broker-sourced LLM route, and the forge route when there is one, has exactly one
+/// credentials route with its prefix, and every credentials route serves one: no route without a
+/// lease, no lease without a route. With a forge route, no LLM route may sit under `/forge`.
+fn check_credential_pairing(
+    llm_routes: &[LlmRoute],
+    credentials: Option<&CredentialsConfig>,
+    forge: bool,
+) -> Result<(), String> {
+    if forge && llm_routes.iter().any(|r| forge::claims(normalize_prefix(r.prefix()))) {
+        return Err("policy llm_routes: no llm route may use the /forge prefix of the forge route".into());
+    }
     let sourced: BTreeSet<&str> = llm_routes
         .iter()
         .filter(|r| matches!(r, LlmRoute::Source(_)))
         .map(|r| normalize_prefix(r.prefix()))
+        .chain(forge.then_some(FORGE_PREFIX))
         .collect();
     let leased: BTreeSet<&str> = credentials
         .map(|c| c.routes.iter().map(|r| normalize_prefix(&r.prefix)).collect())
         .unwrap_or_default();
     if sourced != leased {
         return Err(
-            "policy credentials: every llm route with source broker needs exactly one credentials route with its \
-             prefix, and the reverse"
+            "policy credentials: every llm route with source broker, and the forge route, needs exactly one \
+             credentials route with its prefix, and the reverse"
                 .into(),
         );
     }
@@ -266,8 +293,24 @@ where
     });
 }
 
+/// The plain-HTTP routes on the LLM listener: the LLM proxy, and `/forge` when the run has one.
+struct HttpRoutes {
+    llm: LlmProxy,
+    forge: Option<ForgeProxy>,
+}
+
+impl HttpRoutes {
+    async fn handle_request(&self, req: hyper::Request<hyper::body::Incoming>) -> hyper::Response<BoxedBody> {
+        // Without a forge config, `/forge` stays the LLM proxy's, as before (INV-7).
+        match &self.forge {
+            Some(forge) if forge::claims(req.uri().path()) => forge.handle_request(req).await,
+            _ => self.llm.handle_request(req).await,
+        }
+    }
+}
+
 /// Serve one accepted LLM HTTP stream.
-fn spawn_llm_conn<S>(stream: S, proxy: &Arc<LlmProxy>, slots: &Arc<Semaphore>)
+fn spawn_llm_conn<S>(stream: S, proxy: &Arc<HttpRoutes>, slots: &Arc<Semaphore>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -357,7 +400,7 @@ async fn serve_connect(listener: BoundListener, policy: Arc<Policy>, slots: Arc<
     }
 }
 
-async fn serve_llm(listener: BoundListener, proxy: Arc<LlmProxy>, slots: Arc<Semaphore>) {
+async fn serve_llm(listener: BoundListener, proxy: Arc<HttpRoutes>, slots: Arc<Semaphore>) {
     match listener {
         BoundListener::Unix(listener) => loop {
             let stream = match listener.accept().await {
@@ -391,7 +434,7 @@ async fn serve_listeners(
     bound_connect: Option<BoundListener>,
     bound_llm: Option<BoundListener>,
     policy: Policy,
-    llm_proxy: Option<Arc<LlmProxy>>,
+    llm_proxy: Option<Arc<HttpRoutes>>,
 ) -> Result<(), String> {
     let policy = Arc::new(policy);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -466,7 +509,7 @@ async fn stop_signal(
 async fn serve(
     config: CliConfig,
     policy: Policy,
-    llm_proxy: Option<Arc<LlmProxy>>,
+    llm_proxy: Option<Arc<HttpRoutes>>,
     credentials: Option<(Arc<CredentialSource<BrokerClient>>, StopSignal)>,
     launcher: Option<rustix::process::Pid>,
 ) -> Result<(), String> {
@@ -540,6 +583,7 @@ async fn run() -> Result<(), String> {
         policy,
         llm_routes,
         credentials,
+        forge,
     } = read_policy()?;
 
     // Fetched before any listener binds and before READY: a failure exits with no READY (INV-4).
@@ -557,6 +601,29 @@ async fn run() -> Result<(), String> {
     };
 
     let served = async {
+        let forge = match (&forge, &credentials, &source) {
+            (Some(forge_config), Some(envelope), Some(source)) => {
+                if config.llm_listen.is_none() {
+                    return Err("forge needs --llm-unix or --llm-vsock-port".to_string());
+                }
+                // Pairing was checked at parse time: the forge lease exists.
+                let lease = envelope
+                    .routes
+                    .iter()
+                    .find(|r| normalize_prefix(&r.prefix) == FORGE_PREFIX)
+                    .ok_or_else(|| "policy credentials: no /forge route".to_string())?;
+                let proxy = ForgeProxy::new(
+                    forge_config,
+                    &lease.scope,
+                    source.credentials(),
+                    config.allow_insecure_test,
+                )
+                .map_err(|e| format!("initializing forge route: {e}"))?;
+                Some(proxy)
+            }
+            (Some(_), ..) => return Err("forge needs a credentials envelope".to_string()),
+            (None, ..) => None,
+        };
         let llm_proxy = if !llm_routes.is_empty() || config.llm_listen.is_some() {
             let proxy = LlmProxy::with_credentials(
                 &llm_routes,
@@ -564,7 +631,7 @@ async fn run() -> Result<(), String> {
                 config.allow_insecure_test,
             )
             .map_err(|e| format!("initializing LLM proxy: {e}"))?;
-            Some(Arc::new(proxy))
+            Some(Arc::new(HttpRoutes { llm: proxy, forge }))
         } else {
             None
         };
@@ -688,6 +755,22 @@ mod tests {
         Ok(())
     }
 
+    const FORGE_LEASE: &str = r#"[{"prefix": "/forge", "source": "github", "target": "api.github.com", "scope": {"repositories": ["widget"], "permissions": {"contents": "write"}}}]"#;
+
+    #[test]
+    fn parses_a_forge_route_paired_with_its_lease() -> anyhow::Result<()> {
+        let json = format!(
+            r#"{{"forge": {{"targets": ["acme/widget"]}}, "credentials": {}}}"#,
+            credentials_json(FORGE_LEASE)
+        );
+        let parsed = parse_policy_json(&json).map_err(anyhow::Error::msg)?;
+        let forge = parsed.forge.ok_or_else(|| anyhow::anyhow!("forge parsed"))?;
+        assert_eq!(forge.targets, vec!["acme/widget".to_string()]);
+        assert!(parsed.credentials.is_some_and(|c| c.routes[0].scope.grants_write()));
+        assert!(parsed.llm_routes.is_empty());
+        Ok(())
+    }
+
     #[rstest::rstest]
     #[case::absent("", None)]
     #[case::set(r#", "max_run_secs": 7200"#, Some(7200))]
@@ -740,6 +823,31 @@ mod tests {
         r#"{"allow": {"rules": [{"host": "example.com", "port": 443}]}, "llm_routes": [{"prefix": "/a", "upstream": "https://a", "auth_header": "x-api-key", "source": "vault"}]}"#.to_string()
     )]
     #[case::llm_routes_not_a_list(r#"{"llm_routes": {"prefix": "/a"}}"#.to_string())]
+    #[case::forge_without_lease(format!(
+        r#"{{"llm_routes": [{SOURCE_ROUTE}], "forge": {{"targets": ["acme/widget"]}}, "credentials": {}}}"#,
+        credentials_json(r#"[{"prefix": "/anthropic", "source": "kv", "target": "t"}]"#)
+    ))]
+    #[case::forge_lease_without_forge(format!(
+        r#"{{"credentials": {}}}"#,
+        credentials_json(FORGE_LEASE)
+    ))]
+    #[case::forge_without_credentials(r#"{"forge": {"targets": ["acme/widget"]}}"#.to_string())]
+    #[case::forge_unknown_key(format!(
+        r#"{{"forge": {{"targets": ["acme/widget"], "write": true}}, "credentials": {}}}"#,
+        credentials_json(FORGE_LEASE)
+    ))]
+    #[case::forge_target_not_leased(format!(
+        r#"{{"forge": {{"targets": ["acme/gadget"]}}, "credentials": {}}}"#,
+        credentials_json(FORGE_LEASE)
+    ))]
+    #[case::forge_scope_unknown_key(format!(
+        r#"{{"forge": {{"targets": ["acme/widget"]}}, "credentials": {}}}"#,
+        credentials_json(r#"[{"prefix": "/forge", "source": "github", "target": "api.github.com", "scope": {"repositories": ["widget"], "write": true}}]"#)
+    ))]
+    #[case::llm_route_under_forge(format!(
+        r#"{{"llm_routes": [{{"prefix": "/forge/x", "upstream": "https://a", "auth_header": "x-api-key", "secret_file": "/k"}}], "forge": {{"targets": ["acme/widget"]}}, "credentials": {}}}"#,
+        credentials_json(FORGE_LEASE)
+    ))]
     fn refuses_a_malformed_or_unpaired_credentials_envelope(#[case] json: String) {
         assert!(parse_policy_json(&json).is_err(), "{json}");
     }

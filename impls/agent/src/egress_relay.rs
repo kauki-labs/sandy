@@ -8,6 +8,10 @@
 //! closes. It never parses HTTP: the host proxy is the only enforcement point, so
 //! a root job that kills the relay or dials the host directly meets the same checks.
 //!
+//! With `--llm-vsock-port`, `127.0.0.1:3129` relays to the host's plain-HTTP routes: the LLM base
+//! URLs, and `/forge` for each `--forge-target`, which git reaches through `GIT_CONFIG_*`
+//! `insteadOf` entries ([`forge_git_env`]). No credential enters the guest (INV-1).
+//!
 //! `<rest>` runs as the relay's child with the proxy variables added, and the
 //! relay exits with the child's status (`128 + signal` for a signal death), so the
 //! console protocol's `exit=<n>` is unchanged.
@@ -70,7 +74,8 @@ impl Connector for VsockConnector {
     }
 }
 
-const USAGE: &str = "usage: sandy-agent egress-relay --vsock-port PORT [--llm-vsock-port PORT] -- <rest> [args...]";
+const USAGE: &str = "usage: sandy-agent egress-relay --vsock-port PORT [--llm-vsock-port PORT [--forge-target \
+                     OWNER/REPO]...] -- <rest> [args...]";
 
 /// Parsed arguments for `egress-relay`.
 #[derive(Debug, PartialEq, Eq)]
@@ -79,14 +84,18 @@ pub struct RelayArgs {
     pub vsock_port: u32,
     /// Host vsock port for transparent LLM egress proxy, if configured.
     pub llm_vsock_port: Option<u32>,
+    /// `owner/repo` of each repository git reaches through the proxy's `/forge` route.
+    pub forge_targets: Vec<String>,
     /// Command to spawn.
     pub command: Vec<OsString>,
 }
 
-/// Parse `--vsock-port PORT [--llm-vsock-port PORT] -- <rest> [args...]` (the arguments after `egress-relay`).
+/// Parse `--vsock-port PORT [--llm-vsock-port PORT [--forge-target OWNER/REPO]...] -- <rest> [args...]`
+/// (the arguments after `egress-relay`).
 pub fn parse_args(args: &[OsString]) -> Result<RelayArgs, String> {
     let mut vsock_port = None;
     let mut llm_vsock_port = None;
+    let mut forge_targets = Vec::new();
     let mut i = 0;
 
     while i < args.len() {
@@ -120,12 +129,24 @@ pub fn parse_args(args: &[OsString]) -> Result<RelayArgs, String> {
                     .ok_or_else(|| format!("--llm-vsock-port needs a port number below {}; {USAGE}", u32::MAX))?;
                 llm_vsock_port = Some(p);
             }
+            "--forge-target" => {
+                i += 1;
+                let target = args
+                    .get(i)
+                    .and_then(|a| a.to_str())
+                    .filter(|t| valid_forge_target(t))
+                    .ok_or_else(|| format!("--forge-target needs OWNER/REPO; {USAGE}"))?;
+                forge_targets.push(target.to_string());
+            }
             _ => return Err(USAGE.to_string()),
         }
         i += 1;
     }
 
     let vsock_port = vsock_port.ok_or(USAGE)?;
+    if !forge_targets.is_empty() && llm_vsock_port.is_none() {
+        return Err(format!("--forge-target needs --llm-vsock-port; {USAGE}"));
+    }
     let command = args[i..].to_vec();
     if command.is_empty() {
         return Err(USAGE.to_string());
@@ -134,8 +155,62 @@ pub fn parse_args(args: &[OsString]) -> Result<RelayArgs, String> {
     Ok(RelayArgs {
         vsock_port,
         llm_vsock_port,
+        forge_targets,
         command,
     })
+}
+
+/// `owner/repo` with GitHub's name characters: nothing that could break a git config key or
+/// widen the `insteadOf` prefix. The host proxy enforces the real scope.
+fn valid_forge_target(target: &str) -> bool {
+    let Some((owner, repo)) = target.split_once('/') else {
+        return false;
+    };
+    let name = |s: &str, extra: &[u8]| {
+        !s.is_empty()
+            && !s.starts_with(['-', '.'])
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || extra.contains(&b))
+    };
+    name(owner, &[]) && name(repo, b"._")
+}
+
+/// The pinned forge origin the guest's git rewrites to the proxy's `/forge/git` route.
+pub const FORGE_ORIGIN: &str = "https://github.com";
+
+/// The `GIT_CONFIG_*` variables that point git at the relay's `/forge/git` route for each target:
+/// `url.http://{addr}/forge/git/<owner>/<repo>.insteadOf = https://github.com/<owner>/<repo>`, one
+/// entry per target, so only the run's repositories are rewritten. Entries are appended after
+/// `existing_count` (the job's own `GIT_CONFIG_COUNT`), so its own entries keep working. No
+/// credential: the proxy injects it (INV-1).
+///
+/// # Errors
+/// An `existing_count` that is not a number: git would refuse it anyway.
+pub fn forge_git_env(
+    addr: SocketAddr,
+    targets: &[String],
+    existing_count: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let start: usize = match existing_count {
+        Some(raw) => raw
+            .trim()
+            .parse()
+            .map_err(|_| "GIT_CONFIG_COUNT in the environment is not a number".to_string())?,
+        None => 0,
+    };
+    let mut vars = Vec::with_capacity(targets.len() * 2 + 1);
+    for (n, target) in (start..).zip(targets) {
+        vars.push((
+            format!("GIT_CONFIG_KEY_{n}"),
+            format!("url.http://{addr}/forge/git/{target}.insteadOf"),
+        ));
+        vars.push((format!("GIT_CONFIG_VALUE_{n}"), format!("{FORGE_ORIGIN}/{target}")));
+    }
+    vars.push(("GIT_CONFIG_COUNT".to_string(), (start + targets.len()).to_string()));
+    Ok(vars)
 }
 
 /// The variables a client needs to use the relay. Both cases are set because curl
@@ -223,6 +298,7 @@ pub fn cli(args: &[OsString]) -> std::process::ExitCode {
             }),
             llm_listener,
             parsed.llm_vsock_port.map(|port| Arc::new(VsockConnector { port })),
+            &parsed.forge_targets,
             &parsed.command,
         )
         .await
@@ -284,19 +360,22 @@ async fn relay_one<C: Connector>(mut client: TcpStream, connector: Arc<C>) {
 /// An I/O error starting or waiting for the child.
 #[allow(dead_code)]
 pub async fn run<C: Connector>(listener: TcpListener, connector: Arc<C>, rest: &[OsString]) -> io::Result<ExitStatus> {
-    run_with_llm::<C, C>(listener, connector, None, None, rest).await
+    run_with_llm::<C, C>(listener, connector, None, None, &[], rest).await
 }
 
 /// Start `rest` as a child with the proxy variables, serve `listener` and optional
-/// `llm_listener` while it runs, and return child status.
+/// `llm_listener` while it runs, and return child status. With an `llm_listener`, the child also
+/// gets the [`forge_git_env`] variables for `forge_targets`.
 ///
 /// # Errors
-/// An I/O error starting or waiting for the child.
+/// An I/O error starting or waiting for the child, or a job `GIT_CONFIG_COUNT` that is not a
+/// number when there are forge targets.
 pub async fn run_with_llm<C1: Connector, C2: Connector>(
     listener: TcpListener,
     connector: Arc<C1>,
     llm_listener: Option<TcpListener>,
     llm_connector: Option<Arc<C2>>,
+    forge_targets: &[String],
     rest: &[OsString],
 ) -> io::Result<ExitStatus> {
     let (program, args) = rest
@@ -309,6 +388,12 @@ pub async fn run_with_llm<C1: Connector, C2: Connector>(
     }
     if let Some(ref llm_l) = llm_listener {
         for (name, value) in llm_proxy_env(llm_l.local_addr()?, |k| std::env::var_os(k).is_some()) {
+            command.env(name, value);
+        }
+        let existing = std::env::var("GIT_CONFIG_COUNT").ok();
+        let forge = forge_git_env(llm_l.local_addr()?, forge_targets, existing.as_deref())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        for (name, value) in forge {
             command.env(name, value);
         }
     }
@@ -386,6 +471,7 @@ mod tests {
             Ok(RelayArgs {
                 vsock_port: 5001,
                 llm_vsock_port: None,
+                forge_targets: Vec::new(),
                 command: args(&["sh", "-c", "true"]),
             })
         );
@@ -403,9 +489,125 @@ mod tests {
             Ok(RelayArgs {
                 vsock_port: 5001,
                 llm_vsock_port: Some(5002),
+                forge_targets: Vec::new(),
                 command: args(&["sh", "-c", "true"]),
             })
         );
+        assert_eq!(
+            parse_args(&args(&[
+                "--vsock-port",
+                "5001",
+                "--llm-vsock-port",
+                "5002",
+                "--forge-target",
+                "acme/widget",
+                "--forge-target",
+                "acme/my.repo_2",
+                "--",
+                "sh",
+            ])),
+            Ok(RelayArgs {
+                vsock_port: 5001,
+                llm_vsock_port: Some(5002),
+                forge_targets: vec!["acme/widget".into(), "acme/my.repo_2".into()],
+                command: args(&["sh"]),
+            })
+        );
+    }
+
+    #[test]
+    fn a_bad_forge_target_or_one_without_the_llm_relay_is_refused() {
+        let with = |target: &str| {
+            parse_args(&args(&[
+                "--vsock-port",
+                "5001",
+                "--llm-vsock-port",
+                "5002",
+                "--forge-target",
+                target,
+                "--",
+                "sh",
+            ]))
+        };
+        for bad in [
+            "acme",
+            "acme/",
+            "/widget",
+            "acme/widget/extra",
+            "acme/..",
+            "../widget",
+            "acme/.hidden",
+            "-acme/widget",
+            "acme/wid get",
+            "acme/widget\nx",
+            "acme/widget.insteadOf=x",
+            "ac.me/widget",
+        ] {
+            assert!(with(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(
+            parse_args(&args(&[
+                "--vsock-port",
+                "5001",
+                "--forge-target",
+                "acme/widget",
+                "--",
+                "sh"
+            ]))
+            .is_err(),
+            "a forge target needs the LLM relay"
+        );
+        assert!(
+            parse_args(&args(&[
+                "--vsock-port",
+                "5001",
+                "--llm-vsock-port",
+                "5002",
+                "--forge-target"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn forge_git_env_rewrites_each_target_to_the_forge_route() -> Result<(), String> {
+        let targets = vec!["acme/widget".to_string(), "acme/gadget".to_string()];
+        let vars = forge_git_env(LLM_PROXY_ADDR, &targets, None)?;
+        let expected: Vec<(String, String)> = [
+            (
+                "GIT_CONFIG_KEY_0",
+                "url.http://127.0.0.1:3129/forge/git/acme/widget.insteadOf",
+            ),
+            ("GIT_CONFIG_VALUE_0", "https://github.com/acme/widget"),
+            (
+                "GIT_CONFIG_KEY_1",
+                "url.http://127.0.0.1:3129/forge/git/acme/gadget.insteadOf",
+            ),
+            ("GIT_CONFIG_VALUE_1", "https://github.com/acme/gadget"),
+            ("GIT_CONFIG_COUNT", "2"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(vars, expected);
+        assert!(
+            forge_git_env(LLM_PROXY_ADDR, &[], Some("3"))?.is_empty(),
+            "no targets, no variables"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forge_git_env_appends_after_the_jobs_own_entries() -> Result<(), String> {
+        let vars = forge_git_env(LLM_PROXY_ADDR, &["acme/widget".to_string()], Some("3"))?;
+        let names: Vec<&str> = vars.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["GIT_CONFIG_KEY_3", "GIT_CONFIG_VALUE_3", "GIT_CONFIG_COUNT"]
+        );
+        assert_eq!(vars[2].1, "4");
+        assert!(forge_git_env(LLM_PROXY_ADDR, &["acme/widget".to_string()], Some("x")).is_err());
+        Ok(())
     }
 
     #[test]
@@ -621,6 +823,7 @@ mod tests {
             Arc::new(UnixConnector(connect_sock)),
             Some(llm_listener),
             Some(Arc::new(UnixConnector(llm_sock))),
+            &[],
             args(&["sleep", "30"]).leak(),
         ));
 
@@ -679,11 +882,27 @@ mod tests {
             Arc::new(UnixConnector(connect_sock.clone())),
             Some(llm_listener),
             Some(Arc::new(UnixConnector(llm_sock))),
+            &["acme/widget".to_string()],
             &args(&["sh", "-c", &format!("env > {}", out_with.display())]),
         )
         .await?;
         assert!(status.success());
         let with_env = std::fs::read_to_string(&out_with)?;
+        if std::env::var_os("GIT_CONFIG_COUNT").is_none() {
+            for line in [
+                format!("GIT_CONFIG_KEY_0=url.http://{llm_addr}/forge/git/acme/widget.insteadOf\n"),
+                "GIT_CONFIG_VALUE_0=https://github.com/acme/widget\n".to_string(),
+                "GIT_CONFIG_COUNT=1\n".to_string(),
+            ] {
+                assert!(with_env.contains(&line), "{line:?} missing from:\n{with_env}");
+            }
+        }
+        // INV-1: git reaches the forge with no credential of its own.
+        let lower = with_env.to_ascii_lowercase();
+        assert!(
+            !lower.contains("extraheader") && !lower.contains("x-access-token"),
+            "{with_env}"
+        );
         assert!(
             with_env.contains(&format!("ANTHROPIC_BASE_URL=http://{llm_addr}/anthropic")),
             "{with_env}"
@@ -699,6 +918,7 @@ mod tests {
             Arc::new(UnixConnector(connect_sock)),
             None,
             None,
+            &["acme/widget".to_string()],
             &args(&[
                 "sh",
                 "-c",
@@ -711,6 +931,10 @@ mod tests {
         assert!(
             !without_env.contains(&format!("http://{llm_addr}/anthropic")),
             "{without_env}"
+        );
+        assert!(
+            !without_env.contains("/forge/git/"),
+            "no LLM relay, no forge rewrite:\n{without_env}"
         );
         Ok(())
     }
