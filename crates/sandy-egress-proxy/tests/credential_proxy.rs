@@ -471,13 +471,19 @@ async fn no_token_or_key_bytes_should_reach_env_argv_logs_or_the_run_directory()
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let control_surface = process_surface(&control);
+    // Read until the exec has happened: right after spawn, Linux `/proc/<pid>/environ` can still
+    // show the forked child's pre-exec environment.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let found = loop {
+        let found = process_surface(&control).is_ok_and(|s| leaks(&s, &needles));
+        if found || Instant::now() >= deadline {
+            break found;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let _ = control.kill();
     let _ = control.wait();
-    assert!(
-        leaks(&control_surface?, &needles),
-        "scanner must find a token planted in the environment"
-    );
+    assert!(found, "scanner must find a token planted in the environment");
 
     let run_files = tree_bytes(proxy.run_dir.path())?;
 
