@@ -188,6 +188,20 @@ async fn main() {
         std::process::exit(1);
     }
 
+    // The egress preset registry (#973) is read once, with the same file rules as `SANDY_PROFILES`. Unset means no
+    // presets: a profile that names one then stops the daemon below. The error names the path and the rule, never a
+    // value from the file.
+    let presets = match std::env::var_os("SANDY_EGRESS_PRESETS") {
+        None => Arc::new(sandy::EgressPresets::default()),
+        Some(path) => match sandy::EgressPresets::load(std::path::Path::new(&path)) {
+            Ok(presets) => Arc::new(presets),
+            Err(e) => {
+                tracing::error!(error = %e, "could not load SANDY_EGRESS_PRESETS; refusing to start");
+                std::process::exit(1);
+            }
+        },
+    };
+
     // The identity-profile registry (#704) is read once; a file that cannot be trusted stops the daemon. Unset
     // means no registry, and every environment create is then refused.
     let profiles = match std::env::var_os("SANDY_PROFILES") {
@@ -203,13 +217,22 @@ async fn main() {
             }
         },
     };
+    if let Some(profiles) = &profiles
+        && let Err(e) = profiles.check_presets(&presets)
+    {
+        tracing::error!(
+            error = %e,
+            "a profile in SANDY_PROFILES names a preset SANDY_EGRESS_PRESETS does not hold; refusing to start"
+        );
+        std::process::exit(1);
+    }
 
     // Same file as the job store: one durable, 0600 database for the daemon.
     let environments = match EnvironmentStore::open(&db_path) {
         Ok(environments) => {
             let environments = environments.with_max_rows(max_environments).with_audit(audit);
-            Arc::new(match profiles {
-                Some(profiles) => environments.with_profiles(profiles),
+            Arc::new(match &profiles {
+                Some(profiles) => environments.with_profiles(Arc::clone(profiles)),
                 None => environments,
             })
         }
@@ -306,10 +329,16 @@ async fn main() {
 
     // #481: a Submit naming `credential` mints from this host's trust roots,
     // the ones `sandy cred github register` wrote, through the resolver chosen at start-up.
+    // #973: a Submit naming a profile resolves it here and runs behind its egress preset.
     let registry = match JobRegistry::new() {
-        Ok(registry) => Arc::new(
-            registry.with_credentials(JobCredentials::new(Arc::clone(&resolver)).with_store(Arc::clone(&store))),
-        ),
+        Ok(registry) => {
+            let registry =
+                registry.with_credentials(JobCredentials::new(Arc::clone(&resolver)).with_store(Arc::clone(&store)));
+            Arc::new(match profiles {
+                Some(profiles) => registry.with_profiles(profiles, presets),
+                None => registry,
+            })
+        }
         Err(e) => {
             tracing::error!(error = %e, "could not create the job registry's capability authority");
             std::process::exit(1);

@@ -251,6 +251,65 @@ fn egress_policy_refusal(submit: &SubmitRequest) -> Option<String> {
     })
 }
 
+/// Resolve `submit.profile` and replace `submit.egress` with the run's effective allow-list (#973, OI-2): the
+/// profile's preset, narrowed by `egress` when it names a subset. A Submit with no profile is left as it is (D8). The
+/// refusal names the field, never the profile name or a host from the request.
+fn apply_profile_egress(submit: &mut SubmitRequest, registry: &JobRegistry) -> Option<String> {
+    let name = submit.profile.as_deref()?;
+    if let Err(why) = crate::environment::validate_profile_name(name) {
+        return Some(why);
+    }
+    let Some((profiles, presets)) = registry.profiles() else {
+        return Some(
+            "no identity profile registry is configured; set SANDY_PROFILES to submit with a profile".to_owned(),
+        );
+    };
+    let Ok(profile) = profiles.resolve(name) else {
+        return Some("the profile is not in the registry".to_owned());
+    };
+    // The rules must be well formed before they are compared with the preset: the same check the free-form path runs.
+    if let Some(message) = egress_policy_refusal(submit) {
+        return Some(message);
+    }
+    let requested = match submit.egress.as_ref().map(to_allow_list).transpose() {
+        Ok(requested) => requested,
+        Err(message) => return Some(message),
+    };
+    match crate::submit_egress::effective_allow(Some(profile), presets, requested.as_ref()) {
+        Ok(allow) => {
+            submit.egress = allow.map(|allow| sandy_control_proto::EgressPolicy {
+                rules: allow
+                    .rules
+                    .into_iter()
+                    .map(|rule| sandy_control_proto::EgressRule {
+                        host: rule.host,
+                        port: u32::from(rule.port),
+                    })
+                    .collect(),
+            });
+            None
+        }
+        Err(refusal) => Some(refusal.to_string()),
+    }
+}
+
+/// `policy` as an [`sandy::AllowList`]. [`egress_policy_refusal`] has checked every port already.
+fn to_allow_list(policy: &sandy_control_proto::EgressPolicy) -> Result<sandy::AllowList, String> {
+    let rules = policy
+        .rules
+        .iter()
+        .map(|rule| {
+            let port = u16::try_from(rule.port).map_err(|_| "egress has a rule whose port is not in 1..=65535")?;
+            Ok(sandy::EgressRule {
+                host: rule.host.clone(),
+                port,
+            })
+        })
+        .collect::<Result<_, &str>>()
+        .map_err(str::to_owned)?;
+    Ok(sandy::AllowList { rules })
+}
+
 /// Refuse a Submit whose path has a root it cannot lie beneath (#618): a root that is not absolute, a path that is not
 /// under it, or one with a `..` below it. `sandyd` then opens the path beneath the root without following a link, and
 /// refuses anything this check lets through only by an accident of spelling. The broker sets the root from its client's
@@ -625,7 +684,7 @@ pub async fn handle(
     request: ControlRequest,
 ) -> Result<ControlResponse, HandlerError> {
     let result = match request.op {
-        Some(control_request::Op::Submit(submit)) => {
+        Some(control_request::Op::Submit(mut submit)) => {
             // CF-M-1: reject an oversized manifest before anything else —
             // even before decision C-at-Submit's own cap-bounding below, which
             // itself has to deserialize the manifest to do its job.
@@ -730,6 +789,14 @@ pub async fn handle(
             // #481: a credential request this daemon cannot honor is refused
             // before placement and before any mint.
             if let Some(message) = credential_request_refusal(&submit, registry, host_registry) {
+                return Ok(ControlResponse {
+                    request_id: request.request_id,
+                    result: Some(control_response::Result::Error(ControlError { message })),
+                });
+            }
+            // #973: a profile's egress preset becomes the job's policy here, before every check below reads
+            // `submit.egress`, so a preset run is placed and dispatched as an egress job even with no `egress` field.
+            if let Some(message) = apply_profile_egress(&mut submit, registry) {
                 return Ok(ControlResponse {
                     request_id: request.request_id,
                     result: Some(control_response::Result::Error(ControlError { message })),

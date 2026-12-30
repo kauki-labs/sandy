@@ -194,15 +194,22 @@ fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-fn validate_spec(spec: &EnvironmentSpec) -> Result<(), String> {
-    if !token_ok(&spec.profile, MAX_PROFILE) {
+/// Check the shape of a requested profile name, for an environment and a job Submit (#973) alike. The message never
+/// repeats the name.
+pub(crate) fn validate_profile_name(profile: &str) -> Result<(), String> {
+    if !token_ok(profile, MAX_PROFILE) {
         return Err(format!(
             "profile must be 1 to {MAX_PROFILE} letters, digits, '-', '_' or '.'"
         ));
     }
-    if looks_like_secret(&spec.profile) {
+    if looks_like_secret(profile) {
         return Err("profile names an identity profile; it must not look like a credential".to_owned());
     }
+    Ok(())
+}
+
+fn validate_spec(spec: &EnvironmentSpec) -> Result<(), String> {
+    validate_profile_name(&spec.profile)?;
     if !spec.size.is_empty() && !token_ok(&spec.size, MAX_SIZE) {
         return Err(format!(
             "size must be empty or 1 to {MAX_SIZE} letters, digits, '-', '_' or '.'"
@@ -367,10 +374,17 @@ async fn create(
             "no identity profile registry is configured; set SANDY_PROFILES to create an environment",
         );
     };
-    if profiles.resolve(&spec.profile).is_err() {
+    let Ok(profile) = profiles.resolve(&spec.profile) else {
         return refuse(
             EnvironmentErrorCode::InvalidArgument,
             "the profile is not in the registry",
+        );
+    };
+    // #973: an environment runs behind no egress boundary yet, so a preset would bound nothing.
+    if profile.egress_preset().is_some() {
+        return refuse(
+            EnvironmentErrorCode::InvalidArgument,
+            "the profile names an egress_preset, which environments do not enforce yet; use a profile without one",
         );
     }
     let new_id = format!("env-{}", uuid::Uuid::new_v4().simple());
