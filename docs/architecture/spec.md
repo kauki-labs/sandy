@@ -300,6 +300,31 @@ sequenceDiagram
   `refresh_once`'s plain owner/mode reopen, so a same-uid, same-mode directory
   swapped in at `cred_dir`'s path between validation and the mint is refused rather than silently receiving the token. See
   decision 13 in `docs/decisions/guest-shares.md`.
+- **`delivery = proxy`: the host egress proxy holds the credential (Blocks 3 to 7, #949).** An identity profile with
+  `delivery = proxy` stages nothing. The host proxy holds the host's mTLS runner certificate, mints one broker lease per
+  credentialed route before it writes `READY` (a fetch failure means no `READY` and no hypervisor launch), and injects
+  the token on plain-HTTP base-URL routes the guest chose (`/forge`, `/llm`). The CONNECT path never terminates TLS and
+  no guest CA exists. A profile that does not opt in keeps the staged path above unchanged (INV-7). Broker side:
+  [`../decisions/credential-broker.md`](../decisions/credential-broker.md).
+  - **Lease lifecycle.** The lease scope is `{repositories, permissions}` (bare repository names, permission map). Every
+    300 s the proxy revalidates each lease (`GET /v1/leases/{id}`, no upstream call). A `403` drops the credential at
+    once and its routes answer `503`. A `404` or `410` drops it and re-mints on the same tick. A broker error keeps the
+    credential only until its own expiry. A lease with under 600 s left is replaced by a mint with `supersedes`, and the
+    broker releases the old one. Leases are requested for 3600 s and an answered expiry is capped to that. The proxy
+    releases every lease (`DELETE`) on exit and exits when its parent dies. `max_run_secs` is never set by sandyd:
+    an attached run has no deadline, so the lease is bounded by the parent exit and the backend stop.
+  - **No lease id in logs.** Log lines carry the route prefix and source, never a lease id, token, key or certificate.
+  - **Write access** is derived from the lease scope, `scope.permissions.contents == "write"`, not from a separate
+    envelope flag. No permissions, or `contents` absent or `read`, means read-only.
+  - **Placement.** sandyd places the run only on a host that declares `egress_proxy`, `broker_credential_mint` and
+    `proxy_credentials`. A host declares `proxy_credentials` only with a valid broker configuration, a non-blank
+    `SANDY_CRED_CA` (the one CA the proxy trusts for the broker) and the egress proxy on a VM job. With no such host the
+    Submit is refused.
+  - **Refusals.** A Submit whose profile has `delivery = proxy` and that names `credential` or `secrets` is refused,
+    since those are the channels that stage a credential into the guest.
+  - **Known gaps.** An LLM-key lease needs a profile field that does not exist yet, so only the forge lease is wired
+    from a profile. `pull_requests: write` is granted to the lease but the `/forge` write gate opens only on
+    `contents: write`. A sibling repository under an `insteadOf` prefix the run holds no lease for fails closed (#980).
 - **The daemon path reuses one bracket (#481).** `sandy::CredentialBracket` is the mint,
   renew and revoke lifecycle around one staged credential, with every provider call
   bounded. sandyd mints through it for a job that names `credential`, local dispatch only,
@@ -353,6 +378,21 @@ sequenceDiagram
   reaches host `AF_VSOCK` listeners (see the adversarial pass in the decision record).
 - **A process job has no boundary.** A dispatch that carries an egress policy to a process job is refused
   (`EgressPolicyUnsupported`), never run unfiltered (A1, #483).
+- **Credential routes on the proxy (`delivery = proxy`).** Beside CONNECT the proxy serves plain-HTTP base-URL routes on
+  `127.0.0.1:3129` in the guest (relayed over vsock) and adds the credential on the host side. `/forge` rules: git
+  `info/refs?service=git-upload-pack` and `git-upload-pack` always; the `git-receive-pack` pair only when the lease has
+  `contents: write`; REST (`/forge/api/repos/<owner>/<repo>/...`, only for the run's targets) `GET` and `HEAD` always, and
+  `POST`, `PUT`, `PATCH`, `DELETE` only with write, other methods `405`. GraphQL and any other path `403`. An absolute
+  URI, a non-loopback `Host` or a path trick (backslash, empty or dot segments, an encoded `.`, `/`, `\`, `%` or control byte) is `400`. The upstreams are pinned
+  (`github.com`, `api.github.com`); a redirect answers `502` and is never followed; the guest's `Authorization`,
+  `Proxy-Authorization`, `Cookie` and `Host` are stripped. Lease lifecycle: section 4.
+- **Egress policy for a `delivery = proxy` run.** A profile's `egress_preset` (registry file `SANDY_EGRESS_PRESETS`)
+  supplies the allow-list; a Submit may only narrow it, and a rule outside the preset is refused. When neither a preset
+  nor the Submit supplies an allow-list the run gets deny-all egress, so the proxy that holds the lease always runs.
+  A run without `delivery = proxy` keeps the free-form `--allow`.
+- **Teardown order.** The backend stops the hypervisor first, then the proxy. A credentialed proxy gets SIGTERM and a
+  bounded grace (two broker calls per lease plus a margin; 30 s for the one forge lease) to `DELETE` its leases, then
+  SIGKILL. A proxy with no credentials is killed at once.
 - **Superseded:** the guest-scoped nftables forward ruleset, its `input` chain (#376) and the macOS no-op
   (`egress.md` decisions 1, 1a and 2). `to_nftables`, `plan_egress` and `validate_egress_hosts` remain as
   unreferenced library functions; no production applier is left.
@@ -512,7 +552,7 @@ are control-RPC calls to it (the CLI no longer reconciles anything). The history
 - One tool call makes one API request: no retry, no redirect, no state.
 - No tool argument or result carries a secret. A guard refuses secret-named fields and token-shaped values in arguments and withholds a result or error that holds one. Invariant: O8 of #585.
 - The client accepts a loopback `http` broker URL only, since it has no TLS backend.
-- One conformance script (`tests/conformance/script.json`) runs against two targets: the in-memory fake broker (tier-2) and the real `sandyd` + `sandy-broker` + qemu guest (tier-3, `live_broker.rs`, feature `live`). The live target needs `SANDY_LIVE=1` on a Linux/KVM host (3 of 3 runs passed on ws01 on 2026-11-10). It names `skip_tools` for what its stack cannot serve (the job steps, which need a job host, and `link_environment`), runs the credential bracket through the stub trust root (#733, cargo feature `stub-trust-root`), and its service answers a bare HTTP status line because the host's readiness probe is HTTP-only (#732). A target overrides `fixtures` only (profiles, manifest, Ready timing, `skip_tools`) and reads no broker state. The live target uses the generic base guest, so sandy core holds no service-specific code or image.
+- One conformance script (`tests/conformance/script.json`) runs against two targets: the in-memory fake broker (tier-2) and the real `sandyd` + `sandy-broker` + qemu guest (tier-3, `live_broker.rs`, feature `live`). The live target needs `SANDY_LIVE=1` on a Linux/KVM host (3 of 3 runs passed on a Linux/KVM build host on 2026-11-10). It names `skip_tools` for what its stack cannot serve (the job steps, which need a job host, and `link_environment`), runs the credential bracket through the stub trust root (#733, cargo feature `stub-trust-root`), and its service answers a bare HTTP status line because the host's readiness probe is HTTP-only (#732). A target overrides `fixtures` only (profiles, manifest, Ready timing, `skip_tools`) and reads no broker state. The live target uses the generic base guest, so sandy core holds no code or image specific to one service.
 
 **KPI:** rows KMCP1 to KMCP9 in [`kpi.md`](kpi.md).
 
