@@ -72,6 +72,11 @@ spec:
       {{- include "sandyd.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      {{- if or .Values.sandyd.egressPresets .Values.sandyd.profiles }}
+      annotations:
+        # sandyd reads both registries once at start: a change must restart it.
+        checksum/registries: {{ include (print $.Template.BasePath "/registries-configmap.yaml") . | sha256sum }}
+      {{- end }}
       labels:
         {{- include "sandyd.selectorLabels" . | nindent 8 }}
     spec:
@@ -99,6 +104,15 @@ spec:
             - |
               cp /etc/sandy-broker-cm/clients.json /run/sandyd/clients.json
               chmod 0400 /run/sandyd/clients.json
+              {{- if .Values.sandyd.egressPresets }}
+              # sandyd refuses a symlink or a group-readable registry: stage a private copy.
+              cp /etc/sandy-registries-cm/presets.json /run/sandyd/presets.json
+              chmod 0400 /run/sandyd/presets.json
+              {{- end }}
+              {{- if .Values.sandyd.profiles }}
+              cp /etc/sandy-registries-cm/profiles.json /run/sandyd/profiles.json
+              chmod 0400 /run/sandyd/profiles.json
+              {{- end }}
               for p in /var/lib/sandyd/* /var/lib/sandyd/*/* /var/lib/sandyd/*/*/*; do
                 [ -e "$p" ] && [ ! -L "$p" ] || continue
                 case "$p" in */lost+found|*/lost+found/*) continue ;; esac
@@ -124,6 +138,11 @@ spec:
             - name: broker-config
               mountPath: /etc/sandy-broker-cm
               readOnly: true
+            {{- if or .Values.sandyd.egressPresets .Values.sandyd.profiles }}
+            - name: registries
+              mountPath: /etc/sandy-registries-cm
+              readOnly: true
+            {{- end }}
             - name: run-sandyd
               mountPath: /run/sandyd
             - name: data
@@ -155,6 +174,14 @@ spec:
               value: {{ .Values.sandyd.meshAllowlist | quote }}
             - name: SANDY_MESH_TLS_IDENTITY_DIR
               value: "/var/lib/sandyd/mesh-tls"
+            {{- if .Values.sandyd.egressPresets }}
+            - name: SANDY_EGRESS_PRESETS
+              value: "/run/sandyd/presets.json"
+            {{- end }}
+            {{- if .Values.sandyd.profiles }}
+            - name: SANDY_PROFILES
+              value: "/run/sandyd/profiles.json"
+            {{- end }}
             - name: TMPDIR
               value: "/tmp"
           ports:
@@ -226,6 +253,12 @@ spec:
           configMap:
             name: {{ include "sandyd.fullname" . }}-broker-clients
             defaultMode: 0400
+        {{- if or .Values.sandyd.egressPresets .Values.sandyd.profiles }}
+        - name: registries
+          configMap:
+            name: {{ include "sandyd.fullname" . }}-registries
+            defaultMode: 0400
+        {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: data

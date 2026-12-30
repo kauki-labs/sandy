@@ -121,38 +121,60 @@ spec:
 
 ## Values Reference
 
-| Key                          | Type   | Default                                                  | Description                                                                                                           |
-| ---------------------------- | ------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `image.repository`           | string | `""` (**required**)                                      | Container image repository containing `sandyd` and `sandy-broker`.                                                    |
-| `image.digest`               | string | `""` (**required**)                                      | Immutable image digest (`^sha256:[0-9a-f]{64}$`). Mutable tags are refused.                                           |
-| `initImage`                  | string | `docker.io/library/busybox:1.37.0-musl@sha256:ab3c17...` | Digest-pinned init image used by `stage-broker-clients`.                                                              |
-| `service.type`               | string | `"LoadBalancer"`                                         | Kubernetes Service type (`LoadBalancer`, `ClusterIP`, or `NodePort`).                                                 |
-| `service.loadBalancerIP`     | string | `""`                                                     | Optional static `LoadBalancer` IP (`kube-vip.io/loadbalancerIPs` annotation when non-empty).                          |
-| `sandyd.meshPort`            | int    | `7443`                                                   | Mesh dispatch and executor registration port.                                                                         |
-| `sandyd.agentLinkPort`       | int    | `7444`                                                   | Job agent-link port.                                                                                                  |
-| `sandyd.agentLinkAdvertise`  | string | `""`                                                     | Optional `ip:port` (`SANDY_MESH_AGENT_LINK_ADVERTISE`) remote executors dial back to when behind a LoadBalancer/NAT.  |
-| `sandyd.meshAllowlist`       | string | `""` (**required**)                                      | Comma-separated `ip=<64-hex-fingerprint>` entries for `SANDY_MESH_ALLOWLIST` (decision 20).                           |
-| `sandyd.resources`           | object | `cpu: 50m`, `mem: 64Mi/256Mi`                            | Resource requests and limits for the `sandyd` container.                                                              |
-| `broker.listen`              | string | `"0.0.0.0:8443"`                                         | Bind address for `sandy-broker`. Non-loopback addresses require TLS + pinned client certs.                            |
-| `broker.port`                | int    | `8443`                                                   | Container and Service port exposed for `sandy-broker`.                                                                |
-| `broker.outputRetentionSecs` | int    | `3600`                                                   | `SANDY_BROKER_OUTPUT_RETENTION_SECS` retention window.                                                                |
-| `broker.tls.enabled`         | bool   | `true`                                                   | Enable mTLS on `sandy-broker` (mandatory for non-loopback `broker.listen`).                                           |
-| `broker.tls.identityDir`     | string | `"/var/lib/sandyd/broker-tls"`                           | Directory on PVC storing the broker's persistent mTLS identity (`0700`/`0600`).                                       |
-| `broker.clients`             | list   | placeholder `example-client`                             | Structured client allowlist rendered into `clients.json`. `max_isolation_class` accepts `"untrusted"` or `"trusted"`. |
-| `broker.clientsJson`         | string | unset                                                    | Raw JSON string override for `clients.json` (alternative to `broker.clients`).                                        |
-| `broker.resources`           | object | `cpu: 25m`, `mem: 32Mi/128Mi`                            | Resource requests and limits for the `sandy-broker` sidecar.                                                          |
-| `persistence.storageClass`   | string | `""`                                                     | Optional `StorageClass` for the `data` volumeClaimTemplate (empty uses cluster default).                              |
-| `persistence.size`           | string | `"2Gi"`                                                  | Persistent volume size for `/var/lib/sandyd`.                                                                         |
-| `limitRange.enabled`         | bool   | `true`                                                   | Render a namespace `LimitRange`.                                                                                      |
-| `limitRange.name`            | string | `"default-limits"`                                       | `LimitRange` object name.                                                                                             |
-| `limitRange.limits`          | list   | `25m/32Mi` req, `128Mi` def, `512Mi` max                 | Container default requests, limits, and max memory.                                                                   |
-| `resourceQuota.enabled`      | bool   | `true`                                                   | Render a namespace `ResourceQuota`.                                                                                   |
-| `resourceQuota.name`         | string | `"namespace-quota"`                                      | `ResourceQuota` object name.                                                                                          |
-| `resourceQuota.hard`         | object | `512Mi` req, `1Gi` lim, `3` pods                         | Hard namespace quota caps.                                                                                            |
-| `serviceAccount.create`      | bool   | `true`                                                   | Create a dedicated `ServiceAccount` (`automountServiceAccountToken: false`).                                          |
-| `serviceAccount.name`        | string | `"sandyd"`                                               | `ServiceAccount` name.                                                                                                |
-| `nameOverride`               | string | `""`                                                     | Override chart name.                                                                                                  |
-| `fullnameOverride`           | string | `"sandyd"`                                               | Override full resource name prefix.                                                                                   |
+| Key                          | Type   | Default                                                  | Description                                                                                                                 |
+| ---------------------------- | ------ | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `image.repository`           | string | `""` (**required**)                                      | Container image repository containing `sandyd` and `sandy-broker`.                                                          |
+| `image.digest`               | string | `""` (**required**)                                      | Immutable image digest (`^sha256:[0-9a-f]{64}$`). Mutable tags are refused.                                                 |
+| `initImage`                  | string | `docker.io/library/busybox:1.37.0-musl@sha256:ab3c17...` | Digest-pinned init image used by `stage-broker-clients`.                                                                    |
+| `service.type`               | string | `"LoadBalancer"`                                         | Kubernetes Service type (`LoadBalancer`, `ClusterIP`, or `NodePort`).                                                       |
+| `service.loadBalancerIP`     | string | `""`                                                     | Optional static `LoadBalancer` IP (`kube-vip.io/loadbalancerIPs` annotation when non-empty).                                |
+| `sandyd.meshPort`            | int    | `7443`                                                   | Mesh dispatch and executor registration port.                                                                               |
+| `sandyd.agentLinkPort`       | int    | `7444`                                                   | Job agent-link port.                                                                                                        |
+| `sandyd.agentLinkAdvertise`  | string | `""`                                                     | Optional `ip:port` (`SANDY_MESH_AGENT_LINK_ADVERTISE`) remote executors dial back to when behind a LoadBalancer/NAT.        |
+| `sandyd.meshAllowlist`       | string | `""` (**required**)                                      | Comma-separated `ip=<64-hex-fingerprint>` entries for `SANDY_MESH_ALLOWLIST` (decision 20).                                 |
+| `sandyd.egressPresets`       | list   | `[]`                                                     | Egress preset registry (`SANDY_EGRESS_PRESETS`): `{name, allow: [host:port]}` entries. Staged at `0400` in `/run/sandyd`.   |
+| `sandyd.profiles`            | list   | `[]`                                                     | Identity profile registry (`SANDY_PROFILES`), names only. A profile's `egress_preset` must exist in `sandyd.egressPresets`. |
+| `sandyd.resources`           | object | `cpu: 50m`, `mem: 64Mi/256Mi`                            | Resource requests and limits for the `sandyd` container.                                                                    |
+| `broker.listen`              | string | `"0.0.0.0:8443"`                                         | Bind address for `sandy-broker`. Non-loopback addresses require TLS + pinned client certs.                                  |
+| `broker.port`                | int    | `8443`                                                   | Container and Service port exposed for `sandy-broker`.                                                                      |
+| `broker.outputRetentionSecs` | int    | `3600`                                                   | `SANDY_BROKER_OUTPUT_RETENTION_SECS` retention window.                                                                      |
+| `broker.tls.enabled`         | bool   | `true`                                                   | Enable mTLS on `sandy-broker` (mandatory for non-loopback `broker.listen`).                                                 |
+| `broker.tls.identityDir`     | string | `"/var/lib/sandyd/broker-tls"`                           | Directory on PVC storing the broker's persistent mTLS identity (`0700`/`0600`).                                             |
+| `broker.clients`             | list   | placeholder `example-client`                             | Structured client allowlist rendered into `clients.json`. `max_isolation_class` accepts `"untrusted"` or `"trusted"`.       |
+| `broker.clientsJson`         | string | unset                                                    | Raw JSON string override for `clients.json` (alternative to `broker.clients`).                                              |
+| `broker.resources`           | object | `cpu: 25m`, `mem: 32Mi/128Mi`                            | Resource requests and limits for the `sandy-broker` sidecar.                                                                |
+| `persistence.storageClass`   | string | `""`                                                     | Optional `StorageClass` for the `data` volumeClaimTemplate (empty uses cluster default).                                    |
+| `persistence.size`           | string | `"2Gi"`                                                  | Persistent volume size for `/var/lib/sandyd`.                                                                               |
+| `limitRange.enabled`         | bool   | `true`                                                   | Render a namespace `LimitRange`.                                                                                            |
+| `limitRange.name`            | string | `"default-limits"`                                       | `LimitRange` object name.                                                                                                   |
+| `limitRange.limits`          | list   | `25m/32Mi` req, `128Mi` def, `512Mi` max                 | Container default requests, limits, and max memory.                                                                         |
+| `resourceQuota.enabled`      | bool   | `true`                                                   | Render a namespace `ResourceQuota`.                                                                                         |
+| `resourceQuota.name`         | string | `"namespace-quota"`                                      | `ResourceQuota` object name.                                                                                                |
+| `resourceQuota.hard`         | object | `512Mi` req, `1Gi` lim, `3` pods                         | Hard namespace quota caps.                                                                                                  |
+| `serviceAccount.create`      | bool   | `true`                                                   | Create a dedicated `ServiceAccount` (`automountServiceAccountToken: false`).                                                |
+| `serviceAccount.name`        | string | `"sandyd"`                                               | `ServiceAccount` name.                                                                                                      |
+| `nameOverride`               | string | `""`                                                     | Override chart name.                                                                                                        |
+| `fullnameOverride`           | string | `"sandyd"`                                               | Override full resource name prefix.                                                                                         |
+
+## Egress Presets and Identity Profiles
+
+Both registries are off by default; with neither set the rendered manifests are unchanged. Setting either renders a `<fullname>-registries` ConfigMap, copies the files to `/run/sandyd` at `0400` in the init container (sandyd rejects symlinked or group-readable registry files), sets the matching env var, and restarts the pod when the content changes (sandyd reads them once at start).
+
+```yaml
+sandyd:
+  egressPresets:
+    - name: forge
+      allow: ["github.com:443", "api.github.com:443"]
+  profiles:
+    - name: dev
+      credential: github-main
+      targets: ["owner/repo"]
+      capabilities: ["read_code"]
+      delivery: proxy
+      egress_preset: forge
+```
+
+`helm template` fails when a profile names an `egress_preset` that `sandyd.egressPresets` does not hold, which is also a start-up failure in sandyd. sandyd additionally exits 1 at start when a stored environment uses a profile with an `egress_preset` or `delivery: proxy`; the chart cannot check that, so delete those environments or change the profile first. See [identity profiles](../../docs/design/credential-seam/identity-profiles.md).
 
 ## Security Model and Invariants
 

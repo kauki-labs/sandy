@@ -17,6 +17,29 @@ sandyd:
   agentLinkAdvertise: ""
   # SANDY_MESH_ALLOWLIST: comma-separated ip=<64-hex-fingerprint> entries (decision 20)
   meshAllowlist: ""
+  # Operator egress preset registry (SANDY_EGRESS_PRESETS), a list of {name, allow: [host:port | ip/cidr:port]}.
+  # Empty (default) sets no env var and renders nothing. The chart stages the JSON at 0400 under /run/sandyd
+  # (sandyd refuses a symlinked or group-readable file) and restarts sandyd when it changes. Names and host
+  # rules only, no secrets. Example:
+  #   egressPresets:
+  #     - name: forge
+  #       allow: ["github.com:443", "api.github.com:443"]
+  egressPresets: []
+  # Identity profile registry (SANDY_PROFILES), a list of profiles with the fields sandyd reads (name, credential,
+  # targets, capabilities, service_secrets, egress_preset, delivery); see docs/design/credential-seam/identity-profiles.md.
+  # Empty (default) sets no env var. Names only, never secret values. Proxy credential delivery needs a profile with
+  # delivery: proxy plus an egress_preset. Example:
+  #   profiles:
+  #     - name: dev
+  #       credential: github-main
+  #       targets: ["owner/repo"]
+  #       capabilities: ["read_code"]
+  #       delivery: proxy
+  #       egress_preset: forge
+  # Checked at render: a profile whose egress_preset is not in egressPresets fails `helm template`. sandyd also exits 1
+  # at start when an environment row uses a profile with an egress_preset or delivery: proxy (environments enforce
+  # neither); the chart cannot see that state. Delete those environments or change the profile first.
+  profiles: []
   resources:
     requests:
       cpu: 50m
