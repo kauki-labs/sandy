@@ -68,11 +68,14 @@ struct Seen {
     query: Option<String>,
     authorization: Vec<String>,
     host: Option<String>,
+    /// Method-override header values that reached the upstream.
+    overrides: Vec<String>,
     body: Vec<u8>,
 }
 
 /// A plain-HTTP fake GitHub that records every request. A path naming `redirect-me` answers
-/// `302` to `/followed`; every other path answers `200 upstream-ok`.
+/// `302` to `/followed`, one naming `not-modified` answers `304`; every other path answers
+/// `200 upstream-ok`.
 struct FakeGithub {
     url: String,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -107,12 +110,21 @@ impl FakeGithub {
                             query: parts.uri.query().map(String::from),
                             authorization: header("authorization"),
                             host: header("host").into_iter().next(),
+                            overrides: ["x-http-method-override", "x-http-method", "x-method-override"]
+                                .iter()
+                                .flat_map(|h| header(h))
+                                .collect(),
                             body,
                         });
                         let resp = if path.contains("redirect-me") {
                             Response::builder()
                                 .status(302)
                                 .header("location", location)
+                                .body(Full::new(Bytes::new()))
+                        } else if path.contains("not-modified") {
+                            Response::builder()
+                                .status(304)
+                                .header("etag", "\"v1\"")
                                 .body(Full::new(Bytes::new()))
                         } else {
                             Response::builder()
@@ -193,22 +205,20 @@ impl Drop for Spawned {
     }
 }
 
-/// Spawn the proxy as the backend does (cleared environment plus `PATH`), policy on stdin.
-fn spawn(policy: &str, log_dir: &Path, insecure: bool) -> Result<Spawned> {
+/// Spawn the proxy as the backend does (cleared environment plus `PATH`), policy on stdin, stderr
+/// to a log in `files.dir`.
+fn spawn(policy: &str, files: &Files, insecure: bool) -> Result<Spawned> {
     let run_dir = tempfile::tempdir()?;
     let sock = run_dir.path().join("llm.sock");
-    let stderr_log = log_dir.join("proxy.stderr");
+    let stderr_log = files.dir.path().join("proxy.stderr");
     let mut command = Command::new(env!("CARGO_BIN_EXE_sandy-egress-proxy"));
     command.env_clear();
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
-    if let Some(ca) = serde_json::from_str::<serde_json::Value>(policy)
-        .ok()
-        .and_then(|p| p["credentials"]["ca_path"].as_str().map(String::from))
-    {
-        command.env("SSL_CERT_FILE", ca);
-    }
+    // The host's root store, which the upstream client loads: the nix build sandbox has none, so
+    // the fake PKI's CA stands in for it.
+    command.env("SSL_CERT_FILE", &files.ca);
     command.arg("--llm-unix").arg(&sock);
     if insecure {
         command.arg("--allow-insecure-test");
@@ -269,7 +279,7 @@ async fn start_run(targets: &[&str], repositories: &[&str], permissions: serde_j
     let github = FakeGithub::start().await?;
     let mut proxy = spawn(
         &forge_policy(&broker.url(), &files, &github.url, targets, repositories, permissions),
-        files.dir.path(),
+        &files,
         true,
     )?;
     expect_ready(&mut proxy)?;
@@ -292,7 +302,8 @@ async fn raw_request(sock: &Path, method: &str, target: &str, host: Option<&str>
     let host_line = host.map(|h| format!("Host: {h}\r\n")).unwrap_or_default();
     let req = format!(
         "{method} {target} HTTP/1.1\r\n{host_line}Connection: close\r\nAuthorization: Bearer forged\r\nCookie: \
-         session=guest\r\nContent-Length: 4\r\n\r\nbody"
+         session=guest\r\nX-HTTP-Method-Override: DELETE\r\nX-HTTP-Method: PUT\r\nIf-None-Match: \
+         \"v1\"\r\nContent-Length: 4\r\n\r\nbody"
     );
     client.write_all(req.as_bytes()).await?;
     let mut resp = Vec::new();
@@ -409,6 +420,19 @@ async fn rest_reads_of_a_target_should_reach_the_api_with_a_bearer_token(
     assert_eq!(seen[0].method, method);
     assert_eq!(seen[0].path, upstream_path);
     assert_eq!(seen[0].authorization, vec![format!("Bearer {TOKEN}")]);
+    // A read-only gate must not be bypassable by a method override the upstream might honour.
+    assert!(seen[0].overrides.is_empty(), "{:?}", seen[0].overrides);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_not_modified_answer_should_reach_the_guest_as_304() -> Result<()> {
+    // 304 is a 3xx but not a redirect: a conditional REST read must still work.
+    let run = start_run(&["acme/not-modified"], &["not-modified"], read_scope()).await?;
+    let (status, text) = guest(&run, "GET", "/forge/api/repos/acme/not-modified").await?;
+    assert_eq!(status, 304, "{text}");
+    assert!(text.to_ascii_lowercase().contains("etag: \"v1\""), "{text}");
+    assert_eq!(run.github.seen().len(), 1);
     Ok(())
 }
 
@@ -593,7 +617,7 @@ async fn without_a_forge_config_the_forge_path_should_behave_as_before() -> Resu
     let pki = Pki::new()?;
     let files = common::write_files(&pki, &pki.client)?;
     let policy = serde_json::json!({"allow": {"rules": []}, "llm_routes": []}).to_string();
-    let mut proxy = spawn(&policy, files.dir.path(), true)?;
+    let mut proxy = spawn(&policy, &files, true)?;
     expect_ready(&mut proxy)?;
     let (status, _) = raw_request(
         &proxy.sock,
@@ -636,7 +660,7 @@ async fn a_bad_forge_envelope_should_exit_without_ready(
             .context("scope")?
             .remove("repositories");
     }
-    let mut proxy = spawn(&policy.to_string(), files.dir.path(), true)?;
+    let mut proxy = spawn(&policy.to_string(), &files, true)?;
     assert_eq!(first_line(&mut proxy)?, "", "no READY");
     assert_eq!(proxy.child.wait()?.code(), Some(2));
     Ok(())
@@ -655,7 +679,7 @@ async fn an_upstream_override_without_the_test_flag_should_exit_without_ready() 
         &["widget"],
         read_scope(),
     );
-    let mut proxy = spawn(&policy, files.dir.path(), false)?;
+    let mut proxy = spawn(&policy, &files, false)?;
     assert_eq!(first_line(&mut proxy)?, "", "no READY");
     assert_eq!(proxy.child.wait()?.code(), Some(2));
     Ok(())
@@ -861,7 +885,7 @@ async fn a_real_git_clone_and_push_should_work_through_the_route() -> Result<()>
             &["widget"],
             write_scope(),
         ),
-        files.dir.path(),
+        &files,
         true,
     )?;
     expect_ready(&mut proxy)?;
