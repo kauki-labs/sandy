@@ -335,12 +335,16 @@ fn check_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Request headers never forwarded: the guest's credentials and `Host`, and hop-by-hop headers.
+/// Request headers never forwarded: the guest's credentials and `Host`, method overrides (the
+/// method gate checks the request line only), and hop-by-hop headers.
 const STRIPPED_REQUEST: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "cookie",
     "host",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -357,6 +361,7 @@ const STRIPPED_RESPONSE: &[&str] = &[
     "proxy-connection",
     "te",
     "trailer",
+    "transfer-encoding",
     "upgrade",
     "location",
 ];
@@ -490,7 +495,9 @@ impl ForgeProxy {
                 return text_response(StatusCode::BAD_GATEWAY, "upstream request failed");
             }
         };
-        if upstream_resp.status().is_redirection() {
+        // A redirect is never followed or passed on. 304 is a 3xx but not a redirect: it answers a
+        // conditional read and carries no Location to follow.
+        if upstream_resp.status().is_redirection() && upstream_resp.status() != reqwest::StatusCode::NOT_MODIFIED {
             tracing::warn!(route, "forge upstream answered a redirect; not followed");
             return text_response(StatusCode::BAD_GATEWAY, "upstream redirect refused");
         }

@@ -166,13 +166,15 @@ fn valid_forge_target(target: &str) -> bool {
     let Some((owner, repo)) = target.split_once('/') else {
         return false;
     };
-    let name = |s: &str, extra: &[u8]| {
-        !s.is_empty()
+    // The proxy's rules: owner at most 39, repo at most 100, no `.git` suffix (the rewrite adds
+    // none, and git appends its own).
+    let name = |s: &str, max: usize, extra: &[u8]| {
+        (1..=max).contains(&s.len())
             && !s.starts_with(['-', '.'])
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || extra.contains(&b))
     };
-    name(owner, &[]) && name(repo, b"._")
+    name(owner, 39, &[]) && name(repo, 100, b"._") && !repo.to_ascii_lowercase().ends_with(".git")
 }
 
 /// The pinned forge origin the guest's git rewrites to the proxy's `/forge/git` route.
@@ -542,6 +544,10 @@ mod tests {
             "acme/widget\nx",
             "acme/widget.insteadOf=x",
             "ac.me/widget",
+            "acme/widget.git",
+            "acme/widget.GIT",
+            format!("{}/widget", "a".repeat(40)).as_str(),
+            format!("acme/{}", "r".repeat(101)).as_str(),
         ] {
             assert!(with(bad).is_err(), "{bad:?} must be refused");
         }
