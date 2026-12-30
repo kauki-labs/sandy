@@ -244,12 +244,15 @@ fn detect_broker_credential_mint_from(get: impl Fn(&str) -> Option<String>) -> R
 }
 
 /// Whether this host can honour `Dispatch.proxy_credentials` (#982): a valid broker configuration with
-/// `SANDY_CRED_CA` set, the only CA its egress proxy trusts for the broker. A broken broker configuration is
-/// [`detect_broker_credential_mint_from`]'s error to report, so it reads as `false` here.
+/// `SANDY_CRED_CA` set to a readable PEM bundle of valid certificates, the only trust its egress proxy has for the
+/// broker. A broken broker configuration is [`detect_broker_credential_mint_from`]'s error to report, so it reads as
+/// `false` here; so does an unusable CA file, which the proxy would refuse to start with.
 fn detect_proxy_credentials_from(get: impl Fn(&str) -> Option<String>) -> bool {
     matches!(
         sandy::BrokerConfig::from_get(get),
-        Ok(Some(config)) if config.ca_path.as_ref().is_some_and(|ca| !ca.as_os_str().to_string_lossy().trim().is_empty())
+        Ok(Some(config)) if config.ca_path.as_ref().is_some_and(|ca| {
+            !ca.as_os_str().to_string_lossy().trim().is_empty() && sandy_broker_client::load_ca_bundle(ca).is_ok()
+        })
     )
 }
 
@@ -921,12 +924,51 @@ mod tests {
         }
     }
 
-    /// #982: the executor honours proxy credentials only with a broker AND `SANDY_CRED_CA`, the one CA the egress proxy
-    /// trusts; without the CA it still mints staged credentials but is not chosen for a proxy run.
+    /// Two throwaway self-signed CA certificates (public, key discarded), so no PKI is built at test time.
+    const CA_ONE: &str = "-----BEGIN CERTIFICATE-----
+MIICNDCCAdqgAwIBAgIJAIKSQK1MU6TfMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMM
+D3NhbmR5LXRlc3QtY2EtMTAgFw0yNjEyMzAyMjU1MDlaGA8yMTI2MTIwNjIyNTUw
+OVowGjEYMBYGA1UEAwwPc2FuZHktdGVzdC1jYS0xMIIBSzCCAQMGByqGSM49AgEw
+gfcCAQEwLAYHKoZIzj0BAQIhAP////8AAAABAAAAAAAAAAAAAAAA////////////
+////MFsEIP////8AAAABAAAAAAAAAAAAAAAA///////////////8BCBaxjXYqjqT
+57PrvVV2mIa8ZR0GsMxTsPY7zjw+J9JgSwMVAMSdNgiG5wSTamZ44ROdJreBn36Q
+BEEEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li/hp/m47n60p8
+D54WK84zV2sxXs7LtkBoN79R9QIhAP////8AAAAA//////////+85vqtpxeehPO5
+ysL8YyVRAgEBA0IABHCEytf3bHyGfI31HcthD8ifoOWYLkzEsbtjWO7Svw5hyx9p
+n3ALXai8rbhSNC1zFtcLPN/Rz0DOgeUyXBoXZ0+jEzARMA8GA1UdEwEB/wQFMAMB
+Af8wCgYIKoZIzj0EAwIDSAAwRQIhAMx1a+CvtpusRo3eKeCbf97NNTl9To43Icf9
+ooQTtbT8AiBDlPgCos/9hlxCLr12ZLmcoMt+IOTsNBsCNBB/xXzVtQ==
+-----END CERTIFICATE-----
+";
+    const CA_TWO: &str = "-----BEGIN CERTIFICATE-----
+MIICMzCCAdqgAwIBAgIJANvldthCxUobMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMM
+D3NhbmR5LXRlc3QtY2EtMjAgFw0yNjEyMzAyMjU1MDlaGA8yMTI2MTIwNjIyNTUw
+OVowGjEYMBYGA1UEAwwPc2FuZHktdGVzdC1jYS0yMIIBSzCCAQMGByqGSM49AgEw
+gfcCAQEwLAYHKoZIzj0BAQIhAP////8AAAABAAAAAAAAAAAAAAAA////////////
+////MFsEIP////8AAAABAAAAAAAAAAAAAAAA///////////////8BCBaxjXYqjqT
+57PrvVV2mIa8ZR0GsMxTsPY7zjw+J9JgSwMVAMSdNgiG5wSTamZ44ROdJreBn36Q
+BEEEaxfR8uEsQkf4vOblY6RA8ncDfYEt6zOg9KE5RdiYwpZP40Li/hp/m47n60p8
+D54WK84zV2sxXs7LtkBoN79R9QIhAP////8AAAAA//////////+85vqtpxeehPO5
+ysL8YyVRAgEBA0IABAKw8P9JiMkCLFTNA8hfEYHmxUn0/HyeA2HDj9Yj52hYQERG
+DMqG3ptm+QvwfYsggQINSvazDLB7C32FUIGw/32jEzARMA8GA1UdEwEB/wQFMAMB
+Af8wCgYIKoZIzj0EAwIDRwAwRAIga3SiCJ3fncYturdNQM8mZdHUaE6mfwo6u8lI
+ECSCtHsCICg8txdIIRcjalNCCb0A1R2895wCQhCJ5G97GZF9o0vr
+-----END CERTIFICATE-----
+";
+
+    /// #982: the executor honours proxy credentials only with a broker AND `SANDY_CRED_CA`, the one trust source the
+    /// egress proxy has for the broker; without a usable CA it still mints staged credentials but is not chosen for a
+    /// proxy run. A bundle of several certificates is usable; an unreadable, empty, garbage or part-malformed file is
+    /// not.
     #[test]
-    fn detecting_proxy_credentials_needs_the_broker_ca() {
-        let with = |ca: Option<&str>| {
-            let ca = ca.map(str::to_owned);
+    fn detecting_proxy_credentials_needs_a_usable_broker_ca_bundle() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let write = |name: &str, content: &str| -> anyhow::Result<String> {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content)?;
+            Ok(path.display().to_string())
+        };
+        let with = |ca: Option<String>| {
             move |k: &str| match k {
                 "SANDY_CRED_BROKER_URL" => Some("https://127.0.0.1:8443".to_string()),
                 "SANDY_CRED_CERT" => Some("/path/to/cert.pem".to_string()),
@@ -935,13 +977,38 @@ mod tests {
                 _ => None,
             }
         };
-        assert!(detect_proxy_credentials_from(with(Some("/path/to/ca.pem"))));
+        let (one, two) = (CA_ONE, CA_TWO);
+        let bad = "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n";
+
+        assert!(detect_proxy_credentials_from(with(Some(write("one.pem", one)?))));
+        assert!(
+            detect_proxy_credentials_from(with(Some(write("bundle.pem", &format!("{one}{two}"))?))),
+            "a multi-certificate bundle is a valid CA file"
+        );
         assert!(!detect_proxy_credentials_from(with(None)));
-        assert!(!detect_proxy_credentials_from(with(Some("  "))));
+        assert!(!detect_proxy_credentials_from(with(Some("  ".to_string()))));
+        assert!(
+            !detect_proxy_credentials_from(with(Some(dir.path().join("missing.pem").display().to_string()))),
+            "unreadable file"
+        );
+        assert!(!detect_proxy_credentials_from(with(Some(write("empty.pem", "")?))));
+        assert!(!detect_proxy_credentials_from(with(Some(write(
+            "space.pem",
+            " \n\t\n"
+        )?))));
+        assert!(!detect_proxy_credentials_from(with(Some(write(
+            "junk.pem",
+            "not a pem"
+        )?))));
+        assert!(
+            !detect_proxy_credentials_from(with(Some(write("part.pem", &format!("{one}{bad}{two}"))?))),
+            "one malformed certificate among valid ones"
+        );
         assert!(
             !detect_proxy_credentials_from(|_| None),
             "no broker, no proxy credentials"
         );
+        Ok(())
     }
 
     /// Block 3: detecting broker credential mint succeeds when all companion variables are present.

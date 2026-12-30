@@ -2681,6 +2681,7 @@ dependencies = [
  "reqwest",
  "rustix",
  "sandy-api",
+ "sandy-broker-client",
  "sandy-conn",
  "sandy-control-proto",
  "sandy-egress-proxy",

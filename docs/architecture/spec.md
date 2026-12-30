@@ -318,8 +318,10 @@ sequenceDiagram
   - **Write access** is derived from the lease scope, `scope.permissions.contents == "write"`, not from a separate
     envelope flag. No permissions, or `contents` absent or `read`, means read-only.
   - **Placement.** sandyd places the run only on a host that declares `egress_proxy`, `broker_credential_mint` and
-    `proxy_credentials`. A host declares `proxy_credentials` only with a valid broker configuration, a non-blank
-    `SANDY_CRED_CA` (the one CA the proxy trusts for the broker) and the egress proxy on a VM job. With no such host the
+    `proxy_credentials`. A host declares `proxy_credentials` only with a valid broker configuration, a `SANDY_CRED_CA`
+    that names a readable PEM file of one or more valid certificates (the only roots the proxy trusts for the broker; a
+    bundle is fine, the broker's root may sit anywhere in it, and an empty file or any malformed entry fails closed)
+    and the egress proxy on a VM job. With no such host the
     Submit is refused.
   - **Refusals.** A Submit whose profile has `delivery = proxy` and that names `credential` or `secrets` is refused,
     since those are the channels that stage a credential into the guest.

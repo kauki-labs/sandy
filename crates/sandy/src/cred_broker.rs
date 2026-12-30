@@ -43,7 +43,7 @@ pub struct BrokerConfig {
     pub cert_path: PathBuf,
     /// Path to the mTLS client private key PEM (must be 0600 owned by current user).
     pub key_path: PathBuf,
-    /// Path to the CA certificate PEM.
+    /// Path to the CA certificate PEM file (one or more certificates).
     pub ca_path: Option<PathBuf>,
     /// Target credential name in the broker (defaults to "api.github.com").
     pub target: String,
