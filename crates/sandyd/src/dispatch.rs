@@ -458,6 +458,9 @@ pub struct JobRegistry {
     /// Daemon-minted job credentials (#481). `None` refuses any Submit naming a
     /// credential.
     credentials: Option<Arc<JobCredentials>>,
+    /// The identity profiles a Submit may name and the egress presets they bound (#973). `None` refuses any Submit
+    /// naming a profile.
+    profiles: Option<(Arc<sandy::IdentityProfiles>, Arc<sandy::EgressPresets>)>,
 }
 
 impl JobRegistry {
@@ -472,7 +475,22 @@ impl JobRegistry {
             authority: SharedCapAuthority::new(LocalCapAuthority::new(CAP_TTL)?),
             retention: TERMINAL_RETENTION,
             credentials: None,
+            profiles: None,
         })
+    }
+
+    /// Let a Submit name a profile from `profiles`, whose `egress_preset` resolves in `presets` (#973). The daemon
+    /// checks every preset at start ([`sandy::IdentityProfiles::check_presets`]).
+    #[must_use]
+    pub fn with_profiles(mut self, profiles: Arc<sandy::IdentityProfiles>, presets: Arc<sandy::EgressPresets>) -> Self {
+        self.profiles = Some((profiles, presets));
+        self
+    }
+
+    /// The profiles and presets a Submit may name, when configured.
+    #[must_use]
+    pub fn profiles(&self) -> Option<(&sandy::IdentityProfiles, &sandy::EgressPresets)> {
+        self.profiles.as_ref().map(|(p, e)| (p.as_ref(), e.as_ref()))
     }
 
     /// Mint, hold, and revoke job credentials through `credentials` (#481).

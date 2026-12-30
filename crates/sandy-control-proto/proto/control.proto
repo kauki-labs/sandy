@@ -167,6 +167,10 @@ message SubmitRequest {
   optional string client_id = 12;
   // Opt into exposing an ACP host Unix socket bridge for VM jobs.
   bool acp = 13;
+  // An identity profile name from `SANDY_PROFILES` (#973, OI-2). Never a secret. When the profile names an
+  // `egress_preset`, the job's egress policy is that preset, narrowed by `egress` when `egress` names a subset; a rule
+  // outside the preset refuses the Submit before any row is written. Absent keeps today's free-form `egress`.
+  optional string profile = 14;
 }
 
 // A job's egress allow-list: the only destinations the guest may reach.

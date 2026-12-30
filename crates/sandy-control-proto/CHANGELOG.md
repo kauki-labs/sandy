@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SubmitRequest.profile`: an optional identity profile name whose `egress_preset` bounds the job's egress ([#973](https://github.com/kauki-labs/sandy/issues/973))
+
 ## [0.1.1](https://github.com/kauki-labs/sandy/releases/tag/sandy-control-proto-v0.1.1) - 2026-10-27
 
 ### Added

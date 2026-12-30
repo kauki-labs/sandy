@@ -360,6 +360,7 @@ mod tests {
                     cred_capabilities: Vec::new(),
                     egress: None,
                     acp: false,
+                    profile: None,
                 })),
             },
         )
@@ -523,6 +524,7 @@ mod tests {
                     cred_capabilities: Vec::new(),
                     egress: None,
                     acp: false,
+                    profile: None,
                 })),
             },
         )
@@ -600,6 +602,7 @@ mod tests {
                     cred_capabilities: Vec::new(),
                     egress: None,
                     acp: false,
+                    profile: None,
                 })),
             },
         )

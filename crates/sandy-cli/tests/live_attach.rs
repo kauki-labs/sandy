@@ -196,6 +196,7 @@ async fn submit(
             cred_capabilities: Vec::new(),
             egress: None,
             acp: false,
+            profile: None,
         }),
     )
     .await

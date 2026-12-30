@@ -194,15 +194,48 @@ fn is_bidi_control(c: char) -> bool {
     matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-fn validate_spec(spec: &EnvironmentSpec) -> Result<(), String> {
-    if !token_ok(&spec.profile, MAX_PROFILE) {
+/// Check the shape of a requested profile name, for an environment and a job Submit (#973) alike. The message never
+/// repeats the name.
+pub(crate) fn validate_profile_name(profile: &str) -> Result<(), String> {
+    if !token_ok(profile, MAX_PROFILE) {
         return Err(format!(
             "profile must be 1 to {MAX_PROFILE} letters, digits, '-', '_' or '.'"
         ));
     }
-    if looks_like_secret(&spec.profile) {
+    if looks_like_secret(profile) {
         return Err("profile names an identity profile; it must not look like a credential".to_owned());
     }
+    Ok(())
+}
+
+/// How many environments not yet `Deleted` name a profile bound by an `egress_preset` (#973). An environment runs
+/// behind no egress boundary, and the launch driver re-resolves the profile on every provision and resume, so the
+/// daemon refuses to start while any exists: profiles are read once at start, so this is the only way a live
+/// environment's profile gains a preset. A row that does not decode, or whose profile is gone, is left to the driver,
+/// which fails it: one corrupt row must not stop the daemon.
+///
+/// # Errors
+/// [`EnvironmentStoreError`] if the table cannot be read at all.
+pub fn count_preset_bound(store: &EnvironmentStore) -> Result<usize, EnvironmentStoreError> {
+    let Some(profiles) = store.profiles() else {
+        return Ok(0);
+    };
+    Ok(store
+        .list_each()?
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|row| row.state != EnvironmentState::Deleted)
+        .filter_map(|row| EnvironmentSpec::decode(row.spec.as_slice()).ok())
+        .filter(|spec| {
+            profiles
+                .resolve(&spec.profile)
+                .is_ok_and(|profile| profile.egress_preset().is_some())
+        })
+        .count())
+}
+
+fn validate_spec(spec: &EnvironmentSpec) -> Result<(), String> {
+    validate_profile_name(&spec.profile)?;
     if !spec.size.is_empty() && !token_ok(&spec.size, MAX_SIZE) {
         return Err(format!(
             "size must be empty or 1 to {MAX_SIZE} letters, digits, '-', '_' or '.'"
@@ -367,10 +400,17 @@ async fn create(
             "no identity profile registry is configured; set SANDY_PROFILES to create an environment",
         );
     };
-    if profiles.resolve(&spec.profile).is_err() {
+    let Ok(profile) = profiles.resolve(&spec.profile) else {
         return refuse(
             EnvironmentErrorCode::InvalidArgument,
             "the profile is not in the registry",
+        );
+    };
+    // #973: an environment runs behind no egress boundary yet, so a preset would bound nothing.
+    if profile.egress_preset().is_some() {
+        return refuse(
+            EnvironmentErrorCode::InvalidArgument,
+            "the profile names an egress_preset, which environments do not enforce yet; use a profile without one",
         );
     }
     let new_id = format!("env-{}", uuid::Uuid::new_v4().simple());
@@ -1174,6 +1214,70 @@ mod tests {
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         assert!(row.is_none(), "a refused create must write no row");
+        Ok(())
+    }
+
+    /// #973: an environment applies no egress boundary, so a profile bound by a preset is refused rather than run with
+    /// open egress. The reply names the field, not the preset.
+    #[tokio::test]
+    async fn a_profile_with_an_egress_preset_is_refused_for_an_environment() -> Result<()> {
+        let text = r#"{"profiles":[{"name":"harness","credential":"c","targets":["o/r"],"capabilities":["read_code"],"egress_preset":"forge-secret"}]}"#;
+        let profiles = sandy::IdentityProfiles::parse(text).context("profiles")?;
+        let s = Arc::new(EnvironmentStore::open_in_memory()?.with_profiles(Arc::new(profiles)));
+        let message = refusal_message(&s, create_op("k", "harness")).await?;
+        assert!(
+            message.contains("egress_preset") && !message.contains("forge-secret"),
+            "{message}"
+        );
+        let row = blocking(&s, |s| s.get_by_request_id("k"))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(row.is_none(), "a refused create must write no row");
+        Ok(())
+    }
+
+    /// #973: an environment created before its profile gained a preset is counted, so the daemon refuses to start
+    /// instead of reprovisioning it with open egress. A deleted one is not counted.
+    #[test]
+    fn a_live_environment_whose_profile_gained_a_preset_is_counted() -> Result<()> {
+        let text = r#"{"profiles":[
+            {"name":"harness","credential":"c","targets":["o/r"],"capabilities":["read_code"],"egress_preset":"forge"},
+            {"name":"other","credential":"c","targets":["o/r"],"capabilities":["read_code"]}
+        ]}"#;
+        let profiles = sandy::IdentityProfiles::parse(text).context("profiles")?;
+        let s = EnvironmentStore::open_in_memory()?.with_profiles(Arc::new(profiles));
+        assert_eq!(count_preset_bound(&s)?, 0);
+        let bound = ephemeral().encode_to_vec();
+        let free = EnvironmentSpec {
+            profile: "other".to_owned(),
+            ..ephemeral()
+        }
+        .encode_to_vec();
+        s.create_for("k1", "env-1", &bound, SPEC_ENCODING, true)?;
+        s.create_for("k2", "env-2", &free, SPEC_ENCODING, true)?;
+        assert_eq!(count_preset_bound(&s)?, 1);
+        s.delete("env-1")?;
+        assert_eq!(count_preset_bound(&s)?, 0);
+        Ok(())
+    }
+
+    /// #973 review: a row that does not decode is left to the driver; it must not make the startup check fail.
+    #[test]
+    fn a_corrupt_row_does_not_fail_the_preset_check() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("env.db");
+        let free = EnvironmentSpec {
+            profile: "other".to_owned(),
+            ..ephemeral()
+        }
+        .encode_to_vec();
+        EnvironmentStore::open(&path)?.create_for("k1", "env-1", &free, SPEC_ENCODING, true)?;
+        rusqlite::Connection::open(&path)?.execute(
+            "UPDATE environments SET state = 'bogus' WHERE environment_id = 'env-1'",
+            (),
+        )?;
+        let s = EnvironmentStore::open(&path)?.with_profiles(crate::test_support::test_profiles());
+        assert_eq!(count_preset_bound(&s)?, 0);
         Ok(())
     }
 
