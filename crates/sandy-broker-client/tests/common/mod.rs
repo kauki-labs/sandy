@@ -199,8 +199,13 @@ impl FakeBroker {
     pub fn start(pki: &Pki, handler: impl Fn(&Recorded) -> Reply + Send + Sync + 'static) -> anyhow::Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(pki.ca_der.clone())?;
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
-        let config = rustls::ServerConfig::builder()
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no default crypto provider installed"))?;
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build()?;
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![pki.server_cert_der.clone()], pki.server_key_der.clone_key())?;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));

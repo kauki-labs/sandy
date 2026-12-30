@@ -106,11 +106,17 @@ impl FakeBroker {
             .add(bundle.ca_cert_der.clone())
             .map_err(|e| anyhow::anyhow!("add client root: {e}"))?;
 
-        let client_verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_roots))
-            .build()
-            .map_err(|e| anyhow::anyhow!("build client verifier: {e}"))?;
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no default crypto provider installed"))?;
+        let client_verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+                .build()
+                .map_err(|e| anyhow::anyhow!("build client verifier: {e}"))?;
 
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("select protocol versions: {e}"))?
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(vec![bundle.server_cert_der.clone()], bundle.server_key_der.clone_key())
             .map_err(|e| anyhow::anyhow!("build server config: {e}"))?;
