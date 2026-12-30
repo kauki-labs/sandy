@@ -27,6 +27,13 @@ use zeroize::Zeroizing;
 
 use crate::credential::{CredentialSet, normalize_prefix};
 
+/// Where the upstream client finds the host's root store, named in its start-up error.
+#[cfg(target_os = "macos")]
+const ROOT_STORE_HINT: &str = "needs the system keychain's trust settings; SSL_CERT_FILE is ignored on macOS";
+/// Where the upstream client finds the host's root store, named in its start-up error.
+#[cfg(not(target_os = "macos"))]
+const ROOT_STORE_HINT: &str = "needs a system root store, or SSL_CERT_FILE or SSL_CERT_DIR";
+
 /// Type-erased boxed response body for LLM proxy responses.
 pub type BoxedBody = BoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 
@@ -568,10 +575,9 @@ impl LlmProxy {
             .build()
             .map_err(|e| {
                 // reqwest's own text is only "builder error"; the cause is in the source chain.
-                // Upstreams are verified against the host's root store, which the proxy loads from
-                // the system paths or `SSL_CERT_FILE`; without one it cannot start.
-                let mut text =
-                    format!("building the upstream HTTPS client (needs a system root store or SSL_CERT_FILE): {e}");
+                // Upstreams are verified against the host's root store; without one the proxy
+                // cannot start.
+                let mut text = format!("building the upstream HTTPS client ({ROOT_STORE_HINT}): {e}");
                 let mut source = Error::source(&e);
                 while let Some(cause) = source {
                     text.push_str(": ");
