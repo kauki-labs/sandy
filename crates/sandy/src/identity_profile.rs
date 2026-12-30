@@ -8,6 +8,8 @@ use sandy_api::cred::{Capability, Scope, Target};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
+use crate::egress_preset::EgressPresets;
+
 /// The longest profile or trust root name. The same bound sandyd applies to a request's `profile` field.
 const MAX_NAME: usize = 64;
 
@@ -22,7 +24,15 @@ const MAX_PROFILES: usize = 1024;
 const MAX_LIST: usize = 256;
 
 /// The keys of a profile entry.
-const FIELDS: &[&str] = &["name", "credential", "targets", "capabilities", "service_secrets"];
+const FIELDS: &[&str] = &[
+    "name",
+    "credential",
+    "targets",
+    "capabilities",
+    "service_secrets",
+    "egress_preset",
+    "delivery",
+];
 
 /// Prefixes of well-known credential formats. A name must never be, or carry, a credential. Mirrors the list in
 /// `crates/sandyd/src/environment.rs`, which checks a request's `profile`; one shared rule is a follow-up.
@@ -76,6 +86,16 @@ pub enum IdentityProfileError {
     Unknown,
 }
 
+/// How a profile's credential reaches the run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Delivery {
+    /// The token is staged into the guest, as before the proxy credential injection package (INV-7).
+    #[default]
+    Staged,
+    /// The host egress proxy holds and injects the credential; the guest holds none (INV-1).
+    Proxy,
+}
+
 /// One named identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityProfile {
@@ -83,6 +103,8 @@ pub struct IdentityProfile {
     credential: String,
     scope: Scope,
     service_secrets: Vec<String>,
+    egress_preset: Option<String>,
+    delivery: Delivery,
 }
 
 impl IdentityProfile {
@@ -109,6 +131,18 @@ impl IdentityProfile {
     pub fn service_secrets(&self) -> &[String] {
         &self.service_secrets
     }
+
+    /// The name of the egress preset that bounds this profile's runs, if the profile names one.
+    #[must_use]
+    pub fn egress_preset(&self) -> Option<&str> {
+        self.egress_preset.as_deref()
+    }
+
+    /// How the credential reaches the run: [`Delivery::Staged`] unless the profile opts in to the proxy.
+    #[must_use]
+    pub const fn delivery(&self) -> Delivery {
+        self.delivery
+    }
 }
 
 /// The parsed registry.
@@ -124,29 +158,25 @@ impl IdentityProfiles {
     ///
     /// The first problem found, as an [`IdentityProfileError`].
     pub fn parse(text: &str) -> Result<Self, IdentityProfileError> {
+        let profiles = Self::parse_unenforced(text)?;
+        profiles.reject_unenforced_settings()?;
+        Ok(profiles)
+    }
+
+    /// Parse like [`Self::parse`] but accept `delivery = "proxy"` and `egress_preset`, which nothing enforces yet.
+    /// For tests of the parser, the preset registry and `effective_allow`; the daemon must use [`Self::parse`].
+    ///
+    /// # Errors
+    ///
+    /// The first problem found, as an [`IdentityProfileError`].
+    #[doc(hidden)]
+    pub fn parse_unenforced(text: &str) -> Result<Self, IdentityProfileError> {
         if text.len() > MAX_REGISTRY_BYTES {
             return Err(IdentityProfileError::Malformed(format!(
                 "the registry is too large (at most {MAX_REGISTRY_BYTES} bytes)"
             )));
         }
-        // Walk a `Value` by hand: serde's own messages repeat the offending value, and this text reaches logs.
-        let Strict(value) = serde_json::from_str(text).map_err(|err| {
-            // Only the text this module chose: serde's own message may repeat a value.
-            if err.to_string().starts_with(DUPLICATE_KEY) {
-                return IdentityProfileError::Malformed(format!(
-                    "{DUPLICATE_KEY} at line {} column {}",
-                    err.line(),
-                    err.column()
-                ));
-            }
-            let what = match err.classify() {
-                serde_json::error::Category::Syntax => "syntax error",
-                serde_json::error::Category::Eof => "unexpected end of input",
-                serde_json::error::Category::Data => "unexpected data",
-                serde_json::error::Category::Io => "read error",
-            };
-            IdentityProfileError::Malformed(format!("{what} at line {} column {}", err.line(), err.column()))
-        })?;
+        let value = strict_json(text).map_err(IdentityProfileError::Malformed)?;
         let Some(top) = value.as_object() else {
             return Err(IdentityProfileError::Malformed(
                 "the top level must be an object".to_owned(),
@@ -179,6 +209,46 @@ impl IdentityProfiles {
         Ok(Self { profiles })
     }
 
+    /// Refuse a profile that sets a field no code enforces yet, so the operator's setting cannot fail open
+    /// (`delivery = "proxy"` would still stage the raw token, a preset would not narrow egress).
+    /// REMOVE this guard, and its call in [`Self::parse`], when sandy#973 (preset wiring) and sandy#954
+    /// (proxy delivery) land.
+    fn reject_unenforced_settings(&self) -> Result<(), IdentityProfileError> {
+        for (index, profile) in self.profiles.iter().enumerate() {
+            let at = format!("#{index}");
+            if profile.delivery == Delivery::Proxy {
+                return Err(invalid(
+                    &at,
+                    "delivery is not enforced yet; remove it or leave it \"staged\"",
+                ));
+            }
+            if profile.egress_preset.is_some() {
+                return Err(invalid(&at, "egress_preset is not enforced yet; remove it"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that every `egress_preset` a profile names exists in `presets`. The daemon runs it at start, so a profile
+    /// can never name a preset that is missing when a run needs it.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityProfileError::Invalid`] for the first profile naming an unknown preset, by position, never by value.
+    pub fn check_presets(&self, presets: &EgressPresets) -> Result<(), IdentityProfileError> {
+        for (index, profile) in self.profiles.iter().enumerate() {
+            if let Some(name) = profile.egress_preset()
+                && presets.get(name).is_none()
+            {
+                return Err(invalid(
+                    &format!("#{index}"),
+                    "egress_preset names no preset in the egress preset registry (SANDY_EGRESS_PRESETS)",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The profile called `name`.
     ///
     /// # Errors
@@ -194,6 +264,25 @@ impl IdentityProfiles {
 
 /// The text of the error a repeated key raises. [`IdentityProfiles::parse`] matches on it, so it is fixed here.
 const DUPLICATE_KEY: &str = "duplicate key";
+
+/// Parse `text` as JSON, refusing a repeated key. The error is text this module chose, never serde's own message, which
+/// may repeat a value from the file. Shared with the egress preset registry.
+pub(crate) fn strict_json(text: &str) -> Result<Value, String> {
+    // Walk a `Value` by hand: serde's own messages repeat the offending value, and this text reaches logs.
+    let Strict(value) = serde_json::from_str(text).map_err(|err| {
+        if err.to_string().starts_with(DUPLICATE_KEY) {
+            return format!("{DUPLICATE_KEY} at line {} column {}", err.line(), err.column());
+        }
+        let what = match err.classify() {
+            serde_json::error::Category::Syntax => "syntax error",
+            serde_json::error::Category::Eof => "unexpected end of input",
+            serde_json::error::Category::Data => "unexpected data",
+            serde_json::error::Category::Io => "read error",
+        };
+        format!("{what} at line {} column {}", err.line(), err.column())
+    })?;
+    Ok(value)
+}
 
 /// A JSON value that refuses a repeated key in any object. `serde_json::Value` keeps the last of two equal keys, so
 /// the file a reviewer reads could differ from the registry that loads.
@@ -267,7 +356,7 @@ fn invalid(at: &str, reason: impl Into<String>) -> IdentityProfileError {
 
 /// A name for a trust root or a profile: letters, digits, `-`, `_` and `.`, starting with a letter or digit so
 /// that `.` and `..` are never a name.
-fn name_ok(s: &str) -> bool {
+pub(crate) fn name_ok(s: &str) -> bool {
     s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && s.len() <= MAX_NAME
         && s.bytes()
@@ -301,7 +390,7 @@ fn target_ok(s: &str) -> bool {
 
 /// Whether `s` has the shape of a credential: a well-known prefix, or a long run of hex digits. A best-effort check,
 /// not a guarantee: a secret in a shape this does not know passes, so the registry file must hold names only.
-fn looks_like_secret(s: &str) -> bool {
+pub(crate) fn looks_like_secret(s: &str) -> bool {
     let known_prefix = SECRET_PREFIXES
         .iter()
         .any(|p| s.starts_with(p) && s.len() >= p.len() + 8);
@@ -317,7 +406,7 @@ fn secret_name_ok(s: &str) -> bool {
 }
 
 /// The strings of an array, or `None` when the value is not an array of strings.
-fn strings(value: &Value) -> Option<Vec<&str>> {
+pub(crate) fn strings(value: &Value) -> Option<Vec<&str>> {
     value.as_array()?.iter().map(Value::as_str).collect()
 }
 
@@ -416,6 +505,24 @@ fn parse_entry(index: usize, entry: &Value) -> Result<IdentityProfile, IdentityP
         }
     }
 
+    let egress_preset = match fields.get("egress_preset") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some(preset) if name_ok(preset) && !looks_like_secret(preset) => Some(preset.to_owned()),
+            _ => {
+                return Err(invalid(
+                    &at,
+                    format!("egress_preset must be a preset name of 1 to {MAX_NAME} letters, digits, '-', '_' or '.'"),
+                ));
+            }
+        },
+    };
+    let delivery = match fields.get("delivery").map(Value::as_str) {
+        None | Some(Some("staged")) => Delivery::Staged,
+        Some(Some("proxy")) => Delivery::Proxy,
+        Some(_) => return Err(invalid(&at, "delivery must be \"staged\" or \"proxy\"")),
+    };
+
     Ok(IdentityProfile {
         name: name.to_owned(),
         credential: credential.to_owned(),
@@ -424,6 +531,8 @@ fn parse_entry(index: usize, entry: &Value) -> Result<IdentityProfile, IdentityP
             capabilities,
         },
         service_secrets,
+        egress_preset,
+        delivery,
     })
 }
 
@@ -864,6 +973,115 @@ mod tests {
                 other => anyhow::bail!("{credential:?}: expected Invalid, got {other:?}"),
             }
         }
+        Ok(())
+    }
+
+    fn with_fields(extra: &Value) -> String {
+        let mut entry = valid_entry();
+        if let (Some(entry), Some(extra)) = (entry.as_object_mut(), extra.as_object()) {
+            entry.extend(extra.clone());
+        }
+        registry(&entry)
+    }
+
+    #[test]
+    fn a_profile_without_the_new_fields_stays_staged_with_no_preset() -> anyhow::Result<()> {
+        let profiles = IdentityProfiles::parse(VALID).context("parse")?;
+        let dev = profiles.resolve("dev").context("resolve dev")?;
+        assert_eq!(dev.egress_preset(), None);
+        assert_eq!(dev.delivery(), Delivery::Staged);
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_names_an_egress_preset_and_a_delivery() -> anyhow::Result<()> {
+        let text = with_fields(&json!({"egress_preset": "forge", "delivery": "proxy"}));
+        let profiles = IdentityProfiles::parse_unenforced(&text).context("parse")?;
+        let dev = profiles.resolve("dev").context("resolve dev")?;
+        assert_eq!(dev.egress_preset(), Some("forge"));
+        assert_eq!(dev.delivery(), Delivery::Proxy);
+        let text = with_fields(&json!({"delivery": "staged"}));
+        let profiles = IdentityProfiles::parse(&text).context("parse")?;
+        assert_eq!(profiles.resolve("dev").context("dev")?.delivery(), Delivery::Staged);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_egress_preset_or_delivery_is_refused_and_never_echoed() -> anyhow::Result<()> {
+        let bad = [
+            json!({"egress_preset": SECRET}),
+            json!({"egress_preset": ""}),
+            json!({"egress_preset": "has space"}),
+            json!({"egress_preset": "a".repeat(65)}),
+            json!({"egress_preset": 7}),
+            json!({"egress_preset": ["forge"]}),
+            json!({"delivery": "Proxy"}),
+            json!({"delivery": SECRET}),
+            json!({"delivery": ""}),
+            json!({"delivery": true}),
+        ];
+        for extra in bad {
+            let err = refused(&with_fields(&extra))?;
+            assert!(matches!(err, IdentityProfileError::Invalid { .. }), "{extra}: {err}");
+            assert!(!err.to_string().contains(SECRET), "{extra}: {err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_setting_delivery_proxy_is_refused_until_it_is_enforced() -> anyhow::Result<()> {
+        let err = refused(&with_fields(&json!({"delivery": "proxy"})))?;
+        assert!(
+            matches!(&err, IdentityProfileError::Invalid { at, .. } if at == "#0"),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("delivery") && text.contains("not enforced"), "{text}");
+        assert!(!text.contains("proxy"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_setting_an_egress_preset_is_refused_until_it_is_enforced() -> anyhow::Result<()> {
+        let err = refused(&with_fields(&json!({"egress_preset": "forge"})))?;
+        assert!(
+            matches!(&err, IdentityProfileError::Invalid { at, .. } if at == "#0"),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("egress_preset") && text.contains("not enforced"),
+            "{text}"
+        );
+        assert!(!text.contains("forge"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_staged_profile_with_no_preset_is_accepted() -> anyhow::Result<()> {
+        IdentityProfiles::parse(&with_fields(&json!({"delivery": "staged"}))).context("staged")?;
+        IdentityProfiles::parse(VALID).context("defaults")?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_naming_an_unknown_preset_fails_the_check_without_naming_it() -> anyhow::Result<()> {
+        let presets =
+            EgressPresets::parse(r#"{"presets":[{"name":"forge","allow":["github.com:443"]}]}"#).context("presets")?;
+        let ok = IdentityProfiles::parse_unenforced(&with_fields(&json!({"egress_preset": "forge"}))).context("ok")?;
+        ok.check_presets(&presets).context("known preset")?;
+        let none = IdentityProfiles::parse(VALID).context("none")?;
+        none.check_presets(&presets).context("no preset named")?;
+
+        let missing = IdentityProfiles::parse_unenforced(&with_fields(&json!({"egress_preset": "nowhere"})))
+            .context("missing")?;
+        let err = missing.check_presets(&presets).err().context("must refuse")?;
+        assert!(
+            matches!(&err, IdentityProfileError::Invalid { at, .. } if at == "#0"),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(text.contains("egress_preset") && !text.contains("nowhere"), "{text}");
         Ok(())
     }
 }

@@ -36,6 +36,7 @@ mod cred_broker;
 mod cred_github;
 mod discovery;
 mod egress;
+mod egress_preset;
 mod fs_type;
 mod gc;
 mod identity_profile;
@@ -72,9 +73,10 @@ pub use egress::{
     AllowList, EgressApplier, EgressError, EgressOs, EgressOutcome, EgressPlan, EgressRule, enforce,
     macos_egress_statement, plan_egress, to_nftables, validate_egress_hosts,
 };
+pub use egress_preset::{EgressPreset, EgressPresetError, EgressPresets};
 pub use fs_type::{detect_fs_type, is_networked_fs};
 pub use gc::{StagedImage, plan_eviction};
-pub use identity_profile::{IdentityProfile, IdentityProfileError, IdentityProfiles};
+pub use identity_profile::{Delivery, IdentityProfile, IdentityProfileError, IdentityProfiles};
 pub use metrics::{RunMetrics, RunPhase};
 pub use nix::{Hypervisor, Share, StoreBacking, Topology, parse_topology, topology, topology_until};
 pub use outputs::{
