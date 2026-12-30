@@ -6819,6 +6819,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_submit_with_acp_to_remote_host_leaves_dispatch_acp_socket_none() -> anyhow::Result<()> {
+        let (store, registry, host_registry) = (new_store(), new_registry(), new_host_registry());
+        let peer_ip: std::net::IpAddr = "100.64.0.8".parse().context("peer ip literal")?;
+        let capabilities = sandy_executor_proto::Capabilities {
+            shares_submitter_filesystem: false,
+            acp_bridge: true,
+            ..vm_untrusted_host_capabilities()
+        };
+        let mut dispatch_rx = register_test_host(&host_registry, "remote-ws01", peer_ip, capabilities);
+
+        let forward_back: std::net::SocketAddr = "100.64.0.1:9000".parse().context("forward_back literal")?;
+        let mut request = submit_req_untrusted_flake(1);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.acp = true;
+        }
+        let response = handle(
+            &store,
+            &registry,
+            &host_registry,
+            Some(forward_back),
+            test_session(),
+            request,
+        )
+        .await?;
+        let (job_id, acp_socket) = match response.result {
+            Some(control_response::Result::Submit(SubmitResponse { job_id, acp_socket, .. })) => (job_id, acp_socket),
+            other => anyhow::bail!("expected Submit response, got {other:?}"),
+        };
+        assert_eq!(
+            acp_socket, None,
+            "hosted sandyd must not allocate a pod-local acp_socket for a remote executor"
+        );
+
+        let dispatch = dispatch_rx.recv().await.expect("host should receive dispatch");
+        assert!(dispatch.acp, "dispatch.acp must be true");
+        assert_eq!(
+            dispatch.acp_socket, None,
+            "remote executor must allocate acp.sock under its own SANDY_ACP_SOCKET_DIR"
+        );
+
+        let status = handle(
+            &store,
+            &registry,
+            &host_registry,
+            Some(forward_back),
+            test_session(),
+            req(2, control_request::Op::Status(StatusRequest { job_id })),
+        )
+        .await?;
+        match status.result {
+            Some(control_response::Result::Status(StatusResponse { acp_socket, .. })) => {
+                assert_eq!(acp_socket, None);
+            }
+            other => anyhow::bail!("expected Status response, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_submit_with_acp_refuses_process_jobs_before_allocating_or_inserting() -> anyhow::Result<()> {
         let (store, registry, host_registry) = (new_store(), new_registry(), new_host_registry());
         let peer_ip: std::net::IpAddr = "100.64.0.7".parse().context("peer ip literal")?;
