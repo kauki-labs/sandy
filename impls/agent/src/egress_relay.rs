@@ -166,15 +166,20 @@ fn valid_forge_target(target: &str) -> bool {
     let Some((owner, repo)) = target.split_once('/') else {
         return false;
     };
-    // The proxy's rules: owner at most 39, repo at most 100, no `.git` suffix (the rewrite adds
-    // none, and git appends its own).
+    // The proxy's rules: owner at most 39 of `A-Za-z0-9-`; repo at most 100 of `A-Za-z0-9._-`, a
+    // leading dot allowed (`.github`) but not `.` or `..`; no `.git` suffix (the rewrite adds none,
+    // and git appends its own).
     let name = |s: &str, max: usize, extra: &[u8]| {
         (1..=max).contains(&s.len())
-            && !s.starts_with(['-', '.'])
+            && !s.starts_with('-')
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || extra.contains(&b))
     };
-    name(owner, 39, &[]) && name(repo, 100, b"._") && !repo.to_ascii_lowercase().ends_with(".git")
+    name(owner, 39, &[])
+        && name(repo, 100, b"._")
+        && repo != "."
+        && repo != ".."
+        && !repo.to_ascii_lowercase().ends_with(".git")
 }
 
 /// The pinned forge origin the guest's git rewrites to the proxy's `/forge/git` route.
@@ -196,12 +201,12 @@ pub fn forge_git_env(
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let start: usize = match existing_count {
+    // git reads an empty count as zero.
+    let start: usize = match existing_count.map(str::trim) {
+        Some("") | None => 0,
         Some(raw) => raw
-            .trim()
             .parse()
             .map_err(|_| "GIT_CONFIG_COUNT in the environment is not a number".to_string())?,
-        None => 0,
     };
     let mut vars = Vec::with_capacity(targets.len() * 2 + 1);
     for (n, target) in (start..).zip(targets) {
