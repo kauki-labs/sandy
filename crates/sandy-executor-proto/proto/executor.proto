@@ -217,6 +217,11 @@ message Capabilities {
   // When declared, the orchestrator dispatches credential requests as a scoped `CredentialSpec` without requiring
   // `shares_submitter_filesystem` and without carrying any token bytes across the management link (INV-5, INV-6).
   bool broker_credential_mint = 11;
+  // Whether this host-executor honours `Dispatch.proxy_credentials` (#954, #982): its egress proxy leases a
+  // `delivery = proxy` profile's credential with the host's runner certificate, trusting only `SANDY_CRED_CA`. A host
+  // that predates this field decodes false, so the orchestrator never places a proxy delivery run on an executor that
+  // would drop the spec and run with no lease.
+  bool proxy_credentials = 12;
 }
 
 // Declares this host's identity and what it can run.

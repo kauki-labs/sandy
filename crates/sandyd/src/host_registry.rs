@@ -791,6 +791,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 
@@ -807,6 +808,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 

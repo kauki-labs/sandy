@@ -300,10 +300,11 @@ fn apply_profile_egress(submit: &mut SubmitRequest, registry: &JobRegistry) -> O
 }
 
 /// Resolve a `delivery = proxy` profile's lease for the host egress proxy (Block 7, INV-1). Runs after
-/// [`apply_profile_egress`], which checked the profile name. A run with such a profile gets an egress policy even when
-/// its profile names no preset (deny-all), so the proxy that holds the lease always runs, and it may name neither a
-/// `credential` nor `secrets`: those are the channels that stage a credential into the guest's secret share. `inputs`,
-/// argv and env stay the submitter's own data. `Ok(None)` for no profile or the default delivery: unchanged (INV-7).
+/// [`apply_profile_egress`], which checked the profile name and set the preset or request policy. A run with such a
+/// profile gets deny-all when neither supplied one, so the proxy that holds the lease always runs, and it may name
+/// neither a `credential` nor `secrets`: those are the channels that stage a credential into the guest's secret share.
+/// `inputs`, argv and env stay the submitter's own data. `Ok(None)` for no profile or the default delivery: unchanged
+/// (INV-7).
 fn proxy_delivery(
     submit: &mut SubmitRequest,
     registry: &JobRegistry,
@@ -3657,6 +3658,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 
@@ -5011,10 +5013,11 @@ mod tests {
         ))
     }
 
-    /// A VM host that runs the egress proxy and holds a broker runner certificate.
+    /// A VM host that runs the egress proxy, holds a broker runner certificate and honours proxy credentials.
     fn proxy_host() -> sandy_executor_proto::Capabilities {
         sandy_executor_proto::Capabilities {
             broker_credential_mint: true,
+            proxy_credentials: true,
             ..egress_host(true)
         }
     }
@@ -5119,6 +5122,39 @@ mod tests {
         let request = submit_req_with_profile(Some("agent"), None);
         let run = run_profile_submit_on(registry_with_proxy_profiles()?, request, egress_host(true)).await?;
         assert_profile_refused("no broker host", &run, "broker_credential_mint", &["agent"])
+    }
+
+    /// #982: an executor that predates `proxy_credentials` would drop the spec and run with no lease. A broker host
+    /// that does not declare the bit is never chosen for a proxy run, and the Submit is refused before any row.
+    #[tokio::test]
+    async fn a_proxy_profile_with_no_proxy_credentials_host_is_refused() -> anyhow::Result<()> {
+        let request = submit_req_with_profile(Some("agent"), None);
+        let older = sandy_executor_proto::Capabilities {
+            proxy_credentials: false,
+            ..proxy_host()
+        };
+        let run = run_profile_submit_on(registry_with_proxy_profiles()?, request, older).await?;
+        assert_profile_refused("older executor", &run, "proxy_credentials", &["agent"])
+    }
+
+    /// Staged delivery still places on `broker_credential_mint` alone: the new bit gates proxy runs only.
+    #[tokio::test]
+    async fn a_staged_credential_still_places_on_a_broker_host_without_proxy_credentials() -> anyhow::Result<()> {
+        let mut request = submit_req_with_profile(None, None);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.credential = Some("github-main".to_owned());
+        }
+        let broker_only = sandy_executor_proto::Capabilities {
+            proxy_credentials: false,
+            ..proxy_host()
+        };
+        let run = run_profile_submit_on(registry_with_proxy_profiles()?, request, broker_only).await?;
+        let dispatch = run
+            .dispatch
+            .as_ref()
+            .with_context(|| format!("expected a dispatch, got {:?}", run.response.result))?;
+        anyhow::ensure!(dispatch.credential_spec.is_some(), "minted on the broker host");
+        Ok(())
     }
 
     /// Targets the forge route cannot serve are refused before any row, naming the field, never a value.
@@ -5539,6 +5575,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         };
         let mut dispatch_rx = register_test_host(&host_registry, "remote-host", peer_ip, untrusted_only);
 
@@ -5752,6 +5789,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 
@@ -6129,6 +6167,7 @@ mod tests {
             egress_proxy: false,
             acp_bridge: false,
             broker_credential_mint: false,
+            proxy_credentials: false,
         }
     }
 

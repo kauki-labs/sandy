@@ -806,17 +806,21 @@ async fn the_connect_path_stays_an_opaque_copy_with_credentials_held() -> Result
     let pki = Pki::new()?;
     let files = common::write_files(&pki, &pki.client)?;
     let broker = minting_broker(&pki)?;
-    // An upstream that records every byte it gets and answers with a fixed marker.
+    // An upstream that records every byte up to the client's half-close, then answers with a fixed marker. Reading to
+    // EOF, not a fixed length, catches a proxy that adds bytes of its own after the ClientHello.
     let upstream = TcpListener::bind("127.0.0.1:0").await?;
     let port = upstream.local_addr()?.port();
-    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<std::io::Result<Vec<u8>>>();
     tokio::spawn(async move {
         if let Ok((mut stream, _)) = upstream.accept().await {
-            let mut seen = vec![0_u8; CLIENT_HELLO.len()];
-            if stream.read_exact(&mut seen).await.is_ok() {
-                let _ = stream.write_all(b"upstream-says-hi").await;
-            }
-            let _ = seen_tx.send(seen);
+            let mut seen = Vec::new();
+            let read = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut seen)).await;
+            let outcome = match read {
+                Ok(Ok(_)) => stream.write_all(b"upstream-says-hi").await.map(|()| seen),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(std::io::Error::other("no EOF from the tunnel within 10 s")),
+            };
+            let _ = seen_tx.send(outcome);
         }
     });
     let mut policy: serde_json::Value =
@@ -838,8 +842,15 @@ async fn the_connect_path_stays_an_opaque_copy_with_credentials_held() -> Result
         .write_all(format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
         .await?;
     client.write_all(CLIENT_HELLO).await?;
-    let seen = tokio::time::timeout(Duration::from_secs(10), seen_rx).await??;
-    assert_eq!(seen, CLIENT_HELLO, "the ClientHello reached the upstream unchanged");
+    // Half-close: the tunnel carries the EOF to the upstream, which then knows it has every byte.
+    client.shutdown().await?;
+    let seen = tokio::time::timeout(Duration::from_secs(15), seen_rx)
+        .await??
+        .context("upstream capture")?;
+    assert_eq!(
+        seen, CLIENT_HELLO,
+        "exactly the ClientHello reached the upstream, nothing added"
+    );
     let mut reply = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut reply)).await;
     let text = String::from_utf8_lossy(&reply);

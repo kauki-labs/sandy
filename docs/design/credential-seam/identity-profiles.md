@@ -47,9 +47,10 @@ does not repeat the name. A change to the file takes effect at the next restart.
 - `delivery` (optional): `staged` (the default) or `proxy` (#954). A job Submit with a `proxy` profile stages no
   credential: sandyd resolves the profile to the broker target (`credential`), the repositories (`targets`, one GitHub
   owner's `<owner>/<repo>`) and explicit permissions (from `capabilities`), and the host egress proxy leases it with the
-  host's runner certificate before the VM boots. Such a Submit always runs behind an egress policy (deny-all when the
-  profile names no preset), is placed only on a host that declares `egress_proxy` and `broker_credential_mint`, and may
-  name neither a `credential` nor `secrets`. Environments stage their profile's token: a create naming a `proxy` profile is refused,
+  host's runner certificate before the VM boots. Such a Submit always runs behind an egress policy: the preset (narrowed
+  by the Submit's `egress`), else the Submit's own `egress`, and deny-all only when neither supplies one. It is placed
+  only on a host that declares `egress_proxy`, `broker_credential_mint` and `proxy_credentials` (an executor declares
+  the last only with `SANDY_CRED_CA` set), and may name neither a `credential` nor `secrets`. Environments stage their profile's token: a create naming a `proxy` profile is refused,
   and sandyd refuses to start while a live environment's profile sets it.
 
 ## Specification
