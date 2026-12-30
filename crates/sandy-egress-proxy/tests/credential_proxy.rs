@@ -147,11 +147,35 @@ fn spawn_at(policy: &str, extra_env: &[(&str, &str)], log_dir: &Path, sock_name:
     })
 }
 
-/// The first stdout line, or empty when the proxy exits first.
-fn first_line(child: &mut Child) -> Result<String> {
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().context("stdout")?).read_line(&mut line)?;
-    Ok(line)
+/// How long a test waits for a child's first stdout line.
+const LINE_DEADLINE: Duration = Duration::from_secs(20);
+
+/// The proxy's first stdout line, or empty when it exits first. Bounded by [`LINE_DEADLINE`].
+fn first_line(proxy: &mut Spawned) -> Result<String> {
+    first_line_of(&mut proxy.child, Some(&proxy.stderr_log))
+}
+
+/// A child's first stdout line, or empty at EOF. A child that keeps stdout open and writes
+/// nothing is killed and reaped at [`LINE_DEADLINE`], and the test fails with its stderr.
+fn first_line_of(child: &mut Child, stderr_log: Option<&Path>) -> Result<String> {
+    let stdout = child.stdout.take().context("stdout")?;
+    let (line_tx, line_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = line_tx.send(read);
+    });
+    match line_rx.recv_timeout(LINE_DEADLINE) {
+        Ok(read) => Ok(read?),
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let stderr = stderr_log
+                .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+                .unwrap_or_default();
+            anyhow::bail!("no stdout line within {LINE_DEADLINE:?}; child killed; stderr:\n{stderr}")
+        }
+    }
 }
 
 /// Assert the proxy exits 0, showing its stderr when it does not.
@@ -166,7 +190,7 @@ fn expect_clean_exit(proxy: &mut Spawned) -> Result<()> {
 
 /// Assert the proxy's first line is `READY`, showing its stderr when it is not.
 fn expect_ready(proxy: &mut Spawned) -> Result<()> {
-    let line = first_line(&mut proxy.child)?;
+    let line = first_line(proxy)?;
     if line != "READY\n" {
         let _ = wait_exit(&mut proxy.child, Duration::from_secs(5));
         let stderr = std::fs::read_to_string(&proxy.stderr_log).unwrap_or_default();
@@ -319,7 +343,7 @@ async fn proxy_should_exit_without_ready_when_the_first_fetch_fails(#[case] stat
         files.dir.path(),
     )?;
 
-    assert_eq!(first_line(&mut proxy.child)?, "", "no READY");
+    assert_eq!(first_line(&mut proxy)?, "", "no READY");
     let status = wait_exit(&mut proxy.child, Duration::from_secs(20))?;
     assert_eq!(status.code(), Some(2));
     assert!(!proxy.sock.exists(), "nothing bound");
@@ -339,7 +363,7 @@ async fn a_start_failure_after_the_fetch_should_release_the_minted_leases() -> R
         "missing/llm.sock",
     )?;
 
-    assert_eq!(first_line(&mut proxy.child)?, "", "no READY");
+    assert_eq!(first_line(&mut proxy)?, "", "no READY");
     assert_eq!(wait_exit(&mut proxy.child, Duration::from_secs(20))?.code(), Some(2));
     let mut released: Vec<String> = broker
         .recorded()
@@ -403,7 +427,7 @@ async fn a_stop_during_the_fetch_should_release_and_exit_without_ready() -> Resu
     }
 
     signal(&proxy.child, Signal::TERM)?;
-    assert_eq!(first_line(&mut proxy.child)?, "", "no READY after a stop");
+    assert_eq!(first_line(&mut proxy)?, "", "no READY after a stop");
     expect_clean_exit(&mut proxy)?;
     let released: Vec<String> = broker
         .recorded()
@@ -463,7 +487,7 @@ async fn a_host_without_a_root_store_should_exit_without_ready_and_say_so() -> R
         files.dir.path(),
     )?;
 
-    assert_eq!(first_line(&mut proxy.child)?, "", "no READY");
+    assert_eq!(first_line(&mut proxy)?, "", "no READY");
     assert_eq!(wait_exit(&mut proxy.child, Duration::from_secs(20))?.code(), Some(2));
     let stderr = std::fs::read_to_string(&proxy.stderr_log)?;
     assert!(
@@ -546,7 +570,7 @@ async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
     if let Some(path) = std::env::var_os("PATH") {
         parent.env("PATH", path);
     }
-    let mut parent = parent
+    let parent = parent
         .arg("-c")
         .arg(r#""$0" --llm-unix "$1" --allow-insecure-test < "$2" > "$3" 2>"$4" & echo $!; wait"#)
         .arg(env!("CARGO_BIN_EXE_sandy-egress-proxy"))
@@ -556,8 +580,17 @@ async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
         .arg(&err)
         .stdout(Stdio::piped())
         .spawn()?;
-    let pid: i32 = first_line(&mut parent)?.trim().parse().context("proxy pid")?;
+    // From here every early return kills and reaps the parent, and the proxy once its pid is known.
+    let mut reaper = Reaper {
+        parent: Some(parent),
+        proxy: None,
+    };
+    let pid: i32 = first_line_of(reaper.parent.as_mut().context("parent")?, Some(&err))?
+        .trim()
+        .parse()
+        .context("proxy pid")?;
     let proxy = Pid::from_raw(pid).context("proxy pid is positive")?;
+    reaper.proxy = Some(proxy);
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while !std::fs::read_to_string(&out).unwrap_or_default().contains("READY") {
@@ -569,14 +602,18 @@ async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    parent.kill()?;
-    parent.wait()?;
+    if let Some(mut parent) = reaper.parent.take() {
+        parent.kill()?;
+        parent.wait()?;
+    }
 
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let released = broker.recorded().iter().any(|r| r.method == "DELETE");
         let gone = rustix::process::test_kill_process(proxy).is_err();
         if released && gone {
+            // Exited: never signal a pid the system may hand out again.
+            reaper.proxy = None;
             break;
         }
         if Instant::now() >= deadline {
@@ -593,6 +630,24 @@ async fn an_orphaned_proxy_should_release_its_leases_and_exit() -> Result<()> {
         .collect();
     assert_eq!(released, vec!["/v1/leases/lease-1"]);
     Ok(())
+}
+
+/// Kills and reaps the orphan test's parent shell and kills its proxy, on every path out.
+struct Reaper {
+    parent: Option<Child>,
+    proxy: Option<Pid>,
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        if let Some(proxy) = self.proxy {
+            let _ = kill_process(proxy, Signal::KILL);
+        }
+        if let Some(parent) = self.parent.as_mut() {
+            let _ = parent.kill();
+            let _ = parent.wait();
+        }
+    }
 }
 
 /// Argv and environment of a running process.
