@@ -329,6 +329,15 @@ pub fn proxy_credentials_from(
             "the spec must name the lease's permissions",
         ));
     }
+    // The same re-check the staged path gives capabilities: only what a profile's capabilities render to.
+    let known = |(key, level): (&String, &String)| {
+        matches!(key.as_str(), "metadata" | "contents" | "pull_requests") && matches!(level.as_str(), "read" | "write")
+    };
+    if !spec.permissions.iter().all(known) {
+        return Err(DispatchError::ProxyCredentialsInvalid(
+            "the spec's permissions may name only metadata, contents and pull_requests, at read or write",
+        ));
+    }
     let config = BrokerConfig::from_get(&get)
         .map_err(DispatchError::CredentialBrokerUnavailable)?
         .ok_or_else(|| {

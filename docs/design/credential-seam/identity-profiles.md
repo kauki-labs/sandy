@@ -49,7 +49,7 @@ does not repeat the name. A change to the file takes effect at the next restart.
   owner's `<owner>/<repo>`) and explicit permissions (from `capabilities`), and the host egress proxy leases it with the
   host's runner certificate before the VM boots. Such a Submit always runs behind an egress policy (deny-all when the
   profile names no preset), is placed only on a host that declares `egress_proxy` and `broker_credential_mint`, and may
-  not also name a `credential`. Environments stage their profile's token: a create naming a `proxy` profile is refused,
+  name neither a `credential` nor `secrets`. Environments stage their profile's token: a create naming a `proxy` profile is refused,
   and sandyd refuses to start while a live environment's profile sets it.
 
 ## Specification

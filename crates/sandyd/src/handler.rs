@@ -301,8 +301,9 @@ fn apply_profile_egress(submit: &mut SubmitRequest, registry: &JobRegistry) -> O
 
 /// Resolve a `delivery = proxy` profile's lease for the host egress proxy (Block 7, INV-1). Runs after
 /// [`apply_profile_egress`], which checked the profile name. A run with such a profile gets an egress policy even when
-/// its profile names no preset (deny-all), so the proxy that holds the lease always runs, and it may not also name a
-/// `credential`, which would stage a token. `Ok(None)` for no profile or the default delivery: unchanged (INV-7).
+/// its profile names no preset (deny-all), so the proxy that holds the lease always runs, and it may name neither a
+/// `credential` nor `secrets`: either would stage a file into the guest. `Ok(None)` for no profile or the default
+/// delivery: unchanged (INV-7).
 fn proxy_delivery(
     submit: &mut SubmitRequest,
     registry: &JobRegistry,
@@ -320,6 +321,13 @@ fn proxy_delivery(
         return Err(
             "the profile's delivery = proxy has the host egress proxy hold its credential; a Submit with it names no \
              `credential`"
+                .to_owned(),
+        );
+    }
+    if !submit.secrets.is_empty() {
+        return Err(
+            "the profile's delivery = proxy keeps every credential out of the guest; a Submit with it names no \
+             `secrets`"
                 .to_owned(),
         );
     }

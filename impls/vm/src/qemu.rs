@@ -654,9 +654,10 @@ impl QemuBackend {
         // virtiofsd daemons, and deregister. Best-effort kills — qemu may already
         // have exited (e.g. a guest `poweroff`).
         let proxy_exit = proxy.as_mut().and_then(ProxyHandle::exited);
-        drop(proxy);
+        // qemu first: a credentialed proxy's stop waits for its lease release, and the guest must not run on meanwhile.
         let _ = child.kill();
         let _ = child.wait();
+        drop(proxy);
         kill_children(&mut virtiofsds);
         self.registry()?.retain(|state| state.box_id != box_id);
 

@@ -594,15 +594,17 @@ impl VfkitBackend {
         let outcome = run_console(&mut transport, &console_spec, &markers);
 
         // The guest is done: stop connecting, drop memory/comms relays and ACP bridge, check the proxy BEFORE killing
-        // it (our own kill is never a death), then tear the proxy and vfkit down and deregister.
+        // it (our own kill is never a death), then tear vfkit and the proxy down and deregister.
         drop(memory_relay);
         drop(comms_relay);
         drop(acp_bridge);
         stop.store(true, Ordering::SeqCst);
         let verdict = connector.map(|(verdict, thread)| (verdict, thread.join().unwrap_or(false)));
         let proxy_exit = proxy.as_mut().and_then(ProxyHandle::exited);
-        drop(proxy);
+        // vfkit first: a credentialed proxy's stop waits for its lease release, and the guest must not run on
+        // meanwhile.
         transport.shutdown();
+        drop(proxy);
         self.lock_registry()?.retain(|state| state.box_id != box_id);
         if let Some(status) = proxy_exit {
             return Err(BackendError::EgressProxyDied {
