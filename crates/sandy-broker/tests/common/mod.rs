@@ -186,6 +186,9 @@ pub struct Opts {
     /// Declare `transfer` and `shares_submitter_filesystem` on the stand-in host, so a submit with host paths of
     /// every kind (a secret path needs the shared filesystem) can be placed.
     pub path_host: bool,
+    /// Declare a remote VM host (`shares_submitter_filesystem: false`) supporting `acp_bridge`, `egress_proxy`,
+    /// `broker_credential_mint`, and `proxy_credentials`, with `forge-rw` / `forge-llm` configured on sandyd.
+    pub remote_acp_vm_host: bool,
     /// Serve mutual TLS only (decision 10), bound to every address, with clients `a`, `b` and `c` pinned to
     /// certificates the fixture generates and no bearer tokens.
     pub mtls: bool,
@@ -207,6 +210,7 @@ impl Default for Opts {
             output_join_backoff: Tuning::default().output_join_backoff,
             trusted_only_backend: false,
             path_host: false,
+            remote_acp_vm_host: false,
             mtls: false,
             mtls_not_after_c: None,
         }
@@ -221,7 +225,7 @@ pub fn client(id: &str, token: &str, max: IsolationClass, roots: Vec<std::path::
         max_isolation_class: max,
         max_environments: 4,
         max_environment_records: 64,
-        profiles: ["dev", "prod", "other"].map(String::from).to_vec(),
+        profiles: ["dev", "prod", "other", "forge-rw"].map(String::from).to_vec(),
         roots,
     }
 }
@@ -294,18 +298,23 @@ async fn build(
     let entry = |name: &str| {
         format!(r#"{{"name":"{name}","credential":"github-main","targets":["o/r"],"capabilities":["read_code"]}}"#)
     };
-    let registry = format!(
-        r#"{{"profiles":[{},{},{},{}]}}"#,
+    let forge_rw = r#"{"name":"forge-rw","delivery":"proxy","egress_preset":"forge-llm","credential":"api.github.com","targets":["kauki-labs/sandy"],"capabilities":["read_code","write_code","write_pr"]}"#;
+    let registry_json = format!(
+        r#"{{"profiles":[{},{},{},{},{}]}}"#,
         entry("dev"),
         entry("prod"),
         entry("other"),
-        entry("harness")
+        entry("harness"),
+        forge_rw
     );
-    let profiles = Arc::new(sandy::IdentityProfiles::parse(&registry)?);
+    let profiles = Arc::new(sandy::IdentityProfiles::parse(&registry_json)?);
+    let presets = Arc::new(sandy::EgressPresets::parse(
+        r#"{"presets":[{"name":"forge-llm","allow":["github.com:443","api.github.com:443","api.anthropic.com:443"]}]}"#,
+    )?);
     let environments = Arc::new(
         EnvironmentStore::open_in_memory()?
             .with_max_rows(row_cap)
-            .with_profiles(profiles),
+            .with_profiles(Arc::clone(&profiles)),
     );
     if opts.trusted_only_backend {
         environments.require_trusted_submitter();
@@ -323,13 +332,22 @@ async fn build(
             .open(state.join("owners.json"))?;
         std::io::Write::write_all(&mut file, json.as_bytes())?;
     }
-    let registry = Arc::new(JobRegistry::new()?);
+    let registry = Arc::new(if opts.remote_acp_vm_host {
+        JobRegistry::new()?.with_profiles(Arc::clone(&profiles), Arc::clone(&presets))
+    } else {
+        JobRegistry::new()?
+    });
     let hosts = Arc::new(HostRegistry::default());
     // A Submit with no capable host is refused (#868): register a stand-in host that declares both classes.
     let host_dispatch = {
         use sandy_executor_proto::{Arch, Capabilities, IsolationClass as HostClass, SandboxKind};
         let peer_ip: std::net::IpAddr = "100.64.0.7".parse()?;
         let fingerprint = sandy_conn::Fingerprint::from_hex(&"aa".repeat(32))?;
+        let sandbox_kinds = if opts.remote_acp_vm_host {
+            vec![SandboxKind::Process.into(), SandboxKind::Vm.into()]
+        } else {
+            vec![SandboxKind::Process.into()]
+        };
         hosts
             .register(
                 &sandyd::host_registry::ExecutorAllowlist::new([(peer_ip, fingerprint)]),
@@ -339,16 +357,16 @@ async fn build(
                 Capabilities {
                     path_root: opts.path_host,
                     digests: false,
-                    supported_sandbox_kinds: vec![SandboxKind::Process.into()],
+                    supported_sandbox_kinds: sandbox_kinds,
                     arch: Arch::X8664.into(),
                     attestation: false,
                     supported_isolation_classes: vec![HostClass::Trusted.into(), HostClass::Untrusted.into()],
                     shares_submitter_filesystem: opts.path_host,
                     transfer: opts.path_host,
-                    egress_proxy: false,
-                    acp_bridge: false,
-                    broker_credential_mint: false,
-                    proxy_credentials: false,
+                    egress_proxy: opts.remote_acp_vm_host,
+                    acp_bridge: opts.remote_acp_vm_host,
+                    broker_credential_mint: opts.remote_acp_vm_host,
+                    proxy_credentials: opts.remote_acp_vm_host,
                 },
             )
             .map_err(|e| anyhow::anyhow!("register the stand-in host: {e:?}"))?

@@ -550,3 +550,106 @@ async fn a_sandyd_that_never_answers_gives_unavailable_within_the_deadline() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn submit_job_forwards_acp_profile_and_egress_to_remote_vm_host() -> Result<()> {
+    let mut f = fixture_with_opts(Opts {
+        remote_acp_vm_host: true,
+        ..Opts::default()
+    })
+    .await?;
+    let flake_manifest = json!({
+        "flake": "path:/tmp/acp-guest",
+        "command": ["claude-agent-acp"],
+    });
+    let manifest_b64 = base64::engine::general_purpose::STANDARD.encode(flake_manifest.to_string());
+    let body = json!({
+        "manifest": manifest_b64,
+        "manifest_encoding": "flake/v1",
+        "required_isolation_class": "untrusted",
+        "acp": true,
+        "profile": "forge-rw",
+        "egress": [
+            {"host": "api.github.com", "port": 443},
+            {"host": "api.anthropic.com", "port": 443}
+        ]
+    });
+
+    let (status, resp) = f.call("POST", "/v1/jobs", Some(TOKEN_B), Some(body)).await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{resp}");
+
+    let dispatch = tokio::time::timeout(std::time::Duration::from_secs(5), f._host_dispatch.recv())
+        .await
+        .context("the job was never dispatched")?
+        .context("the dispatch channel closed")?;
+    assert!(dispatch.acp, "dispatch.acp must be true");
+    assert_eq!(
+        dispatch.acp_socket, None,
+        "remote VM host must allocate acp.sock on its own filesystem"
+    );
+    let proxy = dispatch
+        .proxy_credentials
+        .as_ref()
+        .context("forge-rw profile must populate proxy_credentials")?;
+    assert_eq!(proxy.profile, "forge-rw");
+    assert_eq!(proxy.target, "api.github.com");
+    let rules: Vec<(&str, u32)> = dispatch
+        .egress
+        .as_ref()
+        .context("egress policy must be forwarded")?
+        .rules
+        .iter()
+        .map(|r| (r.host.as_str(), r.port))
+        .collect();
+    assert_eq!(rules, vec![("api.github.com", 443), ("api.anthropic.com", 443)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn submit_job_with_unauthorized_profile_is_forbidden() -> Result<()> {
+    let f = fixture_with_opts(Opts {
+        remote_acp_vm_host: true,
+        ..Opts::default()
+    })
+    .await?;
+    let mut body = submit_body();
+    body["profile"] = json!("harness");
+    let (status, resp) = f.call("POST", "/v1/jobs", Some(TOKEN_A), Some(body)).await?;
+    assert_eq!((status, &resp["code"]), (StatusCode::FORBIDDEN, &json!("forbidden")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn submit_job_with_invalid_egress_rule_is_invalid_request() -> Result<()> {
+    let f = fixture_with_opts(Opts {
+        remote_acp_vm_host: true,
+        ..Opts::default()
+    })
+    .await?;
+    let long_host = "a".repeat(254);
+    for bad_rule in [
+        json!({"host": "", "port": 443}),
+        json!({"host": ".", "port": 443}),
+        json!({"host": "bad host", "port": 443}),
+        json!({"host": "api.github.com", "port": 0}),
+        json!({"host": long_host, "port": 443}),
+    ] {
+        let mut body = submit_body();
+        body["egress"] = json!([bad_rule]);
+        let (status, resp) = f.call("POST", "/v1/jobs", Some(TOKEN_A), Some(body)).await?;
+        assert_eq!(
+            (status, &resp["code"]),
+            (StatusCode::BAD_REQUEST, &json!("invalid_request")),
+            "{bad_rule}"
+        );
+    }
+    let mut too_many = submit_body();
+    too_many["egress"] = json!(vec![json!({"host": "example.com", "port": 443}); 257]);
+    let (status, resp) = f.call("POST", "/v1/jobs", Some(TOKEN_A), Some(too_many)).await?;
+    assert_eq!(
+        (status, &resp["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_request")),
+        "257 egress rules must be invalid_request"
+    );
+    Ok(())
+}
