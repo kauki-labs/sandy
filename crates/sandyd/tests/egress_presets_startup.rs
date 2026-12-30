@@ -195,35 +195,59 @@ fn a_profile_naming_a_preset_with_no_registry_set_stops_the_daemon() -> Result<(
     assert_refused("no registry", run_refused(dir.path(), &profiles, None)?)
 }
 
+/// A directory with a valid profiles registry that names no preset, so a refusal can only come from the preset
+/// registry file itself, never from the missing-reference check.
+fn setup_plain() -> Result<(tempfile::TempDir, PathBuf)> {
+    let dir = tempfile::tempdir()?;
+    let profiles = dir.path().join("profiles.json");
+    write_private(
+        &profiles,
+        r#"{"profiles":[{"name":"harness","credential":"c","targets":["o/r"],"capabilities":["read_code"]}]}"#,
+        0o600,
+    )?;
+    Ok((dir, profiles))
+}
+
+/// A refusal by the registry loader: exit 1 with its own diagnostic, never a preset name.
+fn assert_load_refused(what: &str, (code, log): (Option<i32>, String)) -> Result<()> {
+    ensure!(code == Some(1), "{what}: exit {code:?}: {log}");
+    ensure!(
+        log.contains("could not load SANDY_EGRESS_PRESETS"),
+        "{what}: the loader must refuse the file: {log}"
+    );
+    ensure!(!log.contains(PRESET), "{what}: the log repeated a value: {log}");
+    Ok(())
+}
+
 #[test]
 fn a_registry_others_can_read_stops_the_daemon() -> Result<()> {
-    let (dir, profiles) = setup()?;
+    let (dir, profiles) = setup_plain()?;
     let presets = dir.path().join("presets.json");
     write_private(&presets, &presets_text(PRESET), 0o644)?;
-    assert_refused("mode 0644", run_refused(dir.path(), &profiles, Some(&presets))?)
+    assert_load_refused("mode 0644", run_refused(dir.path(), &profiles, Some(&presets))?)
 }
 
 #[test]
 fn a_symlinked_registry_stops_the_daemon() -> Result<()> {
-    let (dir, profiles) = setup()?;
+    let (dir, profiles) = setup_plain()?;
     let real = dir.path().join("real.json");
     write_private(&real, &presets_text(PRESET), 0o600)?;
     let link = dir.path().join("presets.json");
     symlink(&real, &link)?;
-    assert_refused("symlink", run_refused(dir.path(), &profiles, Some(&link))?)
+    assert_load_refused("symlink", run_refused(dir.path(), &profiles, Some(&link))?)
 }
 
 #[test]
 fn an_oversized_registry_stops_the_daemon() -> Result<()> {
-    let (dir, profiles) = setup()?;
+    let (dir, profiles) = setup_plain()?;
     let presets = dir.path().join("presets.json");
     write_private(&presets, &" ".repeat(1024 * 1024 + 1), 0o600)?;
-    assert_refused("over 1 MiB", run_refused(dir.path(), &profiles, Some(&presets))?)
+    assert_load_refused("over 1 MiB", run_refused(dir.path(), &profiles, Some(&presets))?)
 }
 
 #[test]
 fn a_malformed_registry_stops_the_daemon_without_echoing_it() -> Result<()> {
-    let (dir, profiles) = setup()?;
+    let (dir, profiles) = setup_plain()?;
     let presets = dir.path().join("presets.json");
     // An unknown field holding a credential-shaped value: the parser refuses it without repeating the value. (A preset
     // name of a safe shape may be named, Block 6, so the profile's preset is not the probe here.)
@@ -232,5 +256,5 @@ fn a_malformed_registry_stops_the_daemon_without_echoing_it() -> Result<()> {
     write_private(&presets, &text, 0o600)?;
     let outcome = run_refused(dir.path(), &profiles, Some(&presets))?;
     ensure!(!outcome.1.contains(secret), "the log repeated the file: {}", outcome.1);
-    assert_refused("unknown field", outcome)
+    assert_load_refused("unknown field", outcome)
 }
