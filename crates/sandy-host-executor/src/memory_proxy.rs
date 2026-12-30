@@ -4,11 +4,23 @@
 //! microVM guests to reach `https://memory-sandbox.apps.int.kauki.xyz/mcp` over `127.0.0.1:5005`
 //! -> `sandy-agent memory-relay` -> `vsock:5005` -> `MemoryRelayGuard` -> per-job `memory.sock`
 //! -> this proxy -> verified HTTPS upstream with `Authorization: Bearer <token>` injected on the host.
+//!
+//! Reuses [`sandy_egress_proxy::LlmProxy`] for INV-5/INV-6/INV-7 header stripping, secret file
+//! validation (`O_NOFOLLOW`, `0600`, UID, `Zeroizing`), verified rustls TLS, and redirect blocking.
 
-use std::path::{Path, PathBuf};
+use std::{
+    convert::Infallible,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
+use hyper::{server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use sandy_egress_proxy::{LlmAuthHeader, LlmProxy, LlmRouteConfig};
 use thiserror::Error;
-use tokio::runtime::Handle;
+use tokio::{net::UnixListener, runtime::Handle, sync::watch, task::JoinHandle};
+use url::Url;
 
 /// Environment variable specifying the verified HTTPS Memory Seam v2 MCP endpoint on the host.
 pub const MEMORY_PROXY_UPSTREAM_URL_ENV: &str = "SANDY_MEMORY_PROXY_UPSTREAM_URL";
@@ -26,13 +38,13 @@ pub enum MemoryProxyError {
     /// Upstream URL or environment variable configuration is invalid or insecure.
     #[error("invalid memory proxy configuration: {0}")]
     Config(String),
-    /// Reading the host bearer token file failed.
-    #[error("reading host memory token file {path}: {source}")]
-    TokenRead {
+    /// Reading or validating the host bearer token file failed.
+    #[error("invalid host memory token file {path}: {reason}")]
+    TokenFile {
         /// Host token file path.
         path: String,
-        /// Underlying I/O error.
-        source: std::io::Error,
+        /// Validation or I/O failure reason.
+        reason: String,
     },
     /// Binding or securing the per-job Unix socket failed.
     #[error("binding memory proxy socket {path}: {reason}")]
@@ -58,6 +70,36 @@ pub struct MemoryProxyConfig {
     pub auto_enable: bool,
 }
 
+fn validate_upstream_url(raw: &str, allow_insecure_test: bool) -> Result<String, MemoryProxyError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|e| MemoryProxyError::Config(format!("invalid URL {trimmed:?}: {e}")))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_insecure_test => {}
+        other => {
+            return Err(MemoryProxyError::Config(format!(
+                "refusing non-HTTPS memory proxy upstream scheme {other:?} (INV-7)"
+            )));
+        }
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(MemoryProxyError::Config(format!(
+            "memory proxy upstream URL {trimmed:?} must include a host"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_bool_env(name: &str, raw: Option<&str>) -> Result<bool, MemoryProxyError> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "false" | "no") => Ok(false),
+        Some("1" | "true" | "yes") => Ok(true),
+        Some(bad) => Err(MemoryProxyError::Config(format!(
+            "{name}={bad:?} is not one of 1, true, yes, 0, false, no (or empty)"
+        ))),
+    }
+}
+
 impl MemoryProxyConfig {
     /// Parse host memory proxy configuration from environment variables.
     ///
@@ -73,28 +115,158 @@ impl MemoryProxyConfig {
     ///
     /// # Errors
     /// Fails closed on invalid URLs, non-HTTPS schemes, or invalid boolean spellings.
-    pub fn from_get(_get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, MemoryProxyError> {
-        Err(MemoryProxyError::Config("not implemented".to_owned()))
+    pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, MemoryProxyError> {
+        let auto_raw = get(ACP_MEMORY_AUTO_ENV);
+        let auto_enable = parse_bool_env(ACP_MEMORY_AUTO_ENV, auto_raw.as_deref())?;
+        let Some(raw_url) = get(MEMORY_PROXY_UPSTREAM_URL_ENV).filter(|v| !v.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let upstream_url = validate_upstream_url(&raw_url, false)?;
+        let token_file = get(MEMORY_TOKEN_FILE_ENV)
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from);
+        Ok(Some(Self {
+            upstream_url,
+            token_file,
+            auto_enable,
+        }))
     }
 }
 
 /// Running host-side UDS reverse proxy; shuts down and unlinks its socket on [`Drop`].
 pub struct MemoryProxyGuard {
     socket_path: PathBuf,
+    _owned_dir: Option<tempfile::TempDir>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: JoinHandle<()>,
 }
 
 impl MemoryProxyGuard {
     /// Start a verified-HTTPS memory proxy bound to `socket_path` (inside a validated `0700` dir).
     ///
     /// # Errors
-    /// Fails closed on non-HTTPS upstream URLs, unsafe socket parent dirs, or unreadable token files.
+    /// Fails closed on non-HTTPS upstream URLs, unsafe socket parent dirs, or unreadable/non-0600 token files.
     pub fn start(
-        _rt: &Handle,
-        _socket_path: PathBuf,
-        _upstream_url: &str,
-        _token_path: PathBuf,
+        rt: &Handle,
+        socket_path: PathBuf,
+        owned_dir: Option<tempfile::TempDir>,
+        upstream_url: &str,
+        token_path: PathBuf,
     ) -> Result<Self, MemoryProxyError> {
-        Err(MemoryProxyError::Config("not implemented".to_owned()))
+        Self::start_inner(rt, socket_path, owned_dir, upstream_url, token_path, false)
+    }
+
+    #[cfg(test)]
+    fn start_insecure_for_test(
+        rt: &Handle,
+        socket_path: PathBuf,
+        owned_dir: Option<tempfile::TempDir>,
+        upstream_url: &str,
+        token_path: PathBuf,
+    ) -> Result<Self, MemoryProxyError> {
+        Self::start_inner(rt, socket_path, owned_dir, upstream_url, token_path, true)
+    }
+
+    fn start_inner(
+        rt: &Handle,
+        socket_path: PathBuf,
+        owned_dir: Option<tempfile::TempDir>,
+        upstream_url: &str,
+        token_path: PathBuf,
+        allow_insecure_test: bool,
+    ) -> Result<Self, MemoryProxyError> {
+        if !socket_path.is_absolute() {
+            return Err(MemoryProxyError::Socket {
+                path: socket_path.display().to_string(),
+                reason: "memory proxy socket path must be absolute".to_owned(),
+            });
+        }
+        let parent = socket_path.parent().ok_or_else(|| MemoryProxyError::Socket {
+            path: socket_path.display().to_string(),
+            reason: "memory proxy socket path has no parent directory".to_owned(),
+        })?;
+        sandy_fsutil::validate_private_dir(parent).map_err(|reason| MemoryProxyError::Socket {
+            path: socket_path.display().to_string(),
+            reason,
+        })?;
+
+        let validated_upstream = validate_upstream_url(upstream_url, allow_insecure_test)?;
+        // If caller passed an upstream URL ending in `/mcp`, keep it; otherwise mount `/mcp` onto it.
+        let mcp_upstream = if validated_upstream.ends_with("/mcp") {
+            validated_upstream
+        } else {
+            format!("{validated_upstream}/mcp")
+        };
+
+        let route = LlmRouteConfig {
+            prefix: "/mcp".to_owned(),
+            upstream: mcp_upstream,
+            secret_file: token_path.clone(),
+            auth_header: LlmAuthHeader::AuthorizationBearer,
+        };
+        let proxy = Arc::new(LlmProxy::new(&[route], allow_insecure_test).map_err(|e| match e {
+            sandy_egress_proxy::LlmProxyError::InvalidSecretFile(_, reason) => MemoryProxyError::TokenFile {
+                path: token_path.display().to_string(),
+                reason,
+            },
+            sandy_egress_proxy::LlmProxyError::SecretIo { source, .. } => MemoryProxyError::TokenFile {
+                path: token_path.display().to_string(),
+                reason: source.to_string(),
+            },
+            other => MemoryProxyError::Client(other.to_string()),
+        })?);
+
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = {
+            let _enter = rt.enter();
+            UnixListener::bind(&socket_path).map_err(|e| MemoryProxyError::Socket {
+                path: socket_path.display().to_string(),
+                reason: e.to_string(),
+            })?
+        };
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            let _ = std::fs::remove_file(&socket_path);
+            MemoryProxyError::Socket {
+                path: socket_path.display().to_string(),
+                reason: format!("chmod 0600 failed: {e}"),
+            }
+        })?;
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let accept_task = rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            break;
+                        };
+                        let proxy = Arc::clone(&proxy);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req| {
+                                let proxy = Arc::clone(&proxy);
+                                async move { Ok::<_, Infallible>(proxy.handle_request(req).await) }
+                            });
+                            if let Err(err) = http1::Builder::new().serve_connection(io, svc).await {
+                                tracing::debug!(error = %err, "memory proxy HTTP/1.1 connection closed");
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            socket_path,
+            _owned_dir: owned_dir,
+            shutdown_tx,
+            accept_task,
+        })
     }
 
     /// Path of the bound Unix domain socket to pass to `with_memory_socket`.
@@ -104,11 +276,21 @@ impl MemoryProxyGuard {
     }
 }
 
+impl Drop for MemoryProxyGuard {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.accept_task.abort();
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
 #[cfg(test)]
 mod memory_proxy_tests {
-    use super::*;
-
     use std::collections::HashMap;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
 
     #[test]
     fn config_should_refuse_insecure_http_and_invalid_auto_flag() {
@@ -147,6 +329,71 @@ mod memory_proxy_tests {
         assert_eq!(cfg.upstream_url, "https://memory-sandbox.apps.int.kauki.xyz");
         assert_eq!(cfg.token_file, Some(PathBuf::from("/run/sandy/memory-token")));
         assert!(cfg.auto_enable);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn proxy_should_strip_guest_auth_inject_host_bearer_and_cleanup_on_drop() -> anyhow::Result<()> {
+        // Start a mock upstream HTTP server that echoes the received Authorization header.
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            let Ok((mut conn, _)) = upstream.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = conn.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let auth_line = req_text
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("NONE");
+            let body = format!("GOT:{auth_line}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = conn.write_all(resp.as_bytes()).await;
+        });
+
+        let dir = tempfile::Builder::new().prefix("sandy-mem-proxy-test-").tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let token_path = dir.path().join("MEMORY_TOKEN");
+        std::fs::write(&token_path, "host-secret-token-xyz\n")?;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+        let sock_path = dir.path().join("memory.sock");
+
+        let guard = MemoryProxyGuard::start_insecure_for_test(
+            &Handle::current(),
+            sock_path.clone(),
+            None,
+            &format!("http://{upstream_addr}"),
+            token_path,
+        )?;
+
+        let mut client = tokio::net::UnixStream::connect(guard.socket_path()).await?;
+        client
+            .write_all(
+                b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:5005\r\nAuthorization: Bearer guest-spoofed\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .await?;
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await?;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.contains("200 OK"), "unexpected response: {resp_str}");
+        assert!(
+            resp_str.contains("Bearer host-secret-token-xyz"),
+            "host token not injected: {resp_str}"
+        );
+        assert!(
+            !resp_str.contains("guest-spoofed"),
+            "guest auth header leaked to upstream: {resp_str}"
+        );
+
+        drop(guard);
+        assert!(!sock_path.exists(), "memory.sock must be unlinked on Drop");
+        let _ = server_task.await;
         Ok(())
     }
 }

@@ -229,6 +229,12 @@ pub enum DispatchError {
     /// Memory Seam v2 mount policy or token minting failed (fail-closed before boot).
     #[error("memory token unavailable or denied: {0}")]
     MemoryToken(String),
+    /// Host-side Memory Seam v2 reverse proxy configuration or startup failed (fail-closed before boot).
+    #[error("memory proxy unavailable or misconfigured: {0}")]
+    MemoryProxy(String),
+    /// Declarative agent profile resolution, catalog loading, or egress ceiling check failed (fail-closed).
+    #[error("agent profile resolution failed: {0}")]
+    AgentProfile(String),
     /// A credential was requested in `dispatch.credential_spec`, but this executor
     /// has no valid credential broker configured (`SANDY_CRED_BROKER_URL` / companion vars).
     #[error("credential broker is not available on this host: {0}")]
@@ -1244,6 +1250,46 @@ fn validate_executor_memory_policy(
     Ok(config)
 }
 
+fn resolve_agent_profile_for_dispatch(
+    selector: &sandy_guest_template::agent_profiles::ProfileSelector,
+    catalog_path_env: Option<&str>,
+    allow: Option<&sandy_api::egress::AllowList>,
+    target: &sandy_guest_template::host_target::HostTarget,
+) -> Result<
+    (
+        sandy_guest_template::ResolvedTemplate,
+        sandy_guest_template::agent_profiles::AgentProfile,
+    ),
+    DispatchError,
+> {
+    let catalog_path = catalog_path_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            DispatchError::AgentProfile(format!(
+                "{} is not configured on this executor; run deploy-sandy-profiles on the deployer",
+                sandy_guest_template::agent_profiles::AGENT_PROFILES_FILE_ENV
+            ))
+        })?;
+    let catalog =
+        sandy_guest_template::agent_profiles::AgentProfileCatalog::from_file(std::path::Path::new(catalog_path))
+            .map_err(|e| DispatchError::AgentProfile(e.to_string()))?;
+    let profile = catalog
+        .select(selector)
+        .map_err(|e| DispatchError::AgentProfile(e.to_string()))?;
+    let allow_pairs: Option<Vec<(String, u16)>> =
+        allow.map(|list| list.rules.iter().map(|r| (r.host.clone(), r.port)).collect());
+    sandy_guest_template::agent_profiles::verify_egress_ceiling(profile, allow_pairs.as_deref())
+        .map_err(|e| DispatchError::AgentProfile(e.to_string()))?;
+    let resolved = sandy_guest_template::agent_profiles::materialize_profile_topology(
+        profile,
+        &target.guest_system,
+        &target.hypervisor,
+    )
+    .map_err(|e| DispatchError::AgentProfile(e.to_string()))?;
+    Ok((resolved, profile.clone()))
+}
+
 /// Handle one [`Dispatch`]: decode its manifest, independently re-check the
 /// isolation class (defense in depth, #269 — never trust the orchestrator's
 /// placement decision alone), launch the sandbox (a trusted process, or
@@ -1458,38 +1504,68 @@ pub fn handle_dispatch(
                 Some(spec) => Some(validate_executor_memory_policy(spec)?),
                 None => None,
             };
+            let memory_proxy_cfg = crate::memory_proxy::MemoryProxyConfig::from_env()
+                .map_err(|e| DispatchError::MemoryProxy(e.to_string()))?;
             // Before flake resolution: an oversized or unencodable spec is refused at once, not after the
             // sequential dispatch loop spent up to FLAKE_RESOLVE_TIMEOUT_SECS on it (CodeRabbit on #632).
             // The manifest's own env first, the plumbing entries last so they always win a key collision
             // (see `flake_run_env`) — the same precedence `impls/local/src/process.rs` already establishes for
             // the process backend's share-dir/passthrough overlays (manifest-parity #480, `sandyd.md` §19).
             let env = flake_run_env(&decoded)?;
-            let resolved = sandy_guest_template::resolve_flake_template(
-                &decoded.flake,
-                decoded.kind.as_deref(),
-                decoded.attr.as_deref(),
-                // `--from-devshell` rides the manifest (A3, #483); an executor that predates the field refuses the
-                // manifest.
-                decoded.from_devshell,
-                // The macOS vfkit-prereq check (nix and a linux-builder) is `sandy doctor`'s, in `sandy-cli`. Here a
-                // missing builder surfaces as `FlakeResolve` with nix's own message, and `detect_vm_capability` has
-                // already confirmed vfkit, nix and the guest wrapper before the host declared `Vm`.
-                || None,
-                // #332, CodeRabbit finding on PR #333: bound this REMOTE
-                // call — unlike `sandy run --flake`'s local, interactive,
-                // unbounded path, an unresponsive git remote or a stalled
-                // substituter here would otherwise wedge this host's whole
-                // sequential dispatch loop with no terminal result ever
-                // reaching the orchestrator.
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(FLAKE_RESOLVE_TIMEOUT_SECS)),
-            )
-            .map_err(|e| {
-                if is_timeout(&e) {
-                    DispatchError::FlakeResolveTimedOut(FLAKE_RESOLVE_TIMEOUT_SECS)
-                } else {
-                    DispatchError::FlakeResolve(e.to_string())
-                }
-            })?;
+            let profile_selector = sandy_guest_template::agent_profiles::parse_profile_ref(&decoded.flake)
+                .map_err(|e| DispatchError::AgentProfile(e.to_string()))?;
+            let (resolved, selected_profile) = if let Some(selector) = profile_selector.as_ref() {
+                let catalog_env = std::env::var(sandy_guest_template::agent_profiles::AGENT_PROFILES_FILE_ENV).ok();
+                let target = sandy_guest_template::host_target::host_target();
+                let (resolved, profile) =
+                    resolve_agent_profile_for_dispatch(selector, catalog_env.as_deref(), allow.as_ref(), &target)?;
+                tracing::info!(
+                    job_id = %dispatch.job_id,
+                    profile = %profile.name,
+                    harness = %profile.harness.kind,
+                    "resolved declarative agent profile without nix eval"
+                );
+                (resolved, Some(profile))
+            } else {
+                let resolved = sandy_guest_template::resolve_flake_template(
+                    &decoded.flake,
+                    decoded.kind.as_deref(),
+                    decoded.attr.as_deref(),
+                    // `--from-devshell` rides the manifest (A3, #483); an executor that predates the field refuses the
+                    // manifest.
+                    decoded.from_devshell,
+                    // The macOS vfkit-prereq check (nix and a linux-builder) is `sandy doctor`'s, in `sandy-cli`. Here
+                    // a missing builder surfaces as `FlakeResolve` with nix's own message, and `detect_vm_capability`
+                    // has already confirmed vfkit, nix and the guest wrapper before the host declared `Vm`.
+                    || None,
+                    // #332, CodeRabbit finding on PR #333: bound this REMOTE
+                    // call — unlike `sandy run --flake`'s local, interactive,
+                    // unbounded path, an unresponsive git remote or a stalled
+                    // substituter here would otherwise wedge this host's whole
+                    // sequential dispatch loop with no terminal result ever
+                    // reaching the orchestrator.
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(FLAKE_RESOLVE_TIMEOUT_SECS)),
+                )
+                .map_err(|e| {
+                    if is_timeout(&e) {
+                        DispatchError::FlakeResolveTimedOut(FLAKE_RESOLVE_TIMEOUT_SECS)
+                    } else {
+                        DispatchError::FlakeResolve(e.to_string())
+                    }
+                })?;
+                (resolved, None)
+            };
+            let effective_command: Vec<String> = if decoded.command.is_empty() {
+                selected_profile
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.harness.command.clone())
+            } else {
+                decoded.command.clone()
+            };
+            let effective_cpu = decoded
+                .cpu
+                .or_else(|| selected_profile.as_ref().map(|p| p.runtime.vcpu));
+            let effective_mem = decoded.mem.or_else(|| selected_profile.as_ref().map(|p| p.runtime.mem));
             // Flake resolution can take up to FLAKE_RESOLVE_TIMEOUT_SECS (600s),
             // longer than control's own budget set when the worker popped this
             // dispatch — without this, the VM's run and its agent-link relay
@@ -1521,7 +1597,56 @@ pub fn handle_dispatch(
                 ),
                 _ => None,
             };
-            if let Some(bracket) = &memory_bracket {
+            let profile_wants_memory = selected_profile.as_ref().is_some_and(|p| p.runtime.memory.enable);
+            let should_start_memory_proxy = memory_socket.is_none()
+                && memory_proxy_cfg.as_ref().is_some_and(|cfg| {
+                    memory_bracket.is_some() || (cfg.auto_enable && (dispatch.acp || profile_wants_memory))
+                });
+            let memory_proxy_guard = if should_start_memory_proxy {
+                let cfg = memory_proxy_cfg.as_ref().expect("checked memory_proxy_cfg.is_some()");
+                let token_path = memory_bracket
+                    .as_ref()
+                    .map(|b| b.token_path().to_path_buf())
+                    .or_else(|| cfg.token_file.clone())
+                    .ok_or_else(|| {
+                        DispatchError::MemoryProxy(
+                            "host memory proxy requested without a minted memory_spec token or SANDY_MEMORY_TOKEN_FILE"
+                                .to_string(),
+                        )
+                    })?;
+                let (sock_path, owned_dir) = if let Some((ref acp_sock, _)) = acp_setup {
+                    (acp_sock.with_file_name("memory.sock"), None)
+                } else {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let dir = tempfile::Builder::new()
+                        .prefix("sandy-memory-proxy-")
+                        .tempdir()
+                        .map_err(|e| DispatchError::MemoryProxy(format!("create private socket dir: {e}")))?;
+                    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| DispatchError::MemoryProxy(format!("chmod 0700 socket dir: {e}")))?;
+                    (dir.path().join("memory.sock"), Some(dir))
+                };
+                let guard = crate::memory_proxy::MemoryProxyGuard::start(
+                    &data_link_rt,
+                    sock_path,
+                    owned_dir,
+                    &cfg.upstream_url,
+                    token_path,
+                )
+                .map_err(|e| DispatchError::MemoryProxy(e.to_string()))?;
+                tracing::info!(
+                    job_id = %dispatch.job_id,
+                    memory_socket = %guard.socket_path().display(),
+                    "started host-side Memory Seam v2 reverse proxy (INV-1 token-free guest)"
+                );
+                Some(guard)
+            } else {
+                None
+            };
+            // INV-1: when the host-side memory proxy injects the bearer token, never stage MEMORY_TOKEN into the guest.
+            if memory_proxy_guard.is_none()
+                && let Some(bracket) = &memory_bracket
+            {
                 path_secrets.push(bracket.secret_ref());
             }
             let vm_grants = Grants {
@@ -1560,18 +1685,20 @@ pub fn handle_dispatch(
             }
             if let Some(ref sock) = memory_socket {
                 backend = backend.with_memory_socket(sock);
+            } else if let Some(ref guard) = memory_proxy_guard {
+                backend = backend.with_memory_socket(guard.socket_path());
             }
             let spec = RunSpec {
                 digests: dispatch.digests,
                 egress: allow.as_ref(),
                 template: &template,
-                command: &decoded.command,
+                command: &effective_command,
                 inputs: run_inputs,
                 outputs: run_outputs,
                 secrets: &path_secrets,
                 env: &env,
-                cpu: decoded.cpu,
-                mem: decoded.mem,
+                cpu: effective_cpu,
+                mem: effective_mem,
                 timeout_secs,
                 grants: &vm_grants,
                 outcome_file: None,
@@ -1582,6 +1709,7 @@ pub fn handle_dispatch(
             // template) must outlive `backend.run`'s own read of `template`
             // — held in scope here, across the call, not dropped before it.
             let run = backend.run(&spec);
+            drop(memory_proxy_guard);
             if let Some(bracket) = &memory_bracket {
                 let _ = bracket.revoke();
             }
@@ -3867,6 +3995,91 @@ mod tests {
             ),
             "expected CredentialBrokerUnavailable, got {err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_agent_profile_for_dispatch_should_enforce_egress_ceiling_and_fail_closed_when_unconfigured()
+    -> anyhow::Result<()> {
+        let target = sandy_guest_template::host_target::host_target_for("linux", "x86_64");
+        let sel = sandy_guest_template::agent_profiles::ProfileSelector::ByName("alpha".to_owned());
+
+        // Missing SANDY_AGENT_PROFILES_FILE fails closed.
+        assert!(matches!(
+            resolve_agent_profile_for_dispatch(&sel, None, None, &target),
+            Err(DispatchError::AgentProfile(_))
+        ));
+
+        let dir = tempfile::tempdir()?;
+        let catalog_path = dir.path().join("sandyProfiles.json");
+        std::fs::write(
+            &catalog_path,
+            r#"{
+              "schemaVersion": 1,
+              "profiles": {
+                "alpha": {
+                  "name": "alpha",
+                  "description": "Primary ACP profile",
+                  "harness": { "kind": "alpha", "command": ["alpha-acp"], "acp": true },
+                  "models": { "default": "m1", "supported": ["m1"], "tiers": {} },
+                  "capabilities": ["acp"],
+                  "runtime": {
+                    "mem": 2560,
+                    "vcpu": 2,
+                    "egress": ["api.alpha.example:443"],
+                    "auth": { "kind": "secret-env", "name": "ALPHA_TOKEN" },
+                    "memory": { "enable": true, "vsockPort": 5005 }
+                  },
+                  "resolvedTopologies": {
+                    "x86_64-linux": {
+                      "kernel": "/nix/store/k/bzImage",
+                      "initrd": "/nix/store/i/initrd",
+                      "store": { "erofs_image": "/nix/store/s.erofs" },
+                      "kernel_cmdline": "console=ttyS0",
+                      "cpu": 2,
+                      "mem": 2560,
+                      "shares": [],
+                      "hypervisor": "qemu",
+                      "agent_program": "/nix/store/a/bin/sandy-agent"
+                    }
+                  }
+                }
+              }
+            }"#,
+        )?;
+        let path_str = catalog_path.to_string_lossy().into_owned();
+
+        // Active egress ceiling omitting api.alpha.example:443 must fail closed.
+        let restrictive = sandy_api::egress::AllowList {
+            rules: vec![sandy_api::egress::EgressRule {
+                host: "github.com".to_owned(),
+                port: 443,
+            }],
+        };
+        assert!(matches!(
+            resolve_agent_profile_for_dispatch(&sel, Some(&path_str), Some(&restrictive), &target),
+            Err(DispatchError::AgentProfile(_))
+        ));
+
+        // Active egress ceiling covering api.alpha.example:443 succeeds with prebuilt topology.
+        let permitted = sandy_api::egress::AllowList {
+            rules: vec![
+                sandy_api::egress::EgressRule {
+                    host: "github.com".to_owned(),
+                    port: 443,
+                },
+                sandy_api::egress::EgressRule {
+                    host: "api.alpha.example".to_owned(),
+                    port: 443,
+                },
+            ],
+        };
+        let (resolved, profile) = resolve_agent_profile_for_dispatch(&sel, Some(&path_str), Some(&permitted), &target)?;
+        assert_eq!(profile.name, "alpha");
+        assert!(matches!(
+            resolved,
+            sandy_guest_template::ResolvedTemplate::Prebuilt { .. }
+        ));
         Ok(())
     }
 }

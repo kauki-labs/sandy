@@ -47,15 +47,19 @@ enum Command {
     /// job. The wait ends (exit `3`) after an hour, or after the job's `--timeout` plus ten minutes when that is
     /// longer.
     Run {
-        /// The template (flake attr / image) to boot. Mutually exclusive with `--flake`.
-        #[arg(required_unless_present = "flake", conflicts_with = "flake")]
+        /// The template (flake attr / image) to boot. Mutually exclusive with `--flake` and `--agent-profile`.
+        #[arg(required_unless_present_any = ["flake", "agent_profile"], conflicts_with_all = ["flake", "agent_profile"])]
         template: Option<String>,
+        /// Boot a declarative agent profile from the executor's `sandyProfiles.json` catalog by exact name
+        /// (e.g. `claude`) or capability query (e.g. `?harness=antigravity&capability=acp`).
+        #[arg(long, conflicts_with_all = ["template", "flake", "attr", "kind", "from_devshell"])]
+        agent_profile: Option<String>,
         /// Boot an arbitrary flake with no sandy awareness at all (#325): sandy
         /// detects which of three template kinds it exposes (`topology` |
         /// `nixos-module` | `nixos-configuration`, see `--kind`) and wraps it
         /// through its own guest-wrapper flake, always printing which kind it
         /// picked. `--from-devshell` adds a fourth, always-explicit kind.
-        #[arg(long, conflicts_with = "template")]
+        #[arg(long, conflicts_with_all = ["template", "agent_profile"])]
         flake: Option<String>,
         /// Override the attr name `--flake` resolves within its kind (the
         /// `nixosModules`/`nixosConfigurations`/`devShells` entry; default
@@ -214,9 +218,14 @@ enum DaemonOp {
     /// Submit a job manifest to `sandyd`, printing the assigned job id.
     Submit {
         /// Path to the manifest file or `-` for stdin (with `--manifest-encoding`), or a TEMPLATE: a flake reference
-        /// booted as `--flake REF --kind topology` (without it). Mutually exclusive with `--flake`.
-        #[arg(required_unless_present = "flake", conflicts_with = "flake")]
+        /// booted as `--flake REF --kind topology` (without it). Mutually exclusive with `--flake` and
+        /// `--agent-profile`.
+        #[arg(required_unless_present_any = ["flake", "agent_profile"], conflicts_with_all = ["flake", "agent_profile"])]
         manifest: Option<String>,
+        /// Boot a declarative agent profile from the executor's `sandyProfiles.json` catalog by exact name
+        /// (e.g. `claude`) or capability query (e.g. `?harness=antigravity&capability=acp`).
+        #[arg(long, conflicts_with_all = ["manifest", "manifest_encoding", "flake", "attr", "kind", "from_devshell"])]
+        agent_profile: Option<String>,
         /// This job's required isolation class (#381). Required — `sandyd`
         /// refuses a Submit with no stated class rather than defaulting one.
         #[arg(long, value_enum)]
@@ -1006,6 +1015,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
     let flake_submit = if let DaemonOp::Submit {
         manifest,
         manifest_encoding,
+        agent_profile,
         flake,
         attr,
         kind,
@@ -1019,8 +1029,8 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
         ..
     } = &op
     {
-        let template = match (flake, manifest) {
-            (None, Some(positional)) => {
+        let template = match (flake, agent_profile, manifest) {
+            (None, None, Some(positional)) => {
                 match sandy_cli::submit::classify_positional(positional, manifest_encoding.as_deref(), |p| {
                     std::path::Path::new(p).is_file()
                 }) {
@@ -1046,15 +1056,26 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
             // The executor prints it too, to a log the submitter never reads.
             eprintln!("{}", sandy_guest_template::FROM_DEVSHELL_WARNING);
         }
-        let built = match (flake, template) {
-            (Some(flake), _) => Some(sandy_cli::submit::flake_manifest(
+        let built = match (flake, agent_profile, template) {
+            (Some(flake), ..) => Some(sandy_cli::submit::flake_manifest(
                 flake.clone(),
                 kind.clone(),
                 attr.clone(),
                 *from_devshell,
                 plain,
             )),
-            (None, Some(template)) => match sandy_cli::submit::template_source(&template) {
+            (None, Some(selector), _) => {
+                let profile_ref = if selector.starts_with(sandy_guest_template::agent_profiles::PROFILE_REF_PREFIX) {
+                    selector.clone()
+                } else {
+                    format!("{}{selector}", sandy_guest_template::agent_profiles::PROFILE_REF_PREFIX)
+                };
+                match sandy_guest_template::agent_profiles::parse_profile_ref(&profile_ref) {
+                    Ok(_) => Some(sandy_cli::submit::flake_manifest(profile_ref, None, None, false, plain)),
+                    Err(e) => Some(Err(sandy::PlanError::Invalid(e.to_string()))),
+                }
+            }
+            (None, None, Some(template)) => match sandy_cli::submit::template_source(&template) {
                 Ok((flake, note)) => {
                     if let Some(note) = note {
                         eprintln!("{note}");
@@ -1063,7 +1084,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
                 }
                 Err(e) => Some(Err(e)),
             },
-            (None, None) => None,
+            (None, None, None) => None,
         };
         match built {
             Some(Ok(manifest)) => Some(manifest),
@@ -1593,6 +1614,7 @@ fn dispatch(command: Command, output: OutputFormat) -> i32 {
         // The job verbs are the daemon's: each is the `sandy daemon` call of the same meaning.
         Command::Run {
             template,
+            agent_profile,
             flake,
             attr,
             kind,
@@ -1616,6 +1638,7 @@ fn dispatch(command: Command, output: OutputFormat) -> i32 {
                 // A template boots a VM, so the job needs the hypervisor boundary.
                 isolation_class: IsolationClassArg::Untrusted,
                 manifest_encoding: None,
+                agent_profile,
                 flake,
                 attr,
                 kind,

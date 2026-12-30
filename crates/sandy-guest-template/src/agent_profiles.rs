@@ -6,7 +6,7 @@
 //! egress ceiling verification, and pre-realised topology loading operate solely on the catalog's
 //! declared metadata.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::Write as _, path::Path};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -78,7 +78,8 @@ pub enum ProfileError {
     },
     /// Selected profile does not carry a pre-realised topology for this host's guest system.
     #[error(
-        "agent profile {profile:?} has no pre-realised topology for guest system {guest_system:?}; run deploy-sandy-profiles on the deployer"
+        "agent profile {profile:?} has no pre-realised topology for guest system {guest_system:?}; run \
+         deploy-sandy-profiles on the deployer"
     )]
     TopologyMissing {
         /// Selected profile name.
@@ -221,14 +222,124 @@ pub enum ProfileSelector {
     },
 }
 
+fn parse_host_port(entry: &str) -> Result<(&str, u16), ProfileError> {
+    let (host, port_str) = entry
+        .rsplit_once(':')
+        .ok_or_else(|| ProfileError::Parse(format!("invalid host:port egress entry {entry:?}")))?;
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(ProfileError::Parse(format!("invalid egress hostname in {entry:?}")));
+    }
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p >= 1)
+        .ok_or_else(|| ProfileError::Parse(format!("invalid egress port in {entry:?}")))?;
+    Ok((host, port))
+}
+
+fn is_valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 /// Parse a `FlakeManifestV1::flake` string into a [`ProfileSelector`] if it starts with `profile:`.
 ///
 /// Returns `Ok(None)` for ordinary flake references without the `profile:` prefix.
 ///
 /// # Errors
 /// Returns [`ProfileError::InvalidSelector`] for empty selectors or unrecognized query parameters.
-pub fn parse_profile_ref(_raw: &str) -> Result<Option<ProfileSelector>, ProfileError> {
-    Err(ProfileError::Parse("not implemented".to_owned()))
+pub fn parse_profile_ref(raw: &str) -> Result<Option<ProfileSelector>, ProfileError> {
+    let Some(rest) = raw.strip_prefix(PROFILE_REF_PREFIX) else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Err(ProfileError::InvalidSelector {
+            selector: raw.to_owned(),
+            reason: "profile name or ?query must not be empty".to_owned(),
+        });
+    }
+    if let Some(query) = rest.strip_prefix('?') {
+        if query.is_empty() {
+            return Err(ProfileError::InvalidSelector {
+                selector: raw.to_owned(),
+                reason: "descriptor query after '?' must contain at least one predicate".to_owned(),
+            });
+        }
+        let mut harness: Option<String> = None;
+        let mut capabilities: Vec<String> = Vec::new();
+        let mut tier: Option<String> = None;
+        let mut model: Option<String> = None;
+
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return Err(ProfileError::InvalidSelector {
+                    selector: raw.to_owned(),
+                    reason: format!("query token {pair:?} must be key=value"),
+                });
+            };
+            if value.is_empty() {
+                return Err(ProfileError::InvalidSelector {
+                    selector: raw.to_owned(),
+                    reason: format!("empty value for query key {key:?}"),
+                });
+            }
+            match key {
+                "harness" => {
+                    if harness.replace(value.to_owned()).is_some() {
+                        return Err(ProfileError::InvalidSelector {
+                            selector: raw.to_owned(),
+                            reason: "duplicate 'harness' query key".to_owned(),
+                        });
+                    }
+                }
+                "capability" | "cap" => capabilities.push(value.to_owned()),
+                "tier" => {
+                    if tier.replace(value.to_owned()).is_some() {
+                        return Err(ProfileError::InvalidSelector {
+                            selector: raw.to_owned(),
+                            reason: "duplicate 'tier' query key".to_owned(),
+                        });
+                    }
+                }
+                "model" => {
+                    if model.replace(value.to_owned()).is_some() {
+                        return Err(ProfileError::InvalidSelector {
+                            selector: raw.to_owned(),
+                            reason: "duplicate 'model' query key".to_owned(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(ProfileError::InvalidSelector {
+                        selector: raw.to_owned(),
+                        reason: format!(
+                            "unknown query key {other:?} (expected one of: harness, capability, tier, model)"
+                        ),
+                    });
+                }
+            }
+        }
+        return Ok(Some(ProfileSelector::ByDescriptor {
+            harness,
+            capabilities,
+            tier,
+            model,
+        }));
+    }
+
+    if !is_valid_profile_name(rest) {
+        return Err(ProfileError::InvalidSelector {
+            selector: raw.to_owned(),
+            reason: "profile name must match [a-z0-9_-]+".to_owned(),
+        });
+    }
+    Ok(Some(ProfileSelector::ByName(rest.to_owned())))
 }
 
 impl AgentProfileCatalog {
@@ -236,24 +347,124 @@ impl AgentProfileCatalog {
     ///
     /// # Errors
     /// Returns [`ProfileError::Io`], [`ProfileError::Parse`], or [`ProfileError::UnsupportedSchemaVersion`].
-    pub fn from_file(_path: &Path) -> Result<Self, ProfileError> {
-        Err(ProfileError::Parse("not implemented".to_owned()))
+    pub fn from_file(path: &Path) -> Result<Self, ProfileError> {
+        let raw = std::fs::read_to_string(path).map_err(|source| ProfileError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Self::from_json(&raw)
     }
 
     /// Parse and validate an agent profile catalog from a JSON string.
     ///
     /// # Errors
     /// Returns [`ProfileError::Parse`] or [`ProfileError::UnsupportedSchemaVersion`].
-    pub fn from_json(_raw: &str) -> Result<Self, ProfileError> {
-        Err(ProfileError::Parse("not implemented".to_owned()))
+    pub fn from_json(raw: &str) -> Result<Self, ProfileError> {
+        let catalog: Self = serde_json::from_str(raw).map_err(|e| ProfileError::Parse(e.to_string()))?;
+        if catalog.schema_version != SUPPORTED_SCHEMA_VERSION {
+            return Err(ProfileError::UnsupportedSchemaVersion {
+                found: catalog.schema_version,
+                expected: SUPPORTED_SCHEMA_VERSION,
+            });
+        }
+        for (key, profile) in &catalog.profiles {
+            if key != &profile.name {
+                return Err(ProfileError::Parse(format!(
+                    "profile map key {key:?} does not match profile.name {:?}",
+                    profile.name
+                )));
+            }
+            if profile.description.trim().is_empty() {
+                return Err(ProfileError::Parse(format!(
+                    "profile {key:?}: description must not be empty"
+                )));
+            }
+            if profile.harness.kind.trim().is_empty() || profile.harness.command.is_empty() {
+                return Err(ProfileError::Parse(format!(
+                    "profile {key:?}: harness.kind and harness.command must not be empty"
+                )));
+            }
+            if profile.models.default.is_empty() || !profile.models.supported.contains(&profile.models.default) {
+                return Err(ProfileError::Parse(format!(
+                    "profile {key:?}: models.supported must include models.default ({:?})",
+                    profile.models.default
+                )));
+            }
+            if profile.runtime.mem < 512 || profile.runtime.mem == 2048 {
+                return Err(ProfileError::Parse(format!(
+                    "profile {key:?}: runtime.mem ({}) must be >= 512 and not exact 2048 MiB",
+                    profile.runtime.mem
+                )));
+            }
+            if profile.runtime.vcpu < 1 {
+                return Err(ProfileError::Parse(format!(
+                    "profile {key:?}: runtime.vcpu must be >= 1"
+                )));
+            }
+            for entry in &profile.runtime.egress {
+                let _ = parse_host_port(entry)?;
+            }
+        }
+        Ok(catalog)
+    }
+
+    fn format_available(&self) -> String {
+        if self.profiles.is_empty() {
+            return "(none)".to_owned();
+        }
+        self.profiles
+            .values()
+            .map(|p| format!("{} ({})", p.name, p.description))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Resolve a [`ProfileSelector`] to a single matching [`AgentProfile`].
     ///
     /// # Errors
     /// Returns [`ProfileError::NotFound`] if zero profiles match or [`ProfileError::Ambiguous`] if multiple match.
-    pub fn select(&self, _selector: &ProfileSelector) -> Result<&AgentProfile, ProfileError> {
-        Err(ProfileError::Parse("not implemented".to_owned()))
+    pub fn select(&self, selector: &ProfileSelector) -> Result<&AgentProfile, ProfileError> {
+        match selector {
+            ProfileSelector::ByName(name) => self.profiles.get(name).ok_or_else(|| ProfileError::NotFound {
+                selector: name.clone(),
+                available: self.format_available(),
+            }),
+            ProfileSelector::ByDescriptor {
+                harness,
+                capabilities,
+                tier,
+                model,
+            } => {
+                let matches: Vec<&AgentProfile> = self
+                    .profiles
+                    .values()
+                    .filter(|p| {
+                        harness.as_ref().is_none_or(|h| p.harness.kind == *h)
+                            && capabilities.iter().all(|c| p.capabilities.iter().any(|pc| pc == c))
+                            && tier.as_ref().is_none_or(|t| p.models.tiers.contains_key(t))
+                            && model
+                                .as_ref()
+                                .is_none_or(|m| p.models.supported.iter().any(|pm| pm == m))
+                    })
+                    .collect();
+
+                match matches.as_slice() {
+                    [] => Err(ProfileError::NotFound {
+                        selector: format!("{selector:?}"),
+                        available: self.format_available(),
+                    }),
+                    [one] => Ok(*one),
+                    many => Err(ProfileError::Ambiguous {
+                        selector: format!("{selector:?}"),
+                        matches: many
+                            .iter()
+                            .map(|p| format!("{} ({})", p.name, p.description))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    }),
+                }
+            }
+        }
     }
 }
 
@@ -267,10 +478,29 @@ impl AgentProfileCatalog {
 /// # Errors
 /// Returns [`ProfileError::EgressCeilingExceeded`] or [`ProfileError::Parse`] on malformed entries.
 pub fn verify_egress_ceiling(
-    _profile: &AgentProfile,
-    _allowed_rules: Option<&[(String, u16)]>,
+    profile: &AgentProfile,
+    allowed_rules: Option<&[(String, u16)]>,
 ) -> Result<(), ProfileError> {
-    Err(ProfileError::Parse("not implemented".to_owned()))
+    let Some(rules) = allowed_rules else {
+        return Ok(());
+    };
+    let mut blocked = Vec::new();
+    for entry in &profile.runtime.egress {
+        let (req_host, req_port) = parse_host_port(entry)?;
+        let permitted = rules
+            .iter()
+            .any(|(allow_host, allow_port)| *allow_port == req_port && allow_host.eq_ignore_ascii_case(req_host));
+        if !permitted {
+            blocked.push(entry.clone());
+        }
+    }
+    if !blocked.is_empty() {
+        return Err(ProfileError::EgressCeilingExceeded {
+            profile: profile.name.clone(),
+            blocked,
+        });
+    }
+    Ok(())
 }
 
 /// Materialize a profile's pre-realised topology for `guest_system` into a temporary topology JSON file.
@@ -278,11 +508,77 @@ pub fn verify_egress_ceiling(
 /// # Errors
 /// Returns [`ProfileError::TopologyMissing`] or [`ProfileError::TopologyInvalid`] fail-closed.
 pub fn materialize_profile_topology(
-    _profile: &AgentProfile,
-    _guest_system: &str,
-    _expected_hypervisor: &str,
+    profile: &AgentProfile,
+    guest_system: &str,
+    expected_hypervisor: &str,
 ) -> Result<ResolvedTemplate, ProfileError> {
-    Err(ProfileError::Parse("not implemented".to_owned()))
+    let Some(topo) = profile.resolved_topologies.get(guest_system) else {
+        return Err(ProfileError::TopologyMissing {
+            profile: profile.name.clone(),
+            guest_system: guest_system.to_owned(),
+        });
+    };
+    let Some(obj) = topo.as_object() else {
+        return Err(ProfileError::TopologyInvalid {
+            profile: profile.name.clone(),
+            reason: "topology entry must be a JSON object".to_owned(),
+        });
+    };
+
+    for field in ["kernel", "initrd", "agent_program", "hypervisor"] {
+        let ok = obj
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !ok {
+            return Err(ProfileError::TopologyInvalid {
+                profile: profile.name.clone(),
+                reason: format!("missing or empty required topology field {field:?}"),
+            });
+        }
+    }
+    let has_erofs = obj
+        .get("store")
+        .and_then(|s| s.get("erofs_image"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_erofs {
+        return Err(ProfileError::TopologyInvalid {
+            profile: profile.name.clone(),
+            reason: "missing or empty required topology field \"store.erofs_image\"".to_owned(),
+        });
+    }
+    let found_hv = obj.get("hypervisor").and_then(serde_json::Value::as_str).unwrap_or("");
+    if found_hv != expected_hypervisor {
+        return Err(ProfileError::TopologyInvalid {
+            profile: profile.name.clone(),
+            reason: format!("topology hypervisor {found_hv:?} does not match host hypervisor {expected_hypervisor:?}"),
+        });
+    }
+
+    let bytes = serde_json::to_vec(topo).map_err(|e| ProfileError::TopologyInvalid {
+        profile: profile.name.clone(),
+        reason: e.to_string(),
+    })?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix("sandy-profile-topology-")
+        .suffix(".json")
+        .tempfile()
+        .map_err(|e| ProfileError::TopologyInvalid {
+            profile: profile.name.clone(),
+            reason: format!("create temp topology file: {e}"),
+        })?;
+    tmp.write_all(&bytes).map_err(|e| ProfileError::TopologyInvalid {
+        profile: profile.name.clone(),
+        reason: format!("write temp topology file: {e}"),
+    })?;
+    tmp.flush().map_err(|e| ProfileError::TopologyInvalid {
+        profile: profile.name.clone(),
+        reason: format!("flush temp topology file: {e}"),
+    })?;
+    let kept = tmp.into_temp_path();
+    let path = kept.display().to_string();
+    Ok(ResolvedTemplate::Prebuilt { path, _kept: kept })
 }
 
 #[cfg(test)]
@@ -374,8 +670,14 @@ mod agent_profile_catalog_tests {
 
     #[test]
     fn parse_profile_ref_should_reject_empty_and_unknown_query_keys() {
-        assert!(matches!(parse_profile_ref("profile:"), Err(ProfileError::InvalidSelector { .. })));
-        assert!(matches!(parse_profile_ref("profile:?"), Err(ProfileError::InvalidSelector { .. })));
+        assert!(matches!(
+            parse_profile_ref("profile:"),
+            Err(ProfileError::InvalidSelector { .. })
+        ));
+        assert!(matches!(
+            parse_profile_ref("profile:?"),
+            Err(ProfileError::InvalidSelector { .. })
+        ));
         assert!(matches!(
             parse_profile_ref("profile:?bogus=1"),
             Err(ProfileError::InvalidSelector { .. })
@@ -385,7 +687,10 @@ mod agent_profile_catalog_tests {
     #[test]
     fn catalog_should_select_by_name_and_descriptor_and_refuse_ambiguity() -> anyhow::Result<()> {
         let catalog = AgentProfileCatalog::from_json(SAMPLE_CATALOG)?;
-        assert_eq!(catalog.select(&ProfileSelector::ByName("alpha".to_owned()))?.name, "alpha");
+        assert_eq!(
+            catalog.select(&ProfileSelector::ByName("alpha".to_owned()))?.name,
+            "alpha"
+        );
 
         let by_cap = ProfileSelector::ByDescriptor {
             harness: None,
@@ -410,7 +715,10 @@ mod agent_profile_catalog_tests {
             tier: None,
             model: None,
         };
-        assert!(matches!(catalog.select(&ambiguous), Err(ProfileError::Ambiguous { .. })));
+        assert!(matches!(
+            catalog.select(&ambiguous),
+            Err(ProfileError::Ambiguous { .. })
+        ));
 
         assert!(matches!(
             catalog.select(&ProfileSelector::ByName("nonexistent".to_owned())),
