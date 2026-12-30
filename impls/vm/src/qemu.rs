@@ -1897,6 +1897,55 @@ mod tests {
         Ok(())
     }
 
+    /// Block 7 (INV-4): a credentialed proxy whose broker refuses the lease exits before `READY`, so qemu never spawns
+    /// and the launch fails as a spawn fault: an infra fault (band 3), not a guest result.
+    #[test]
+    fn a_broker_refusal_at_start_fails_before_qemu_as_an_infra_fault() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("qemu-ran");
+        let qemu = stub_qemu(dir.path(), &marker)?;
+        // The proxy's own exit on a refused fetch: no READY, exit 2, the reason on stderr.
+        let proxy_bin = crate::egress_proxy::tests::stub(
+            dir.path(),
+            "proxy",
+            "cat >/dev/null; echo 'fetching credentials: the broker refused the lease (403)' >&2; exit 2",
+        )?;
+        let allow = allow_all_github();
+        let command = ["true".to_string()];
+        let spec = quick_spec(&command, &allow);
+        let program = PathBuf::from("/nix/store/a-sandy-agent/bin/sandy-agent");
+        let mut egress = EgressLaunch::new(&allow, 77, &program)
+            .with_credentials(crate::egress_proxy::tests::credentials(dir.path())?);
+        egress.bin = proxy_bin;
+        let inst = dir.path().join("inst");
+        std::fs::create_dir(&inst).context("create the instance dir")?;
+        let args = vec![qemu.display().to_string()];
+
+        let result = QemuBackend::new().launch(
+            &spec,
+            &args,
+            Uuid::new_v4(),
+            &inst,
+            None,
+            Some(&egress),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+
+        let Err(err @ BackendError::Spawn(_)) = result else {
+            anyhow::bail!("expected Spawn, got {result:?}");
+        };
+        anyhow::ensure!(err.to_string().contains("refused the lease"), "{err}");
+        anyhow::ensure!(!marker.exists(), "qemu must not spawn when the broker refuses");
+        assert_eq!(
+            sandy::classify_backend_error(&err).process_exit,
+            sandy_api::result::ProcessExit::InfraFault
+        );
+        Ok(())
+    }
+
     /// #676: a launch whose box record cannot be opened kills the daemons it was handed and never starts qemu. Left
     /// running, they would outlive a killed host with nothing naming them.
     #[test]

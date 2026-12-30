@@ -14,15 +14,18 @@
 //! - [`ProxyHandle::exited`] tells a proxy that died from one the backend is about to kill.
 
 use std::{
+    collections::BTreeMap,
+    ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sandy::BackendError;
 use sandy_api::{agent::AGENT_VSOCK_PORT, egress::AllowList};
+use sandy_egress_proxy::{credential::BROKER_CALL_DEADLINE, forge::FORGE_PREFIX};
 use uuid::Uuid;
 
 use crate::agent::agent_command_argv;
@@ -47,6 +50,15 @@ const STDERR_CAP: usize = 16 * 1024;
 const ADDR_IN_USE: &str = "Address already in use";
 /// How long to wait for a proxy that closed stdout to be reaped, and for its stderr to reach EOF.
 const REAP_GRACE: Duration = Duration::from_secs(1);
+/// After SIGTERM, per lease: the proxy releases each lease with one broker call of up to [`BROKER_CALL_DEADLINE`], and
+/// a stop that lands during the start-up fetch can cost a second call per lease (the fetch is not raced against it).
+const STOP_GRACE_PER_LEASE: Duration = Duration::from_secs(2 * BROKER_CALL_DEADLINE.as_secs());
+/// Slack on top of the per-lease stop grace, for the proxy's own shutdown.
+const STOP_GRACE_MARGIN: Duration = Duration::from_secs(10);
+/// How often a stopping proxy is checked for exit.
+const STOP_POLL: Duration = Duration::from_millis(20);
+/// The root-store variables a credentialed proxy keeps (see [`EgressLaunch::root_store_env`]).
+const ROOT_STORE_VARS: [&str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
 
 /// How the proxy listens for the guest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +93,73 @@ pub(crate) struct EgressLaunch<'a> {
     pub(crate) llm_routes: Vec<sandy_egress_proxy::LlmRouteConfig>,
     /// Socket for LLM proxy under Unix listen mode.
     pub(crate) llm_socket: Option<PathBuf>,
+    /// A `delivery = proxy` run's credentials: the proxy leases them before `READY` (INV-1, INV-4).
+    pub(crate) credentials: Option<ProxyCredentials>,
+    /// `SSL_CERT_FILE` and `SSL_CERT_DIR` from this process, passed to a credentialed proxy only: its upstream client
+    /// loads the native root store, which a cleared environment would otherwise hide on a host with no `/etc/ssl`.
+    pub(crate) root_store_env: Vec<(&'static str, OsString)>,
+    /// How long a stopped credentialed proxy has to release its leases after SIGTERM before SIGKILL.
+    pub(crate) stop_grace: Duration,
+}
+
+/// A `delivery = proxy` run's credentials as the proxy's stdin envelope names them: paths and names, never a value
+/// (INV-1, INV-2). The proxy reads the key file once by path and holds the lease in memory it zeroizes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyCredentials {
+    /// Broker base URL (`https`).
+    pub broker_url: String,
+    /// CA certificate PEM that alone is trusted for the broker (`SANDY_CRED_CA`).
+    pub ca_path: PathBuf,
+    /// Host runner client certificate PEM (`SANDY_CRED_CERT`).
+    pub client_cert_path: PathBuf,
+    /// Host runner client key PEM (`SANDY_CRED_KEY`), `0600`, read once by the proxy.
+    pub client_key_path: PathBuf,
+    /// The run the lease belongs to, forwarded to the broker for audit.
+    pub run_id: String,
+    /// The identity profile, forwarded to the broker for audit only.
+    pub profile: Option<String>,
+    /// The broker target the forge lease is minted for.
+    pub target: String,
+    /// `<owner>/<repo>` of each repository the forge route serves; one owner.
+    pub repos: Vec<String>,
+    /// GitHub App permissions the lease is narrowed to; sent as given, never left out (the proxy's write gate is
+    /// `contents = write`, and a lease with no narrowing could be broader than the gate).
+    pub permissions: BTreeMap<String, String>,
+    /// Longest the proxy holds the lease, in seconds; `None` for a run that may be attached (unlimited while
+    /// attached), where the proxy's parent-death exit guards an orphan instead.
+    pub max_run_secs: Option<u64>,
+}
+
+impl ProxyCredentials {
+    /// Leases the proxy fetches before `READY`, one broker call each: the forge lease.
+    const LEASES: u32 = 1;
+
+    /// The `credentials` and `forge` objects of the proxy's stdin envelope.
+    fn envelope(&self) -> (serde_json::Value, serde_json::Value) {
+        let repositories: Vec<&str> = self
+            .repos
+            .iter()
+            .map(|repo| repo.rsplit_once('/').map_or(repo.as_str(), |(_, name)| name))
+            .collect();
+        let mut credentials = serde_json::json!({
+            "broker_url": self.broker_url,
+            "ca_path": self.ca_path,
+            "client_cert_path": self.client_cert_path,
+            "client_key_path": self.client_key_path,
+            "run_id": self.run_id,
+            "profile": self.profile,
+            "routes": [{
+                "prefix": FORGE_PREFIX,
+                "source": "github",
+                "target": self.target,
+                "scope": {"repositories": repositories, "permissions": self.permissions},
+            }],
+        });
+        if let (Some(secs), Some(object)) = (self.max_run_secs, credentials.as_object_mut()) {
+            object.insert("max_run_secs".to_owned(), secs.into());
+        }
+        (credentials, serde_json::json!({ "targets": self.repos }))
+    }
 }
 
 impl<'a> EgressLaunch<'a> {
@@ -104,7 +183,41 @@ impl<'a> EgressLaunch<'a> {
             ready_deadline: READY_DEADLINE,
             llm_routes: Vec::new(),
             llm_socket: None,
+            credentials: None,
+            root_store_env: Vec::new(),
+            stop_grace: Duration::ZERO,
         }
+    }
+
+    /// Give the proxy a `delivery = proxy` run's credentials. The proxy then serves the plain-HTTP listener even with
+    /// no LLM route (the forge route lives there), gets the host's root-store variables, more time to reach `READY`
+    /// (one broker call per lease) and a SIGTERM with time to release its leases when it is stopped.
+    pub(crate) fn with_credentials(mut self, credentials: ProxyCredentials) -> Self {
+        self.root_store_env = ROOT_STORE_VARS
+            .into_iter()
+            .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
+            .collect();
+        self.stop_grace = STOP_GRACE_PER_LEASE * ProxyCredentials::LEASES + STOP_GRACE_MARGIN;
+        self.credentials = Some(credentials);
+        self
+    }
+
+    /// The whole wait for `READY`: [`Self::ready_deadline`], plus one broker call per lease the proxy fetches first.
+    fn ready_wait(&self) -> Duration {
+        match &self.credentials {
+            Some(_) => self.ready_deadline + BROKER_CALL_DEADLINE * ProxyCredentials::LEASES,
+            None => self.ready_deadline,
+        }
+    }
+
+    /// Whether the proxy serves the plain-HTTP listener: for LLM routes, or for the forge route of a credentialed run.
+    fn serves_http(&self) -> bool {
+        !self.llm_routes.is_empty() || self.credentials.is_some()
+    }
+
+    /// The `<owner>/<repo>` targets the guest relay rewrites to the forge route.
+    pub(crate) fn forge_targets(&self) -> &[String] {
+        self.credentials.as_ref().map_or(&[], |c| c.repos.as_slice())
     }
 
     /// Configure host-side LLM routes for the proxy.
@@ -302,6 +415,8 @@ pub(crate) struct RelayTarget<'a> {
     pub(crate) program: &'a Path,
     pub(crate) port: u32,
     pub(crate) llm_port: Option<u32>,
+    /// `<owner>/<repo>` of each repository the guest's git reaches through the forge route.
+    pub(crate) forge_targets: &'a [String],
 }
 
 impl<'a> From<(&'a Path, u32)> for RelayTarget<'a> {
@@ -310,6 +425,7 @@ impl<'a> From<(&'a Path, u32)> for RelayTarget<'a> {
             program,
             port,
             llm_port: None,
+            forge_targets: &[],
         }
     }
 }
@@ -320,6 +436,19 @@ impl<'a> From<(&'a Path, u32, Option<u32>)> for RelayTarget<'a> {
             program,
             port,
             llm_port,
+            forge_targets: &[],
+        }
+    }
+}
+
+impl<'a> RelayTarget<'a> {
+    /// The relay for `launch`'s running `proxy`: its ports, and the forge targets of a credentialed run.
+    pub(crate) fn for_proxy(launch: &'a EgressLaunch<'_>, proxy: &ProxyHandle) -> Self {
+        Self {
+            program: launch.relay_program,
+            port: proxy.port(),
+            llm_port: proxy.llm_port(),
+            forge_targets: launch.forge_targets(),
         }
     }
 }
@@ -651,7 +780,259 @@ pub(crate) mod tests {
             ready_deadline: deadline,
             llm_routes: Vec::new(),
             llm_socket: None,
+            credentials: None,
+            root_store_env: Vec::new(),
+            stop_grace: Duration::ZERO,
         }
+    }
+
+    /// Key bytes no other code path produces: finding them anywhere the proxy can be seen means the key leaked.
+    const KEY_CANARY: &str = "KEY-CANARY-3b9e";
+
+    /// Credentials whose key file in `dir` holds [`KEY_CANARY`], and whose certificate and CA files hold canaries too.
+    pub(crate) fn credentials(dir: &Path) -> anyhow::Result<ProxyCredentials> {
+        let write = |name: &str, body: &str| -> anyhow::Result<PathBuf> {
+            let path = dir.join(name);
+            std::fs::write(&path, body).with_context(|| format!("write {name}"))?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).context("chmod")?;
+            Ok(path)
+        };
+        Ok(ProxyCredentials {
+            broker_url: "https://broker.example:8443".to_owned(),
+            ca_path: write("ca.pem", "CA-CANARY")?,
+            client_cert_path: write("cert.pem", "CERT-CANARY")?,
+            client_key_path: write("key.pem", KEY_CANARY)?,
+            run_id: "job-1".to_owned(),
+            profile: Some("dev".to_owned()),
+            target: "github-main".to_owned(),
+            repos: vec!["acme/widget".to_owned(), "acme/gadget".to_owned()],
+            permissions: [("contents", "read"), ("metadata", "read")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+            max_run_secs: None,
+        })
+    }
+
+    /// Block 7: a credentialed proxy gets the `credentials` and `forge` envelope with paths only, listens for the forge
+    /// route with no LLM route, and keeps the host's root-store variable. No key, certificate or token bytes reach its
+    /// stdin, argv or environment (INV-1, INV-2); the envelope parses with the proxy's own types.
+    #[test]
+    fn a_credentialed_proxy_gets_paths_only_and_the_forge_route() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let seen = dir.path().join("seen");
+        let bin = stub(
+            dir.path(),
+            "proxy",
+            &format!(
+                "cat > {seen}.stdin; echo \"$@\" > {seen}.args; env | sort > {seen}.env; echo READY; exec sleep 30",
+                seen = seen.display()
+            ),
+        )?;
+        let allow = policy();
+        let creds = credentials(dir.path())?;
+        let mut launch = launch(&allow, bin, PROXY_STARTS).with_credentials(creds.clone());
+        launch.root_store_env = vec![("SSL_CERT_FILE", OsString::from("/etc/ssl/certs/ca-bundle.crt"))];
+        let mut handle = launch.start()?;
+        let llm_port = handle
+            .llm_port()
+            .context("the forge route needs the plain-HTTP listener")?;
+        handle.kill();
+
+        let stdin = std::fs::read_to_string(dir.path().join("seen.stdin"))?;
+        let args = std::fs::read_to_string(dir.path().join("seen.args"))?;
+        let env = std::fs::read_to_string(dir.path().join("seen.env"))?;
+        for (what, text) in [("stdin", &stdin), ("argv", &args), ("environment", &env)] {
+            for canary in [KEY_CANARY, "CERT-CANARY", "CA-CANARY"] {
+                anyhow::ensure!(!text.contains(canary), "{canary} reached the proxy's {what}");
+            }
+        }
+        // Positive control: the scan finds a canary where one is.
+        anyhow::ensure!(std::fs::read_to_string(&creds.client_key_path)?.contains(KEY_CANARY));
+
+        let envelope: serde_json::Value = serde_json::from_str(&stdin).context("envelope json")?;
+        assert_eq!(serde_json::from_value::<AllowList>(envelope["allow"].clone())?, allow);
+        let config: sandy_egress_proxy::credential::CredentialsConfig =
+            serde_json::from_value(envelope["credentials"].clone()).context("the proxy's credentials type")?;
+        config.validate().context("the proxy's envelope rules")?;
+        assert_eq!(config.client_key_path, creds.client_key_path);
+        assert_eq!(config.run_id, "job-1");
+        assert_eq!(config.profile.as_deref(), Some("dev"));
+        assert_eq!(config.max_run_secs, None, "a run that may be attached gets no ceiling");
+        let [route] = config.routes.as_slice() else {
+            anyhow::bail!("one forge route, got {:?}", config.routes);
+        };
+        assert_eq!(route.prefix, "/forge");
+        assert_eq!(route.target, "github-main");
+        assert_eq!(
+            route.scope.repositories.as_deref(),
+            Some(&["widget".to_owned(), "gadget".to_owned()][..])
+        );
+        assert_eq!(
+            route.scope.permissions.as_ref().map(|p| p.get("contents").cloned()),
+            Some(Some("read".to_owned())),
+            "permissions are always sent"
+        );
+        let forge: sandy_egress_proxy::forge::ForgeConfig =
+            serde_json::from_value(envelope["forge"].clone()).context("the proxy's forge type")?;
+        let scope = sandy_egress_proxy::forge::ForgeScope::new(&forge, &route.scope).context("forge scope")?;
+        assert!(!scope.write());
+
+        assert!(
+            args.contains(&format!("--llm-vsock-port {llm_port}")),
+            "listener flag: {args}"
+        );
+        assert!(
+            env.lines().any(|l| l == "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"),
+            "root store: {env}"
+        );
+        Ok(())
+    }
+
+    /// INV-7: a proxy with no credentials keeps the environment it had: PATH only, never the root-store variables.
+    #[test]
+    fn a_proxy_without_credentials_gets_no_root_store_variables() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let seen = dir.path().join("seen.env");
+        let bin = stub(
+            dir.path(),
+            "proxy",
+            &format!(
+                "cat >/dev/null; env | sort > {}; echo READY; exec sleep 30",
+                seen.display()
+            ),
+        )?;
+        let allow = policy();
+        let mut launch = launch(&allow, bin, PROXY_STARTS);
+        launch.root_store_env = vec![("SSL_CERT_FILE", OsString::from("/etc/ssl/certs/ca-bundle.crt"))];
+        let mut handle = launch.start()?;
+        assert_eq!(handle.llm_port(), None);
+        handle.kill();
+        let env = std::fs::read_to_string(&seen)?;
+        assert!(!env.contains("SSL_CERT_FILE"), "{env}");
+        Ok(())
+    }
+
+    /// #954: the proxy fetches its lease before `READY`, and one broker call may take 10 s, longer than the 5 s
+    /// `READY` deadline. A broker that answers after 6 s must not fail the start.
+    #[test]
+    fn a_credentialed_proxy_slower_than_the_plain_ready_deadline_still_starts() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = stub(
+            dir.path(),
+            "proxy",
+            "cat >/dev/null; sleep 6; echo READY; exec sleep 30",
+        )?;
+        let allow = policy();
+        let launch = launch(&allow, bin, READY_DEADLINE).with_credentials(credentials(dir.path())?);
+        let mut handle = launch
+            .start()
+            .context("a 6 s fetch is inside the credentialed READY wait")?;
+        handle.kill();
+        Ok(())
+    }
+
+    /// The marker a stub writes from its SIGTERM trap once it has "released" its leases.
+    fn releasing_stub(dir: &Path, marker: &Path) -> anyhow::Result<PathBuf> {
+        // A trap runs between commands, so the wait is many short sleeps, not one long one.
+        stub(
+            dir,
+            "proxy",
+            &format!(
+                "trap 'sleep 0.5; : > {}; exit 0' TERM; cat >/dev/null; echo READY; while :; do sleep 0.05; done",
+                marker.display()
+            ),
+        )
+    }
+
+    /// #954 (Block 4 review): stopping a credentialed proxy sends SIGTERM and waits for it, so its lease release runs
+    /// before the kill. This drives the backend's own stop, not a signal sent by the test.
+    #[test]
+    fn stopping_a_credentialed_proxy_lets_it_release_before_it_is_killed() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let released = dir.path().join("released");
+        let bin = releasing_stub(dir.path(), &released)?;
+        let allow = policy();
+        let launch = launch(&allow, bin, PROXY_STARTS).with_credentials(credentials(dir.path())?);
+        let handle = launch.start()?;
+        drop(handle);
+        assert!(released.exists(), "the proxy's SIGTERM handler ran to the end");
+        Ok(())
+    }
+
+    /// A credentialed proxy that ignores SIGTERM is killed once the grace ends: a stop is bounded.
+    #[test]
+    fn a_credentialed_proxy_that_ignores_sigterm_is_killed_after_the_grace() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = stub(
+            dir.path(),
+            "proxy",
+            "trap '' TERM; cat >/dev/null; echo READY; exec sleep 30",
+        )?;
+        let allow = policy();
+        let mut launch = launch(&allow, bin, PROXY_STARTS).with_credentials(credentials(dir.path())?);
+        launch.stop_grace = Duration::from_millis(500);
+        let mut handle = launch.start()?;
+        let pid = handle.pid();
+        let started = Instant::now();
+        handle.kill();
+        assert!(started.elapsed() >= Duration::from_millis(500), "the grace was given");
+        assert!(gone_within_two_seconds(pid), "proxy {pid} must be killed");
+        Ok(())
+    }
+
+    /// INV-7: a proxy with no credentials holds no lease and is killed at once, as before.
+    #[test]
+    fn a_proxy_without_credentials_is_killed_without_a_grace() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let released = dir.path().join("released");
+        let bin = releasing_stub(dir.path(), &released)?;
+        let allow = policy();
+        let handle = launch(&allow, bin, PROXY_STARTS).start()?;
+        drop(handle);
+        assert!(!released.exists(), "no SIGTERM for a proxy without credentials");
+        Ok(())
+    }
+
+    /// The default stop grace covers the release of every lease, twice, plus a margin: 30 s for the forge lease.
+    #[test]
+    fn the_stop_grace_covers_two_broker_calls_per_lease_and_a_margin() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let allow = policy();
+        let launch =
+            launch(&allow, PathBuf::from("/bin/true"), READY_DEADLINE).with_credentials(credentials(dir.path())?);
+        assert_eq!(launch.stop_grace, Duration::from_secs(30));
+        assert_eq!(launch.ready_wait(), Duration::from_secs(15));
+        Ok(())
+    }
+
+    /// Block 5's relay rewrites git to the forge route only for the targets it is given.
+    #[test]
+    fn the_relay_gets_a_forge_target_flag_per_repository() {
+        let targets = ["acme/widget".to_owned(), "acme/gadget".to_owned()];
+        let relay = RelayTarget {
+            program: Path::new("/p/sandy-agent"),
+            port: 50000,
+            llm_port: Some(5002),
+            forge_targets: &targets,
+        };
+        assert_eq!(
+            console_command(&["true".to_owned()], &[], None, Some(relay), None, None),
+            [
+                "/p/sandy-agent",
+                "egress-relay",
+                "--vsock-port",
+                "50000",
+                "--llm-vsock-port",
+                "5002",
+                "--forge-target",
+                "acme/widget",
+                "--forge-target",
+                "acme/gadget",
+                "--",
+                "true"
+            ]
+        );
     }
 
     fn alive(pid: &str) -> bool {
