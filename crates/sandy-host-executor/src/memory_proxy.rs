@@ -19,10 +19,13 @@ use std::{
 
 use hyper::{Response, StatusCode, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use sandy_egress_proxy::{LlmAuthHeader, LlmProxy, LlmRouteConfig};
+use sandy_egress_proxy::{
+    ALLOW_LEGACY_HOST_SECRETS_ENV, LlmAuthHeader, LlmProxy, LlmRouteConfig, legacy_host_secrets_allowed,
+};
 use thiserror::Error;
 use tokio::{net::UnixListener, runtime::Handle, sync::watch, task::JoinHandle};
 use url::Url;
+use zeroize::Zeroizing;
 
 /// Environment variable specifying the verified HTTPS Memory Seam v2 MCP endpoint on the host.
 pub const MEMORY_PROXY_UPSTREAM_URL_ENV: &str = "SANDY_MEMORY_PROXY_UPSTREAM_URL";
@@ -33,6 +36,21 @@ pub const MEMORY_TOKEN_FILE_ENV: &str = "SANDY_MEMORY_TOKEN_FILE";
 
 /// Environment variable enabling automatic per-job host memory proxy pairing (`1|true|yes`).
 pub const ACP_MEMORY_AUTO_ENV: &str = "SANDY_ACP_MEMORY_AUTO";
+
+/// Target used by default when minting memory leases.
+pub const DEFAULT_MEMORY_BROKER_TARGET: &str = "memory-sandbox.apps.int.kauki.xyz";
+
+/// Environment variable overriding default memory broker target.
+pub const MEMORY_BROKER_TARGET_ENV: &str = "SANDY_MEMORY_BROKER_TARGET";
+
+/// Source of bearer tokens for the host memory proxy: a 0600 file on disk or an in-memory zeroizing token.
+#[derive(Clone)]
+pub enum MemoryTokenSource {
+    /// Legacy host secret file (0600, non-symlink).
+    File(PathBuf),
+    /// Zero-disk in-memory token source, updated dynamically.
+    Memory(Arc<RwLock<Option<Zeroizing<String>>>>),
+}
 
 /// Errors returned while configuring or starting the host-side memory proxy.
 #[derive(Debug, Error)]
@@ -184,41 +202,89 @@ fn build_llm_proxy(
     })
 }
 
+enum CachedTokenState {
+    File(FileStamp, Arc<LlmProxy>),
+    Memory(String, Arc<LlmProxy>),
+}
+
 struct LiveMemoryProxy {
     mcp_upstream: String,
-    token_path: PathBuf,
+    token_source: MemoryTokenSource,
     allow_insecure_test: bool,
-    cached: RwLock<(FileStamp, Arc<LlmProxy>)>,
+    cached: RwLock<Option<CachedTokenState>>,
 }
 
 impl LiveMemoryProxy {
-    fn new(mcp_upstream: String, token_path: PathBuf, allow_insecure_test: bool) -> Result<Self, MemoryProxyError> {
-        let stamp = read_file_stamp(&token_path)?;
-        let proxy = Arc::new(build_llm_proxy(&mcp_upstream, &token_path, allow_insecure_test)?);
-        Ok(Self {
+    fn new(
+        mcp_upstream: String,
+        token_source: MemoryTokenSource,
+        allow_insecure_test: bool,
+    ) -> Result<Self, MemoryProxyError> {
+        let live = Self {
             mcp_upstream,
-            token_path,
+            token_source,
             allow_insecure_test,
-            cached: RwLock::new((stamp, proxy)),
-        })
+            cached: RwLock::new(None),
+        };
+        let _ = live.current()?;
+        Ok(live)
     }
 
     fn current(&self) -> Result<Arc<LlmProxy>, MemoryProxyError> {
-        let stamp = read_file_stamp(&self.token_path)?;
-        {
-            let guard = self.cached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.0 == stamp {
-                return Ok(Arc::clone(&guard.1));
+        match &self.token_source {
+            MemoryTokenSource::File(token_path) => {
+                let stamp = read_file_stamp(token_path)?;
+                {
+                    let guard = self.cached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(CachedTokenState::File(s, proxy)) = guard.as_ref() {
+                        if *s == stamp {
+                            return Ok(Arc::clone(proxy));
+                        }
+                    }
+                }
+                let fresh = Arc::new(build_llm_proxy(
+                    &self.mcp_upstream,
+                    token_path,
+                    self.allow_insecure_test,
+                )?);
+                let mut guard = self.cached.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(CachedTokenState::File(stamp, Arc::clone(&fresh)));
+                Ok(fresh)
+            }
+            MemoryTokenSource::Memory(token_holder) => {
+                let token_opt = token_holder
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let Some(token) = token_opt else {
+                    return Err(MemoryProxyError::TokenFile {
+                        path: "memory".to_owned(),
+                        reason: "token is None (cleared or revoked)".to_owned(),
+                    });
+                };
+                {
+                    let guard = self.cached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(CachedTokenState::Memory(cached_tok, proxy)) = guard.as_ref() {
+                        if cached_tok == token.as_str() {
+                            return Ok(Arc::clone(proxy));
+                        }
+                    }
+                }
+                let fresh = Arc::new(
+                    LlmProxy::for_single_route(
+                        "/mcp",
+                        &self.mcp_upstream,
+                        LlmAuthHeader::AuthorizationBearer,
+                        Arc::new(token.clone()),
+                        self.allow_insecure_test,
+                    )
+                    .map_err(|e| MemoryProxyError::Client(e.to_string()))?,
+                );
+                let mut guard = self.cached.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(CachedTokenState::Memory(token.as_str().to_owned(), Arc::clone(&fresh)));
+                Ok(fresh)
             }
         }
-        let fresh = Arc::new(build_llm_proxy(
-            &self.mcp_upstream,
-            &self.token_path,
-            self.allow_insecure_test,
-        )?);
-        let mut guard = self.cached.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = (stamp, Arc::clone(&fresh));
-        Ok(fresh)
     }
 }
 
@@ -242,18 +308,53 @@ impl MemoryProxyGuard {
         upstream_url: &str,
         token_path: PathBuf,
     ) -> Result<Self, MemoryProxyError> {
-        Self::start_inner(rt, socket_path, owned_dir, upstream_url, token_path, false)
+        Self::start_with_token_source(
+            rt,
+            socket_path,
+            owned_dir,
+            upstream_url,
+            MemoryTokenSource::File(token_path),
+        )
+    }
+
+    /// Start a memory proxy with an arbitrary [`MemoryTokenSource`] (file or in-memory zero-disk source).
+    pub fn start_with_token_source(
+        rt: &Handle,
+        socket_path: PathBuf,
+        owned_dir: Option<tempfile::TempDir>,
+        upstream_url: &str,
+        token_source: MemoryTokenSource,
+    ) -> Result<Self, MemoryProxyError> {
+        Self::start_inner(rt, socket_path, owned_dir, upstream_url, token_source, false)
     }
 
     #[cfg(test)]
-    fn start_insecure_for_test(
+    pub fn start_insecure_for_test(
         rt: &Handle,
         socket_path: PathBuf,
         owned_dir: Option<tempfile::TempDir>,
         upstream_url: &str,
         token_path: PathBuf,
     ) -> Result<Self, MemoryProxyError> {
-        Self::start_inner(rt, socket_path, owned_dir, upstream_url, token_path, true)
+        Self::start_inner(
+            rt,
+            socket_path,
+            owned_dir,
+            upstream_url,
+            MemoryTokenSource::File(token_path),
+            true,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn start_insecure_with_token_source_for_test(
+        rt: &Handle,
+        socket_path: PathBuf,
+        owned_dir: Option<tempfile::TempDir>,
+        upstream_url: &str,
+        token_source: MemoryTokenSource,
+    ) -> Result<Self, MemoryProxyError> {
+        Self::start_inner(rt, socket_path, owned_dir, upstream_url, token_source, true)
     }
 
     fn start_inner(
@@ -261,7 +362,7 @@ impl MemoryProxyGuard {
         socket_path: PathBuf,
         owned_dir: Option<tempfile::TempDir>,
         upstream_url: &str,
-        token_path: PathBuf,
+        token_source: MemoryTokenSource,
         allow_insecure_test: bool,
     ) -> Result<Self, MemoryProxyError> {
         if !socket_path.is_absolute() {
@@ -287,7 +388,7 @@ impl MemoryProxyGuard {
             format!("{validated_upstream}/mcp")
         };
 
-        let live = Arc::new(LiveMemoryProxy::new(mcp_upstream, token_path, allow_insecure_test)?);
+        let live = Arc::new(LiveMemoryProxy::new(mcp_upstream, token_source, allow_insecure_test)?);
 
         let _ = std::fs::remove_file(&socket_path);
         let listener = {
@@ -369,6 +470,173 @@ impl Drop for MemoryProxyGuard {
     }
 }
 
+/// Dynamically minted and refreshed Memory Seam token source driven by `sandy-broker-client`.
+pub struct BrokerMemoryTokenSource<B = sandy_broker_client::BrokerClient> {
+    broker: B,
+    token_holder: Arc<RwLock<Option<Zeroizing<String>>>>,
+    lease_id: Arc<RwLock<Option<String>>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl<B> BrokerMemoryTokenSource<B>
+where
+    B: sandy_egress_proxy::credential::LeaseBroker + Clone + Send + Sync + 'static,
+{
+    /// Mint initial memory lease and spawn background revalidate/supersede task.
+    pub async fn mint_and_start(
+        broker: B,
+        target: &str,
+        requested_mounts: &[sandy_executor_proto::MemoryBankMount],
+        allowed_banks_raw: &str,
+        run_id: Option<String>,
+        profile: Option<String>,
+        ttl_secs: Option<u64>,
+    ) -> Result<Self, MemoryProxyError> {
+        Self::mint_and_start_with_interval(
+            broker,
+            target,
+            requested_mounts,
+            allowed_banks_raw,
+            run_id,
+            profile,
+            ttl_secs,
+            sandy_egress_proxy::credential::REFRESH_INTERVAL,
+        )
+        .await
+    }
+
+    /// Mint initial memory lease and spawn background revalidate/supersede task with custom refresh cadence.
+    pub async fn mint_and_start_with_interval(
+        broker: B,
+        target: &str,
+        requested_mounts: &[sandy_executor_proto::MemoryBankMount],
+        allowed_banks_raw: &str,
+        run_id: Option<String>,
+        profile: Option<String>,
+        ttl_secs: Option<u64>,
+        refresh_interval: std::time::Duration,
+    ) -> Result<Self, MemoryProxyError> {
+        let rules = crate::memory_tokens::BankPolicyRule::parse_allowlist(allowed_banks_raw)
+            .map_err(|e| MemoryProxyError::Config(format!("SANDY_MEMORY_ALLOWED_BANKS invalid: {e}")))?;
+        let spec = sandy_executor_proto::MemorySpec {
+            mounts: requested_mounts.to_vec(),
+            ttl_slack_secs: 0,
+        };
+        let validated = crate::memory_tokens::validate_mounts_against_policy(&spec, &rules)
+            .map_err(|e| MemoryProxyError::Config(format!("memory mounts policy denied: {e}")))?;
+
+        let mounts: Vec<sandy_broker_client::MemoryMount> = validated
+            .into_iter()
+            .map(|m| sandy_broker_client::MemoryMount {
+                bank: m.bank,
+                mode: match m.mode {
+                    crate::memory_tokens::BankMode::Ro => sandy_broker_client::MemoryMountMode::Ro,
+                    crate::memory_tokens::BankMode::Rw => sandy_broker_client::MemoryMountMode::Rw,
+                },
+            })
+            .collect();
+
+        let req = sandy_broker_client::LeaseRequest {
+            target: target.to_owned(),
+            ttl_secs,
+            repositories: None,
+            permissions: None,
+            run_id: run_id.clone(),
+            profile: profile.clone(),
+            supersedes: None,
+            mounts: Some(mounts),
+        };
+
+        let lease = broker
+            .mint(&req)
+            .await
+            .map_err(|e| MemoryProxyError::Client(format!("mint memory lease failed: {e}")))?;
+        let token = lease
+            .token
+            .ok_or_else(|| MemoryProxyError::Client("lease missing token".to_owned()))?;
+
+        let token_holder = Arc::new(RwLock::new(Some(token)));
+        let lease_id = Arc::new(RwLock::new(Some(lease.lease_id)));
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let task_broker = broker.clone();
+        let task_holder = Arc::clone(&token_holder);
+        let task_lease = Arc::clone(&lease_id);
+
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(refresh_interval);
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let cur_id = {
+                            let g = task_lease.read().unwrap();
+                            g.clone()
+                        };
+                        let Some(id) = cur_id else {
+                            break;
+                        };
+                        match task_broker.revalidate(&id).await {
+                            Ok(sandy_broker_client::Revalidation::Active { .. }) => {}
+                            Ok(sandy_broker_client::Revalidation::Denied(_))
+                            | Ok(sandy_broker_client::Revalidation::NotFound)
+                            | Ok(sandy_broker_client::Revalidation::Gone)
+                            | Err(sandy_broker_client::BrokerError::Status { status: 403 | 404 | 410 }) => {
+                                tracing::warn!(lease_id = %id, "memory lease denied/revoked; clearing in-memory token immediately");
+                                *task_holder.write().unwrap() = None;
+                                break;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "memory lease revalidation transient error");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            broker,
+            token_holder,
+            lease_id,
+            shutdown_tx: Some(shutdown_tx),
+            task: Some(task),
+        })
+    }
+
+    /// Return an in-memory token source for pairing with [`MemoryProxyGuard`].
+    #[must_use]
+    pub fn token_source(&self) -> MemoryTokenSource {
+        MemoryTokenSource::Memory(Arc::clone(&self.token_holder))
+    }
+
+    /// Explicitly supersede the active token and lease ID.
+    pub fn supersede(&self, new_token: Zeroizing<String>, new_lease_id: String) {
+        *self.token_holder.write().unwrap() = Some(new_token);
+        *self.lease_id.write().unwrap() = Some(new_lease_id);
+    }
+
+    /// Graceful shutdown releasing active lease.
+    pub async fn shutdown(&mut self) -> Result<(), sandy_broker_client::BrokerError> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        let cur_id = self.lease_id.write().unwrap().take();
+        if let Some(id) = cur_id {
+            self.broker.release(&id).await?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod memory_proxy_tests {
     use std::collections::HashMap;
@@ -408,6 +676,7 @@ mod memory_proxy_tests {
             ),
             (MEMORY_TOKEN_FILE_ENV, "/run/sandy/memory-token"),
             (ACP_MEMORY_AUTO_ENV, "true"),
+            (ALLOW_LEGACY_HOST_SECRETS_ENV, "1"),
         ]);
         let cfg = MemoryProxyConfig::from_get(|k| env.get(k).map(|v| (*v).to_owned()))?
             .ok_or_else(|| anyhow::anyhow!("expected Some(config)"))?;
@@ -415,6 +684,22 @@ mod memory_proxy_tests {
         assert_eq!(cfg.token_file, Some(PathBuf::from("/run/sandy/memory-token")));
         assert!(cfg.auto_enable);
         Ok(())
+    }
+
+    #[test]
+    fn legacy_host_secrets_should_be_refused_when_allow_legacy_flag_is_unset() {
+        let env: HashMap<&str, &str> = HashMap::from([
+            (
+                MEMORY_PROXY_UPSTREAM_URL_ENV,
+                "https://memory-sandbox.apps.int.kauki.xyz",
+            ),
+            (MEMORY_TOKEN_FILE_ENV, "/run/sandy/memory-token"),
+        ]);
+        let res = MemoryProxyConfig::from_get(|k| env.get(k).map(|v| (*v).to_owned()));
+        assert!(
+            matches!(res, Err(MemoryProxyError::Config(ref msg)) if msg.contains(ALLOW_LEGACY_HOST_SECRETS_ENV)),
+            "expected refusal of legacy host secrets without flag, got: {res:?}"
+        );
     }
 
     #[tokio::test]
@@ -499,6 +784,254 @@ mod memory_proxy_tests {
 
         drop(guard);
         assert!(!sock_path.exists(), "memory.sock must be unlinked on Drop");
+        let _ = server_task.await;
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct MockMemoryBroker {
+        mint_calls: Arc<RwLock<Vec<sandy_broker_client::LeaseRequest>>>,
+        release_calls: Arc<RwLock<Vec<String>>>,
+        revalidate_result: Arc<RwLock<Result<sandy_broker_client::Revalidation, u16>>>,
+    }
+
+    impl MockMemoryBroker {
+        fn new() -> Self {
+            Self {
+                mint_calls: Arc::new(RwLock::new(Vec::new())),
+                release_calls: Arc::new(RwLock::new(Vec::new())),
+                revalidate_result: Arc::new(RwLock::new(Ok(sandy_broker_client::Revalidation::Active {
+                    expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                }))),
+            }
+        }
+    }
+
+    impl sandy_egress_proxy::credential::LeaseBroker for MockMemoryBroker {
+        fn mint(
+            &self,
+            req: &sandy_broker_client::LeaseRequest,
+        ) -> impl std::future::Future<Output = Result<sandy_broker_client::Lease, sandy_broker_client::BrokerError>> + Send
+        {
+            self.mint_calls.write().unwrap().push(req.clone());
+            let lease = sandy_broker_client::Lease {
+                lease_id: "lease-mem-1".to_owned(),
+                token: Some(zeroize::Zeroizing::new("jwt-token-v1".to_owned())),
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                route: None,
+            };
+            async move { Ok(lease) }
+        }
+
+        fn revalidate(
+            &self,
+            _lease_id: &str,
+        ) -> impl std::future::Future<
+            Output = Result<sandy_broker_client::Revalidation, sandy_broker_client::BrokerError>,
+        > + Send {
+            let res = *self.revalidate_result.read().unwrap();
+            async move {
+                match res {
+                    Ok(rev) => Ok(rev),
+                    Err(status) => Err(sandy_broker_client::BrokerError::Status { status }),
+                }
+            }
+        }
+
+        fn release(
+            &self,
+            lease_id: &str,
+        ) -> impl std::future::Future<Output = Result<(), sandy_broker_client::BrokerError>> + Send {
+            self.release_calls.write().unwrap().push(lease_id.to_owned());
+            async move { Ok(()) }
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_proxy_guard_should_mint_supersede_and_release_with_zero_disk_files_when_broker_driven()
+    -> anyhow::Result<()> {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = upstream.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = conn.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let auth_line = req_text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("NONE");
+                let body = format!("GOT:{auth_line}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = conn.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::Builder::new()
+            .prefix("sandy-mem-proxy-zero-disk-")
+            .tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let sock_path = dir.path().join("memory.sock");
+
+        let broker = MockMemoryBroker::new();
+        let mut broker_source = BrokerMemoryTokenSource::mint_and_start(
+            broker.clone(),
+            "memory-sandbox.apps.int.kauki.xyz",
+            &[sandy_executor_proto::MemoryBankMount {
+                bank: "org-shared".into(),
+                mode: "ro".into(),
+            }],
+            "org-shared:ro",
+            Some("run-123".into()),
+            None,
+            Some(3600),
+        )
+        .await?;
+
+        assert_eq!(broker.mint_calls.read().unwrap().len(), 1);
+
+        let guard = MemoryProxyGuard::start_insecure_with_token_source_for_test(
+            &Handle::current(),
+            sock_path.clone(),
+            None,
+            &format!("http://{upstream_addr}"),
+            broker_source.token_source(),
+        )?;
+
+        let send_once = |sock: PathBuf| async move {
+            let mut client = tokio::net::UnixStream::connect(&sock).await?;
+            client
+                .write_all(
+                    b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:5005\r\nAuthorization: Bearer guest-spoofed\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await?;
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await?;
+            Ok::<_, anyhow::Error>(String::from_utf8_lossy(&resp).into_owned())
+        };
+
+        let resp1 = send_once(guard.socket_path().to_path_buf()).await?;
+        assert!(resp1.contains("200 OK"), "unexpected response 1: {resp1}");
+        assert!(resp1.contains("Bearer jwt-token-v1"), "missing v1 token: {resp1}");
+        assert!(!resp1.contains("guest-spoofed"), "guest auth leaked: {resp1}");
+
+        // Supersede with token v2
+        broker_source.supersede(
+            zeroize::Zeroizing::new("jwt-token-v2-superseded".to_owned()),
+            "lease-mem-2".to_owned(),
+        );
+
+        let resp2 = send_once(guard.socket_path().to_path_buf()).await?;
+        assert!(resp2.contains("200 OK"), "unexpected response 2: {resp2}");
+        assert!(
+            resp2.contains("Bearer jwt-token-v2-superseded"),
+            "missing superseded token: {resp2}"
+        );
+
+        // Verify zero files other than memory.sock exist in dir
+        let dir_entries: Vec<_> = std::fs::read_dir(dir.path())?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec!["memory.sock"]);
+
+        // Teardown releases lease
+        broker_source.shutdown().await?;
+        assert_eq!(*broker.release_calls.read().unwrap(), vec!["lease-mem-2".to_owned()]);
+
+        drop(guard);
+        let _ = server_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_proxy_guard_should_clear_token_and_return_503_when_revalidation_is_denied() -> anyhow::Result<()> {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            let Ok((mut conn, _)) = upstream.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = conn.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let auth_line = req_text
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("NONE");
+            let body = format!("GOT:{auth_line}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = conn.write_all(resp.as_bytes()).await;
+        });
+
+        let dir = tempfile::Builder::new().prefix("sandy-mem-proxy-revoked-").tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let sock_path = dir.path().join("memory.sock");
+
+        let broker = MockMemoryBroker::new();
+        let mut broker_source = BrokerMemoryTokenSource::mint_and_start_with_interval(
+            broker.clone(),
+            "memory-sandbox.apps.int.kauki.xyz",
+            &[sandy_executor_proto::MemoryBankMount {
+                bank: "org-shared".into(),
+                mode: "ro".into(),
+            }],
+            "org-shared:ro",
+            Some("run-123".into()),
+            None,
+            Some(3600),
+            tokio::time::Duration::from_millis(20),
+        )
+        .await?;
+
+        let guard = MemoryProxyGuard::start_insecure_with_token_source_for_test(
+            &Handle::current(),
+            sock_path.clone(),
+            None,
+            &format!("http://{upstream_addr}"),
+            broker_source.token_source(),
+        )?;
+
+        let send_once = |sock: PathBuf| async move {
+            let mut client = tokio::net::UnixStream::connect(&sock).await?;
+            client
+                .write_all(
+                    b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:5005\r\nAuthorization: Bearer guest-spoofed\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await?;
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await?;
+            Ok::<_, anyhow::Error>(String::from_utf8_lossy(&resp).into_owned())
+        };
+
+        let resp1 = send_once(guard.socket_path().to_path_buf()).await?;
+        assert!(resp1.contains("200 OK"), "unexpected response 1: {resp1}");
+
+        // Now set revalidation to return 403 Forbidden
+        *broker.revalidate_result.write().unwrap() = Err(403);
+
+        // Wait for revalidation tick to observe the 403 and clear the token
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        let resp2 = send_once(guard.socket_path().to_path_buf()).await?;
+        assert!(
+            resp2.contains("503 Service Unavailable"),
+            "expected 503 after revalidation revocation, got: {resp2}"
+        );
+
+        let _ = broker_source.shutdown().await;
+        drop(guard);
         let _ = server_task.await;
         Ok(())
     }

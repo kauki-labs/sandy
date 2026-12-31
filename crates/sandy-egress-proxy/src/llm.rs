@@ -44,6 +44,15 @@ pub type BoxedBody = BoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 /// Maximum size of an LLM secret file (64 KiB).
 pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 
+/// Environment variable enabling transitional fallback to legacy host-file secrets (`1|true`). Default `0` (INV-8).
+pub const ALLOW_LEGACY_HOST_SECRETS_ENV: &str = "SANDY_ALLOW_LEGACY_HOST_SECRETS";
+
+/// Whether transitional legacy host-file secrets are enabled.
+#[must_use]
+pub fn legacy_host_secrets_allowed() -> bool {
+    std::env::var(ALLOW_LEGACY_HOST_SECRETS_ENV).is_ok_and(|v| v.trim() == "1")
+}
+
 /// Environment variable naming the host operator secrets directory for LLM API keys.
 pub const OPERATOR_SECRETS_DIR_ENV: &str = "SANDY_OPERATOR_SECRETS_DIR";
 
@@ -802,6 +811,51 @@ impl LlmProxy {
             routes: resolved,
             client,
             credentials,
+        })
+    }
+
+    /// Create an `LlmProxy` for a single route with an in-memory zeroizing secret, writing zero files to disk.
+    pub fn for_single_route(
+        prefix: &str,
+        upstream: &str,
+        auth_header: LlmAuthHeader,
+        secret: Arc<Zeroizing<String>>,
+        allow_insecure_test: bool,
+    ) -> Result<Self, LlmProxyError> {
+        let upstream_url =
+            Url::parse(upstream).map_err(|e| LlmProxyError::InvalidUpstream(upstream.to_string(), e.to_string()))?;
+
+        if upstream_url.scheme() != "https" {
+            if !allow_insecure_test {
+                return Err(LlmProxyError::InvalidUpstream(
+                    upstream.to_string(),
+                    "only https:// upstreams are permitted in production".into(),
+                ));
+            }
+            if upstream_url.scheme() != "http" {
+                return Err(LlmProxyError::InvalidUpstream(
+                    upstream.to_string(),
+                    "test upstream must be http:// or https://".into(),
+                ));
+            }
+        }
+
+        let route = ResolvedRoute {
+            prefix: normalize_prefix(prefix).to_string(),
+            upstream_url,
+            auth_header,
+            secret: RouteSecret::Static(secret),
+        };
+
+        let client = reqwest::Client::builder()
+            .redirect(RedirectPolicy::none())
+            .build()
+            .map_err(|e| LlmProxyError::UpstreamError(e.to_string()))?;
+
+        Ok(Self {
+            routes: vec![route],
+            client,
+            credentials: None,
         })
     }
 
