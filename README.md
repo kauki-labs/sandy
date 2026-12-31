@@ -87,16 +87,17 @@ on macOS). The job command runs inside the guest; its exit code
 and the guest console come back in the result envelope. Flags (repeatable where it
 makes sense):
 
-| Flag                                       | Effect                                                                                                           |
-| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| `--input HOST:NAME`                        | mount the host file/dir read-only at `/run/sandy/inputs/NAME` (write → `EROFS`)                                  |
-| `--out DEST` / `--out NAME:DEST`           | collect everything under `/run/sandy/outputs` (or just `/run/sandy/outputs/NAME`) to the host `DEST` at teardown |
-| `--secret NAME=@PATH`                      | inject the file's bytes as `$NAME` in-guest (never on argv/env)                                                  |
-| `--env KEY=VALUE`                          | set an environment variable in-guest                                                                             |
-| `--credential <name>`                      | mint a scoped token from a `sandy cred github` trust root, inject it as `$GITHUB_TOKEN`, revoke at teardown      |
-| `--allow HOST:PORT`                        | egress allow-list entry (enforced on Linux; macOS has no guest NIC, so nothing to filter)                        |
-| `--cpu N` / `--mem MiB` / `--timeout SECS` | resource knobs                                                                                                   |
-| `-o plain` (default) / `-o json`           | human summary, or the full structured envelope for agents                                                        |
+| Flag                                       | Effect                                                                                                                                                                               |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--input HOST:NAME`                        | mount the host file/dir read-only at `/run/sandy/inputs/NAME` (write → `EROFS`)                                                                                                      |
+| `--out DEST` / `--out NAME:DEST`           | collect everything under `/run/sandy/outputs` (or just `/run/sandy/outputs/NAME`) to the host `DEST` at teardown                                                                     |
+| `--secret NAME=@PATH`                      | inject the file's bytes as `$NAME` in-guest (never on argv/env)                                                                                                                      |
+| `--env KEY=VALUE`                          | set an environment variable in-guest                                                                                                                                                 |
+| `--credential <name>`                      | mint a scoped token from a `sandy cred github` trust root, inject it as `$GITHUB_TOKEN`, revoke at teardown                                                                          |
+| `--profile NAME`                           | identity profile `sandyd` resolves (`SANDY_PROFILES`): applies its egress preset; the credential rides by proxy only if the profile sets `delivery = "proxy"`. Not `--agent-profile` |
+| `--allow HOST:PORT`                        | egress allow-list entry (enforced on Linux; macOS has no guest NIC, so nothing to filter)                                                                                            |
+| `--cpu N` / `--mem MiB` / `--timeout SECS` | resource knobs                                                                                                                                                                       |
+| `-o plain` (default) / `-o json`           | human summary, or the full structured envelope for agents                                                                                                                            |
 
 ```sh
 # read an input, write a collected output, with a scoped GitHub token
