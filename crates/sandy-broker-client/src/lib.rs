@@ -329,9 +329,13 @@ impl BrokerClient {
     /// [`BrokerError::Transport`], [`BrokerError::Status`] for anything but `201`, or
     /// [`BrokerError::Malformed`] for a `201` without a usable lease.
     pub async fn mint(&self, request: &LeaseRequest) -> Result<Lease, BrokerError> {
-        let scope_narrow = (request.repositories.is_some() || request.permissions.is_some()).then_some(ScopeNarrow {
+        let scope_narrow = (request.repositories.is_some()
+            || request.permissions.is_some()
+            || request.mounts.is_some())
+        .then_some(ScopeNarrow {
             repositories: request.repositories.as_deref(),
             permissions: request.permissions.as_ref(),
+            mounts: request.mounts.as_deref(),
         });
         let body = CreateLeaseBody {
             target: &request.target,
@@ -360,11 +364,48 @@ impl BrokerClient {
                 .and_then(|ttl| SystemTime::now().checked_add(Duration::from_secs(ttl)))
                 .ok_or(BrokerError::Malformed("lease has no usable expiry"))?,
         };
+
+        if let Some(ref route) = parsed.route {
+            validate_upstream_url(&route.upstream_url)?;
+            match route.delivery_mode {
+                DeliveryMode::PassThrough => {
+                    if parsed.token.is_some() {
+                        return Err(BrokerError::Malformed("pass_through route must have token == null"));
+                    }
+                    if route.injection.is_some() {
+                        return Err(BrokerError::Malformed(
+                            "pass_through route must not have injection spec",
+                        ));
+                    }
+                }
+                DeliveryMode::Direct | DeliveryMode::RoundRobin | DeliveryMode::Mint => {
+                    if parsed.token.as_ref().is_none_or(|t| t.is_empty()) {
+                        return Err(BrokerError::Malformed(
+                            "non-pass-through route must have non-empty token",
+                        ));
+                    }
+                    let injection = route.injection.as_ref().ok_or(BrokerError::Malformed(
+                        "non-pass-through route must have injection spec",
+                    ))?;
+                    validate_header_name(&injection.header_name)?;
+                    if let Some(ref scheme) = injection.scheme {
+                        validate_scheme(scheme)?;
+                    }
+                    for (k, v) in &injection.extra_headers {
+                        validate_header_name(k)?;
+                        validate_header_value(v)?;
+                    }
+                }
+            }
+        } else if parsed.token.as_ref().is_none_or(|t| t.is_empty()) {
+            return Err(BrokerError::Malformed("legacy lease token is missing or empty"));
+        }
+
         Ok(Lease {
             lease_id: parsed.lease_id,
             token: parsed.token.map(Zeroizing::new),
             expires_at,
-            route: None,
+            route: parsed.route,
         })
     }
 
@@ -482,6 +523,77 @@ struct ScopeNarrow<'a> {
     repositories: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     permissions: Option<&'a HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mounts: Option<&'a [MemoryMount]>,
+}
+
+const FORBIDDEN_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "content-encoding",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+];
+
+fn validate_header_name(name: &str) -> Result<(), BrokerError> {
+    if name.is_empty() {
+        return Err(BrokerError::Malformed("header name must not be empty"));
+    }
+    if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+        return Err(BrokerError::Malformed("invalid HTTP header name"));
+    }
+    let lower = name.to_ascii_lowercase();
+    if FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+        return Err(BrokerError::Malformed("forbidden header in injection spec (INV-2)"));
+    }
+    Ok(())
+}
+
+fn validate_header_value(val: &str) -> Result<(), BrokerError> {
+    if val
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c == '\0' || (c.is_ascii() && c.is_ascii_control() && c != '\t'))
+    {
+        return Err(BrokerError::Malformed("invalid characters in header value"));
+    }
+    Ok(())
+}
+
+fn validate_scheme(scheme: &str) -> Result<(), BrokerError> {
+    if scheme.is_empty() || scheme.chars().any(|c| c.is_ascii_control() || c == ' ') {
+        return Err(BrokerError::Malformed("invalid characters in scheme"));
+    }
+    Ok(())
+}
+
+fn validate_upstream_url(raw: &str) -> Result<(), BrokerError> {
+    let url = reqwest::Url::parse(raw).map_err(|_| BrokerError::Malformed("upstream_url is not a valid URL"))?;
+    if url.scheme() != "https" {
+        return Err(BrokerError::Malformed("upstream_url scheme must be https (INV-7)"));
+    }
+    if url.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(BrokerError::Malformed("upstream_url must have a non-empty host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() || raw.contains('@') {
+        return Err(BrokerError::Malformed("upstream_url must not contain userinfo (INV-7)"));
+    }
+    if url.query().is_some() || raw.contains('?') {
+        return Err(BrokerError::Malformed("upstream_url must not contain query (INV-7)"));
+    }
+    if url.fragment().is_some() || raw.contains('#') {
+        return Err(BrokerError::Malformed("upstream_url must not contain fragment (INV-7)"));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

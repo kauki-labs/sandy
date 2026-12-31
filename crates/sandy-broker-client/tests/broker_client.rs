@@ -11,8 +11,8 @@ use std::{
 use anyhow::Context as _;
 use common::{FakeBroker, Files, Pki, Reply, write_files, write_mode};
 use sandy_broker_client::{
-    BrokerClient, BrokerError, ClientConfig, DeliveryMode, DenyReason, InjectionSpec, LeaseRequest, MemoryMount,
-    MemoryMountMode, Revalidation, RouteSpec, read_client_key_0600,
+    BrokerClient, BrokerError, ClientConfig, DeliveryMode, DenyReason, LeaseRequest, MemoryMount, MemoryMountMode,
+    Revalidation, read_client_key_0600,
 };
 use serde_json::json;
 
