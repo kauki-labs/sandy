@@ -22,6 +22,7 @@ pub use llm::{
     LlmAuthHeader, LlmProxy, LlmProxyError, LlmRoute, LlmRouteConfig, LlmSourceRoute, OPERATOR_SECRETS_DIR_ENV,
     RouteSource, WELL_KNOWN_LLM_ROUTES, WellKnownLlmRoute, legacy_host_secrets_allowed,
     load_claude_oauth_route_from_settings, load_llm_routes_from_dir, load_llm_routes_from_env,
-    load_llm_routes_from_settings, load_secret_file, merge_claude_oauth_route, validate_llm_routes_from_env,
+    load_llm_routes_from_get, load_llm_routes_from_settings, load_secret_file, merge_claude_oauth_route,
+    validate_llm_routes_from_env,
 };
 pub use verdict::{Status, Verdict};

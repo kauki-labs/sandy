@@ -31,9 +31,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use sandy_broker_client::{
-    BrokerClient, BrokerError, ClientConfig, DeliveryMode, Lease, LeaseRequest, Revalidation, RouteSpec,
-};
+use sandy_broker_client::{BrokerClient, BrokerError, ClientConfig, Lease, LeaseRequest, Revalidation, RouteSpec};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
@@ -371,6 +369,7 @@ impl CredentialSet {
     }
 
     /// The active route specification and token for `prefix`, or `None` when unavailable or expired.
+    #[allow(clippy::type_complexity)]
     pub fn route_and_token(&self, prefix: &str) -> Option<(Option<RouteSpec>, Option<Arc<Zeroizing<String>>>)> {
         let held = self.held.read().ok()?;
         held.get(normalize_prefix(prefix))
@@ -467,6 +466,22 @@ impl CredentialSet {
         let Some(deadline) = self.deadline_for(lease.expires_at) else {
             return Err((lease.lease_id, "lease has already expired"));
         };
+        if let Some(ref route) = lease.route
+            && let Some(ref policy) = self.policy
+        {
+            let parsed = url::Url::parse(&route.upstream_url)
+                .map_err(|_| (lease.lease_id.clone(), "route upstream_url cannot be parsed as a URL"))?;
+            let host_str = parsed
+                .host_str()
+                .ok_or_else(|| (lease.lease_id.clone(), "route upstream_url has no host"))?;
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            let host = crate::head::classify_host(host_str)
+                .ok_or_else(|| (lease.lease_id.clone(), "route upstream_url host is not a valid host"))?;
+            let target = crate::head::Target { host, port };
+            if policy.check(&target).is_err() {
+                return Err((lease.lease_id, "route upstream_url not permitted by allow-list"));
+            }
+        }
         Ok(Held {
             lease_id: lease.lease_id,
             token,

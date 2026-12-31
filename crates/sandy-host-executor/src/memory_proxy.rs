@@ -19,9 +19,7 @@ use std::{
 
 use hyper::{Response, StatusCode, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use sandy_egress_proxy::{
-    ALLOW_LEGACY_HOST_SECRETS_ENV, LlmAuthHeader, LlmProxy, LlmRouteConfig, legacy_host_secrets_allowed,
-};
+use sandy_egress_proxy::{ALLOW_LEGACY_HOST_SECRETS_ENV, LlmAuthHeader, LlmProxy, LlmRouteConfig};
 use thiserror::Error;
 use tokio::{net::UnixListener, runtime::Handle, sync::watch, task::JoinHandle};
 use url::Url;
@@ -145,6 +143,18 @@ impl MemoryProxyConfig {
         let token_file = get(MEMORY_TOKEN_FILE_ENV)
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from);
+        if token_file.is_some() {
+            let legacy_allowed = get(ALLOW_LEGACY_HOST_SECRETS_ENV).as_deref().is_some_and(|v| {
+                let trimmed = v.trim();
+                trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+            });
+            if !legacy_allowed {
+                return Err(MemoryProxyError::Config(format!(
+                    "{MEMORY_TOKEN_FILE_ENV} is configured but legacy host secrets are disabled (set \
+                     {ALLOW_LEGACY_HOST_SECRETS_ENV}=1 to allow transitional fallback, INV-8)"
+                )));
+            }
+        }
         Ok(Some(Self {
             upstream_url,
             token_file,
@@ -236,10 +246,10 @@ impl LiveMemoryProxy {
                 let stamp = read_file_stamp(token_path)?;
                 {
                     let guard = self.cached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(CachedTokenState::File(s, proxy)) = guard.as_ref() {
-                        if *s == stamp {
-                            return Ok(Arc::clone(proxy));
-                        }
+                    if let Some(CachedTokenState::File(s, proxy)) = guard.as_ref()
+                        && *s == stamp
+                    {
+                        return Ok(Arc::clone(proxy));
                     }
                 }
                 let fresh = Arc::new(build_llm_proxy(
@@ -264,10 +274,10 @@ impl LiveMemoryProxy {
                 };
                 {
                     let guard = self.cached.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(CachedTokenState::Memory(cached_tok, proxy)) = guard.as_ref() {
-                        if cached_tok == token.as_str() {
-                            return Ok(Arc::clone(proxy));
-                        }
+                    if let Some(CachedTokenState::Memory(cached_tok, proxy)) = guard.as_ref()
+                        && cached_tok == token.as_str()
+                    {
+                        return Ok(Arc::clone(proxy));
                     }
                 }
                 let fresh = Arc::new(
@@ -329,6 +339,7 @@ impl MemoryProxyGuard {
     }
 
     #[cfg(test)]
+    /// Start test memory proxy bound to an insecure plain HTTP upstream with file-backed token.
     pub fn start_insecure_for_test(
         rt: &Handle,
         socket_path: PathBuf,
@@ -347,6 +358,7 @@ impl MemoryProxyGuard {
     }
 
     #[cfg(test)]
+    /// Start test memory proxy bound to an insecure plain HTTP upstream with arbitrary token source.
     pub fn start_insecure_with_token_source_for_test(
         rt: &Handle,
         socket_path: PathBuf,
@@ -507,6 +519,7 @@ where
     }
 
     /// Mint initial memory lease and spawn background revalidate/supersede task with custom refresh cadence.
+    #[allow(clippy::too_many_arguments)]
     pub async fn mint_and_start_with_interval(
         broker: B,
         target: &str,

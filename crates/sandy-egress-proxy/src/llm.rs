@@ -50,7 +50,10 @@ pub const ALLOW_LEGACY_HOST_SECRETS_ENV: &str = "SANDY_ALLOW_LEGACY_HOST_SECRETS
 /// Whether transitional legacy host-file secrets are enabled.
 #[must_use]
 pub fn legacy_host_secrets_allowed() -> bool {
-    std::env::var(ALLOW_LEGACY_HOST_SECRETS_ENV).is_ok_and(|v| v.trim() == "1")
+    std::env::var(ALLOW_LEGACY_HOST_SECRETS_ENV).is_ok_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+    })
 }
 
 /// Environment variable naming the host operator secrets directory for LLM API keys.
@@ -406,31 +409,36 @@ pub fn merge_claude_oauth_route(
     routes
 }
 
-fn read_llm_routes_from_env(
+fn read_llm_routes_from_get(
     staged_guest_secrets: &[String],
     rr_counter: Option<&AtomicUsize>,
+    get: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<LlmRouteConfig>, String> {
-    let gateway_url = match std::env::var_os(LLM_GATEWAY_URL_ENV) {
-        Some(raw) if !raw.is_empty() => {
-            let s = raw
-                .into_string()
-                .map_err(|_| format!("{LLM_GATEWAY_URL_ENV} is not valid UTF-8"))?;
-            Some(s)
-        }
-        _ => None,
-    };
-    let gateway_token_file = std::env::var_os(LLM_GATEWAY_TOKEN_FILE_ENV)
+    let gateway_url = get(LLM_GATEWAY_URL_ENV).filter(|v| !v.is_empty());
+    let gateway_token_file = get(LLM_GATEWAY_TOKEN_FILE_ENV)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let operator_secrets_dir = std::env::var_os(OPERATOR_SECRETS_DIR_ENV)
+    let operator_secrets_dir = get(OPERATOR_SECRETS_DIR_ENV)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let claude_oauth_file = std::env::var_os(CLAUDE_OAUTH_TOKEN_FILE_ENV)
+    let claude_oauth_file = get(CLAUDE_OAUTH_TOKEN_FILE_ENV)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let claude_oauth_dir = std::env::var_os(CLAUDE_OAUTH_TOKENS_DIR_ENV)
+    let claude_oauth_dir = get(CLAUDE_OAUTH_TOKENS_DIR_ENV)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+
+    let legacy_allowed = get(ALLOW_LEGACY_HOST_SECRETS_ENV).as_deref().is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+    });
+
+    if !legacy_allowed && (claude_oauth_file.is_some() || claude_oauth_dir.is_some() || gateway_token_file.is_some()) {
+        return Err(format!(
+            "legacy host secret configuration via env is disabled (set {ALLOW_LEGACY_HOST_SECRETS_ENV}=1 to permit \
+             transitional fallback, INV-8)"
+        ));
+    }
 
     let base_routes = load_llm_routes_from_settings(
         gateway_url.as_deref(),
@@ -445,6 +453,21 @@ fn read_llm_routes_from_env(
         staged_guest_secrets,
     )?;
     Ok(merge_claude_oauth_route(base_routes, oauth_route))
+}
+
+fn read_llm_routes_from_env(
+    staged_guest_secrets: &[String],
+    rr_counter: Option<&AtomicUsize>,
+) -> Result<Vec<LlmRouteConfig>, String> {
+    read_llm_routes_from_get(staged_guest_secrets, rr_counter, |k| std::env::var(k).ok())
+}
+
+/// Build validated [`LlmRouteConfig`]s using an injected environment lookup function.
+pub fn load_llm_routes_from_get(
+    staged_guest_secrets: &[String],
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<LlmRouteConfig>, String> {
+    read_llm_routes_from_get(staged_guest_secrets, Some(&CLAUDE_OAUTH_RR_INDEX), get)
 }
 
 /// Build validated [`LlmRouteConfig`]s from `SANDY_LLM_GATEWAY_URL`/`SANDY_LLM_GATEWAY_TOKEN_FILE`,
@@ -918,23 +941,7 @@ impl LlmProxy {
             None => return Self::error_response(StatusCode::NOT_FOUND, "no matching LLM route"),
         };
 
-        // A broker route without a live credential (refused, expired, released) is never forwarded.
-        let secret = match &route.secret {
-            RouteSecret::Static(secret) => Arc::clone(secret),
-            RouteSecret::Broker => match self.credentials.as_ref().and_then(|c| c.token(&route.prefix)) {
-                Some(token) => token,
-                None => return Self::error_response(StatusCode::SERVICE_UNAVAILABLE, "credential unavailable"),
-            },
-        };
-
-        // Construct destination URL strictly from the pinned upstream origin + remainder + query.
-        let mut target_url = route.upstream_url.clone();
-        let target_base_path = target_url.path().trim_end_matches('/');
-        let combined_path = format!("{}{}", target_base_path, remainder);
-        target_url.set_path(&combined_path);
-        target_url.set_query(uri.query());
-
-        // Prepare forwarded headers: strip guest auth and host headers, inject configured secret.
+        // Prepare forwarded headers: strip guest auth and host headers.
         let mut headers = HeaderMap::new();
         for (name, value) in req.headers() {
             let name_str = name.as_str();
@@ -949,50 +956,165 @@ impl LlmProxy {
             headers.insert(name.clone(), value.clone());
         }
 
-        // Inject the configured secret header.
-        match route.auth_header {
-            LlmAuthHeader::XApiKey => {
-                let val = match HeaderValue::from_str(secret.as_str()) {
-                    Ok(mut v) => {
-                        // Kept out of `Debug` output and HPACK indexing.
-                        v.set_sensitive(true);
-                        v
-                    }
-                    Err(_) => {
-                        return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid secret header value");
-                    }
-                };
-                headers.insert(HeaderName::from_static("x-api-key"), val);
+        let (target_url, secret_to_inject) = match &route.secret {
+            RouteSecret::Static(secret) => {
+                let mut target_url = route.upstream_url.clone();
+                let target_base_path = target_url.path().trim_end_matches('/');
+                let combined_path = format!("{}{}", target_base_path, remainder);
+                target_url.set_path(&combined_path);
+                target_url.set_query(uri.query());
+                (target_url, Some((Arc::clone(secret), &route.auth_header)))
             }
-            LlmAuthHeader::AuthorizationBearer | LlmAuthHeader::AnthropicOAuthBearer => {
-                let bearer = Zeroizing::new(format!("Bearer {}", secret.as_str()));
-                let val = match HeaderValue::from_str(&bearer) {
-                    Ok(mut v) => {
-                        // Kept out of `Debug` output and HPACK indexing.
-                        v.set_sensitive(true);
-                        v
+            RouteSecret::Broker => {
+                let creds = self.credentials.as_ref();
+                let route_and_tok = creds.and_then(|c| c.route_and_token(&route.prefix));
+                match route_and_tok {
+                    None => return Self::error_response(StatusCode::SERVICE_UNAVAILABLE, "credential unavailable"),
+                    Some((Some(route_spec), token_opt)) => {
+                        let mut target_url = match Url::parse(&route_spec.upstream_url) {
+                            Ok(u) => u,
+                            Err(_) => {
+                                return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid upstream URL");
+                            }
+                        };
+                        let target_base_path = target_url.path().trim_end_matches('/');
+                        let combined_path = format!("{}{}", target_base_path, remainder);
+                        target_url.set_path(&combined_path);
+                        target_url.set_query(uri.query());
+
+                        if route_spec.delivery_mode == sandy_broker_client::DeliveryMode::PassThrough {
+                            // Zero broker auth injected (INV-2)
+                            (target_url, None)
+                        } else {
+                            let Some(token) = token_opt else {
+                                return Self::error_response(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "credential token unavailable",
+                                );
+                            };
+                            if let Some(ref inj) = route_spec.injection {
+                                let val_str = match &inj.scheme {
+                                    Some(scheme) => format!("{scheme} {}", token.as_str()),
+                                    None => token.as_str().to_string(),
+                                };
+                                let header_name = match HeaderName::from_bytes(inj.header_name.as_bytes()) {
+                                    Ok(n) => n,
+                                    Err(_) => {
+                                        return Self::error_response(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "invalid header name",
+                                        );
+                                    }
+                                };
+                                let val = match HeaderValue::from_str(&val_str) {
+                                    Ok(mut v) => {
+                                        v.set_sensitive(true);
+                                        v
+                                    }
+                                    Err(_) => {
+                                        return Self::error_response(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "invalid header value",
+                                        );
+                                    }
+                                };
+                                headers.insert(header_name, val);
+
+                                for (k, v) in &inj.extra_headers {
+                                    let extra_name = match HeaderName::from_bytes(k.as_bytes()) {
+                                        Ok(n) => n,
+                                        Err(_) => {
+                                            return Self::error_response(
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                "invalid extra header name",
+                                            );
+                                        }
+                                    };
+                                    let extra_val = match HeaderValue::from_str(v) {
+                                        Ok(v) => v,
+                                        Err(_) => {
+                                            return Self::error_response(
+                                                StatusCode::INTERNAL_SERVER_ERROR,
+                                                "invalid extra header value",
+                                            );
+                                        }
+                                    };
+                                    headers.insert(extra_name, extra_val);
+                                }
+                            }
+                            (target_url, None)
+                        }
                     }
-                    Err(_) => {
-                        return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid secret header value");
+                    Some((None, token_opt)) => {
+                        let Some(token) = token_opt else {
+                            return Self::error_response(StatusCode::SERVICE_UNAVAILABLE, "credential unavailable");
+                        };
+                        let mut target_url = route.upstream_url.clone();
+                        let target_base_path = target_url.path().trim_end_matches('/');
+                        let combined_path = format!("{}{}", target_base_path, remainder);
+                        target_url.set_path(&combined_path);
+                        target_url.set_query(uri.query());
+                        (target_url, Some((token, &route.auth_header)))
                     }
-                };
-                headers.insert(hyper::header::AUTHORIZATION, val);
-                if route.auth_header == LlmAuthHeader::AnthropicOAuthBearer {
-                    ensure_anthropic_oauth_beta(&mut headers);
                 }
             }
-            LlmAuthHeader::XGoogApiKey => {
-                let val = match HeaderValue::from_str(secret.as_str()) {
-                    Ok(mut v) => {
-                        // Kept out of `Debug` output and HPACK indexing.
-                        v.set_sensitive(true);
-                        v
+        };
+
+        // Inject the configured secret header when applicable.
+        if let Some((secret, auth_header)) = secret_to_inject {
+            match auth_header {
+                LlmAuthHeader::XApiKey => {
+                    let val = match HeaderValue::from_str(secret.as_str()) {
+                        Ok(mut v) => {
+                            // Kept out of `Debug` output and HPACK indexing.
+                            v.set_sensitive(true);
+                            v
+                        }
+                        Err(_) => {
+                            return Self::error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "invalid secret header value",
+                            );
+                        }
+                    };
+                    headers.insert(HeaderName::from_static("x-api-key"), val);
+                }
+                LlmAuthHeader::AuthorizationBearer | LlmAuthHeader::AnthropicOAuthBearer => {
+                    let bearer = Zeroizing::new(format!("Bearer {}", secret.as_str()));
+                    let val = match HeaderValue::from_str(&bearer) {
+                        Ok(mut v) => {
+                            // Kept out of `Debug` output and HPACK indexing.
+                            v.set_sensitive(true);
+                            v
+                        }
+                        Err(_) => {
+                            return Self::error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "invalid secret header value",
+                            );
+                        }
+                    };
+                    headers.insert(hyper::header::AUTHORIZATION, val);
+                    if *auth_header == LlmAuthHeader::AnthropicOAuthBearer {
+                        ensure_anthropic_oauth_beta(&mut headers);
                     }
-                    Err(_) => {
-                        return Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "invalid secret header value");
-                    }
-                };
-                headers.insert(HeaderName::from_static("x-goog-api-key"), val);
+                }
+                LlmAuthHeader::XGoogApiKey => {
+                    let val = match HeaderValue::from_str(secret.as_str()) {
+                        Ok(mut v) => {
+                            // Kept out of `Debug` output and HPACK indexing.
+                            v.set_sensitive(true);
+                            v
+                        }
+                        Err(_) => {
+                            return Self::error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "invalid secret header value",
+                            );
+                        }
+                    };
+                    headers.insert(HeaderName::from_static("x-goog-api-key"), val);
+                }
             }
         }
 
