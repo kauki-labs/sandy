@@ -215,7 +215,11 @@ impl CredentialProvider for BrokerCredentialProvider {
         let handle = CredentialHandle {
             id: lease.lease_id.clone(),
         };
-        Ok(Minted::new(lease.token.to_string(), lease.expires_at, handle))
+        let token = lease
+            .token
+            .as_ref()
+            .ok_or_else(|| CredError::Mint("broker lease has no token".to_string()))?;
+        Ok(Minted::new(token.to_string(), lease.expires_at, handle))
     }
 
     fn revoke(&self, lease: &Lease) -> Result<(), CredError> {

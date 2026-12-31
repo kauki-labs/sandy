@@ -20,7 +20,7 @@
 //! zeroized.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -116,6 +116,65 @@ pub struct ClientConfig {
     pub call_deadline: Duration,
 }
 
+/// Memory mount mode: read-only or read-write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemoryMountMode {
+    /// Read-only access.
+    #[serde(rename = "ro")]
+    Ro,
+    /// Read-write access.
+    #[serde(rename = "rw")]
+    Rw,
+}
+
+/// A memory bank mount request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryMount {
+    /// Memory bank name (for example `org/curated`).
+    pub bank: String,
+    /// Mount mode (`ro` or `rw`).
+    pub mode: MemoryMountMode,
+}
+
+/// Route delivery mode from the broker catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    /// Static single-token route.
+    Direct,
+    /// Deterministic round-robin account rotation pool.
+    RoundRobin,
+    /// On-demand signed token mint (e.g. OpenBao memory JWT).
+    Mint,
+    /// Pass-through without credential injection.
+    PassThrough,
+}
+
+/// HTTP header injection specification for authenticated routes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InjectionSpec {
+    /// Target header name (for example `Authorization` or `x-api-key`).
+    pub header_name: String,
+    /// Optional header scheme (for example `Bearer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// Additional headers to inject into the upstream request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+/// Broker-returned upstream route specification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteSpec {
+    /// Verified HTTPS upstream URL.
+    pub upstream_url: String,
+    /// Credential delivery mode.
+    pub delivery_mode: DeliveryMode,
+    /// Optional header injection specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection: Option<InjectionSpec>,
+}
+
 /// A lease request: the v1 body plus the optional v2 fields. Unset fields are left out of the
 /// body, so a request that sets none is today's request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,6 +187,8 @@ pub struct LeaseRequest {
     pub repositories: Option<Vec<String>>,
     /// Permissions to narrow the lease to.
     pub permissions: Option<HashMap<String, String>>,
+    /// Memory mounts to narrow the lease to.
+    pub mounts: Option<Vec<MemoryMount>>,
     /// Run the lease belongs to (1 to 64 of `A-Za-z0-9_-`); the broker validates it.
     pub run_id: Option<String>,
     /// Identity profile name; the broker validates it.
@@ -141,18 +202,33 @@ pub struct LeaseRequest {
 pub struct Lease {
     /// The broker's id for the lease; not secret.
     pub lease_id: String,
-    /// The credential.
-    pub token: Zeroizing<String>,
+    /// The credential; `None` only for `pass_through` routes.
+    pub token: Option<Zeroizing<String>>,
     /// When the broker says the lease ends, or `now + ttl` when it did not say.
     pub expires_at: SystemTime,
+    /// Upstream route specification (additive v2).
+    pub route: Option<RouteSpec>,
+}
+
+impl Lease {
+    /// Token string slice if present.
+    #[must_use]
+    pub fn token_str(&self) -> Option<&str> {
+        self.token.as_deref().map(|s| s.as_str())
+    }
 }
 
 impl std::fmt::Debug for Lease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let token_disp = match &self.token {
+            Some(_) => "[redacted]",
+            None => "None",
+        };
         f.debug_struct("Lease")
             .field("lease_id", &self.lease_id)
-            .field("token", &"[redacted]")
+            .field("token", &token_disp)
             .field("expires_at", &self.expires_at)
+            .field("route", &self.route)
             .finish()
     }
 }
@@ -286,8 +362,9 @@ impl BrokerClient {
         };
         Ok(Lease {
             lease_id: parsed.lease_id,
-            token: Zeroizing::new(parsed.token),
+            token: parsed.token.map(Zeroizing::new),
             expires_at,
+            route: None,
         })
     }
 
@@ -425,9 +502,12 @@ struct CreateLeaseBody<'a> {
 #[derive(Deserialize)]
 struct CreateLeaseResponse {
     lease_id: String,
-    token: String,
+    #[serde(default)]
+    token: Option<String>,
     #[serde(default)]
     expires_at: Option<serde_json::Value>,
+    #[serde(default)]
+    route: Option<RouteSpec>,
 }
 
 #[derive(Deserialize)]

@@ -440,15 +440,21 @@ impl CredentialSet {
             return Err((lease.lease_id, "lease id cannot be revalidated or released"));
         }
         // The token goes into a header value as is (and after `Bearer `): visible ASCII only.
-        if lease.token.is_empty() || !lease.token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err((lease.lease_id, "token is empty or not a header-safe value"));
-        }
+        let token = match &lease.token {
+            Some(tok) => {
+                if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err((lease.lease_id, "token is empty or not a header-safe value"));
+                }
+                Arc::new(tok.clone())
+            }
+            None => Arc::new(Zeroizing::new(String::new())),
+        };
         let Some(deadline) = self.deadline_for(lease.expires_at) else {
             return Err((lease.lease_id, "lease has already expired"));
         };
         Ok(Held {
             lease_id: lease.lease_id,
-            token: Arc::new(lease.token),
+            token,
             deadline,
         })
     }
@@ -574,6 +580,7 @@ where
             run_id: Some(self.run_id.clone()),
             profile: self.profile.clone(),
             supersedes,
+            mounts: None,
         }
     }
 
@@ -978,8 +985,9 @@ mod fake_broker {
                 Box::new(move |_, n| {
                     Ok(Lease {
                         lease_id: format!("lease-{n}"),
-                        token: Zeroizing::new(format!("tok-{n}")),
+                        token: Some(Zeroizing::new(format!("tok-{n}"))),
                         expires_at: c.at(ttl),
+                        route: None,
                     })
                 }),
             )
@@ -1123,8 +1131,9 @@ mod fake_broker {
                 s.lock().expect("lock").push(req.clone());
                 Ok(Lease {
                     lease_id: format!("lease-{n}"),
-                    token: Zeroizing::new(format!("tok-{n}")),
+                    token: Some(Zeroizing::new(format!("tok-{n}"))),
                     expires_at: c.at(LEASE_TTL),
+                    route: None,
                 })
             }),
         );
@@ -1167,8 +1176,9 @@ mod fake_broker {
             Box::new(move |_, n| match n {
                 1 => Ok(Lease {
                     lease_id: "lease-1".into(),
-                    token: Zeroizing::new("tok-1".into()),
+                    token: Some(Zeroizing::new("tok-1".into())),
                     expires_at: c.at(LEASE_TTL),
+                    route: None,
                 }),
                 _ => Err(failure
                     .lock()
@@ -1209,8 +1219,9 @@ mod fake_broker {
             Box::new(move |_, _| {
                 Ok(Lease {
                     lease_id: "lease-1".into(),
-                    token: Zeroizing::new(tok.into()),
+                    token: Some(Zeroizing::new(tok.into())),
                     expires_at: c.at(Duration::from_secs(ttl_secs)),
+                    route: None,
                 })
             }),
         );
@@ -1238,8 +1249,9 @@ mod fake_broker {
             Box::new(move |_, _| {
                 Ok(Lease {
                     lease_id: id.into(),
-                    token: Zeroizing::new("tok-1".into()),
+                    token: Some(Zeroizing::new("tok-1".into())),
                     expires_at: c.at(LEASE_TTL),
+                    route: None,
                 })
             }),
         );
@@ -1582,8 +1594,9 @@ mod fake_broker {
             Box::new(move |_, n| match n {
                 1 => Ok(Lease {
                     lease_id: "lease-1".into(),
-                    token: Zeroizing::new("tok-1".into()),
+                    token: Some(Zeroizing::new("tok-1".into())),
                     expires_at: c.at(Duration::from_secs(500)),
+                    route: None,
                 }),
                 _ => Err(failure
                     .lock()
@@ -1656,8 +1669,9 @@ mod fake_broker {
             Box::new(move |_, n| match n {
                 1 => Ok(Lease {
                     lease_id: "lease-1".into(),
-                    token: Zeroizing::new("tok-1".into()),
+                    token: Some(Zeroizing::new("tok-1".into())),
                     expires_at: c.at(Duration::from_secs(500)),
+                    route: None,
                 }),
                 _ => Err(BrokerError::Status { status: 403 }),
             }),
@@ -1680,8 +1694,9 @@ mod fake_broker {
                 2 => Err(BrokerError::Status { status: 500 }),
                 _ => Ok(Lease {
                     lease_id: format!("lease-{n}"),
-                    token: Zeroizing::new(format!("tok-{n}")),
+                    token: Some(Zeroizing::new(format!("tok-{n}"))),
                     expires_at: c.at(Duration::from_secs(900)),
+                    route: None,
                 }),
             }),
         );
@@ -1723,8 +1738,9 @@ mod fake_broker {
                 Some(err) => Err(err),
                 None => Ok(Lease {
                     lease_id: format!("lease-{n}"),
-                    token: Zeroizing::new(format!("tok-{n}")),
+                    token: Some(Zeroizing::new(format!("tok-{n}"))),
                     expires_at: c.at(ttl),
+                    route: None,
                 }),
             }),
         )
@@ -2039,8 +2055,9 @@ mod cancel_safety {
             };
             let lease = Lease {
                 lease_id: format!("lease-{n}"),
-                token: Zeroizing::new(token),
+                token: Some(Zeroizing::new(token)),
                 expires_at: self.clock.wall() + self.ttl,
+                route: None,
             };
             let err = self
                 .mint_err_on
