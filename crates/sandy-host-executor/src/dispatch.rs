@@ -1659,8 +1659,9 @@ pub fn handle_dispatch(
                 sandy_egress_proxy::load_llm_routes_from_env(&staged_secret_names)
                     .map_err(|e| BackendError::Spawn(format!("host LLM proxy routes: {e}")))?
             } else {
-                // Always enforce INV-1 even when egress proxy is off: never stage an LLM API key into guest secrets.
-                let _ = sandy_egress_proxy::load_llm_routes_from_env(&staged_secret_names)
+                // Always enforce INV-1 even when egress proxy is off: never stage an LLM API key into guest secrets,
+                // without advancing OAuth round-robin rotation on non-proxied dispatches.
+                sandy_egress_proxy::validate_llm_routes_from_env(&staged_secret_names)
                     .map_err(|e| BackendError::Spawn(format!("host LLM proxy routes: {e}")))?;
                 Vec::new()
             };
