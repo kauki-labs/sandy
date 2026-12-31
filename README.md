@@ -94,6 +94,7 @@ makes sense):
 | `--secret NAME=@PATH`                      | inject the file's bytes as `$NAME` in-guest (never on argv/env)                                                  |
 | `--env KEY=VALUE`                          | set an environment variable in-guest                                                                             |
 | `--credential <name>`                      | mint a scoped token from a `sandy cred github` trust root, inject it as `$GITHUB_TOKEN`, revoke at teardown      |
+| `--profile NAME`                           | identity profile `sandyd` resolves (`SANDY_PROFILES`); its credentials ride by proxy. Not `--agent-profile`      |
 | `--allow HOST:PORT`                        | egress allow-list entry (enforced on Linux; macOS has no guest NIC, so nothing to filter)                        |
 | `--cpu N` / `--mem MiB` / `--timeout SECS` | resource knobs                                                                                                   |
 | `-o plain` (default) / `-o json`           | human summary, or the full structured envelope for agents                                                        |

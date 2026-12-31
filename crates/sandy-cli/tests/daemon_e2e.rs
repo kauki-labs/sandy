@@ -834,6 +834,41 @@ fn a_credentialed_submit_is_refused_when_no_host_shares_the_filesystem() -> anyh
     Ok(())
 }
 
+/// `--profile` reaches the real `sandyd`: a daemon with no identity profile registry (`SANDY_PROFILES` unset) refuses
+/// the Submit, and the refusal comes back to the CLI as a clear error. The same Submit without the flag is accepted
+/// (INV-7).
+#[test]
+fn a_profile_submit_to_a_daemon_with_no_registry_is_refused_clearly() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir().context("temp dir")?;
+    let daemon = spawn_daemon_with_host(tmp.path())?;
+    let manifest = tmp.path().join("manifest.bin");
+    std::fs::write(&manifest, b"opaque").context("write manifest")?;
+    let manifest = manifest.to_str().context("manifest path is utf8")?;
+    let base = [
+        "daemon",
+        "submit",
+        manifest,
+        "--manifest-encoding",
+        "test/v1",
+        "--isolation-class",
+        "trusted",
+    ];
+
+    let plain = sandy(&daemon, &base)?;
+    assert!(plain.status.success(), "stderr: {}", stderr_of(&plain));
+
+    let mut with_profile = base.to_vec();
+    with_profile.extend(["--profile", "forge-rw"]);
+    let refused = sandy(&daemon, &with_profile)?;
+    assert!(!refused.status.success(), "a profile Submit must be refused");
+    assert!(
+        stderr_of(&refused).contains("no identity profile registry is configured"),
+        "stderr: {}",
+        stderr_of(&refused)
+    );
+    Ok(())
+}
+
 /// An unknown `--cred-capability` value is an input error (exit 2) even with no
 /// daemon to connect to, not a retryable infrastructure failure.
 #[test]

@@ -100,6 +100,9 @@ enum Command {
         /// `--env KEY=VALUE` (repeatable).
         #[arg(long = "env")]
         env: Vec<String>,
+        /// Identity profile `sandyd` resolves by name; its credentials reach the job by proxy. Not `--agent-profile`.
+        #[arg(long, value_name = "NAME", value_parser = non_blank_profile)]
+        profile: Option<String>,
         /// `--allow HOST:PORT` egress allow-list entry (repeatable).
         #[arg(long = "allow")]
         allow: Vec<String>,
@@ -204,6 +207,14 @@ impl From<IsolationClassArg> for sandy_control_proto::IsolationClass {
             IsolationClassArg::Untrusted => sandy_control_proto::IsolationClass::Untrusted,
         }
     }
+}
+
+/// `--profile` value parser: a blank name is refused here, before any connection. The catalog is `sandyd`'s to check.
+fn non_blank_profile(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("the profile name must not be empty or whitespace-only".to_owned());
+    }
+    Ok(raw.to_owned())
 }
 
 /// `sandy daemon <op>`: one control-RPC call to `sandyd` per invocation.
@@ -333,6 +344,9 @@ enum DaemonOp {
         /// `read-pr` | `write-pr` (repeatable; default `read-code`).
         #[arg(long = "cred-capability", requires = "credential")]
         cred_capability: Vec<String>,
+        /// Identity profile `sandyd` resolves by name; its credentials reach the job by proxy. Not `--agent-profile`.
+        #[arg(long, value_name = "NAME", value_parser = non_blank_profile)]
+        profile: Option<String>,
         /// `--allow HOST:PORT` egress allow-list entry (repeatable), as `sandy run --allow` (A1 of #483). Any
         /// entry runs the job's guest behind the host's egress proxy with exactly these destinations. Needs a
         /// host-executor that declared `egress_proxy`; `sandyd` refuses the Submit otherwise. No entry means no
@@ -1291,6 +1305,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
             cred_capability,
             digests,
             acp,
+            profile,
             ..
         } => {
             // clap's `required_unless_present = "flake"`/`conflicts_with`
@@ -1336,7 +1351,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
                 cred_capabilities: cred_capability,
                 egress: submit_egress,
                 acp,
-                profile: None,
+                profile,
             })
         }
         DaemonOp::Cancel { job_id } => {
@@ -1631,6 +1646,7 @@ fn dispatch(command: Command, output: OutputFormat) -> i32 {
             credential,
             cred_capability,
             acp,
+            profile,
             command,
         } => dispatch_daemon(
             DaemonOp::Submit {
@@ -1658,6 +1674,7 @@ fn dispatch(command: Command, output: OutputFormat) -> i32 {
                 allow,
                 digests,
                 acp,
+                profile,
                 wait: true,
                 wait_timeout: run_wait_bound(timeout),
             },
