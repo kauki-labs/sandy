@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7](https://github.com/kauki-labs/sandy/compare/sandy-cli-v0.2.6...sandy-cli-v0.2.7) - 2026-12-31
+
+### Added
+
+- _(cli)_ add --profile to run and daemon submit ([#992](https://github.com/kauki-labs/sandy/pull/992))
+- _(profiles,memory)_ generic agent profile catalog resolver and host Memory Seam v2 UDS proxy ([#990](https://github.com/kauki-labs/sandy/pull/990))
+
 ## [0.2.6](https://github.com/kauki-labs/sandy/compare/sandy-cli-v0.2.5...sandy-cli-v0.2.6) - 2026-12-30
 
 ### Added

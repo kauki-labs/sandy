@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.6](https://github.com/kauki-labs/sandy/compare/sandy-agent-v0.2.5...sandy-agent-v0.2.6) - 2026-12-31
+
+### Added
+
+- _(cli)_ add --profile to run and daemon submit ([#992](https://github.com/kauki-labs/sandy/pull/992))
+
 ## [0.2.5](https://github.com/kauki-labs/sandy/compare/sandy-agent-v0.2.4...sandy-agent-v0.2.5) - 2026-12-30
 
 ### Added
