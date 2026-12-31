@@ -75,6 +75,9 @@ pub const CLAUDE_OAUTH_TOKENS_DIR_ENV: &str = "SANDY_CLAUDE_OAUTH_TOKENS_DIR";
 /// Secret name blocked from guest staging whenever host-side Claude OAuth proxy injection is configured (INV-1).
 pub const CLAUDE_OAUTH_SECRET_NAME: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
+/// Anthropic beta token required on upstream requests authenticating with a Claude subscription OAuth token.
+pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
+
 /// Process-wide round-robin counter for [`CLAUDE_OAUTH_TOKENS_DIR_ENV`] across dispatches.
 static CLAUDE_OAUTH_RR_INDEX: AtomicUsize = AtomicUsize::new(0);
 
@@ -314,8 +317,10 @@ fn load_claude_oauth_dir_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// Resolve an optional host-side Claude subscription OAuth route for `/anthropic` -> `https://api.anthropic.com`.
 ///
-/// Mutually exclusive between a single `token_file` and a round-robin `tokens_dir`. Enforces INV-1 against
-/// `staged_guest_secrets` whenever active so a real `CLAUDE_CODE_OAUTH_TOKEN` is never staged into the guest.
+/// Mutually exclusive between a single `token_file` and a round-robin `tokens_dir`. Pass `rr_counter: Some(...)`
+/// when selecting a token for a live run; pass `None` for validation-only checks so rotation does not advance.
+/// Enforces INV-1 against `staged_guest_secrets` whenever active so a real `CLAUDE_CODE_OAUTH_TOKEN` is never
+/// staged into the guest.
 ///
 /// # Errors
 /// Returns an error if both inputs are set, `CLAUDE_CODE_OAUTH_TOKEN` is staged, or any file/dir fails 0600/0700
@@ -323,7 +328,7 @@ fn load_claude_oauth_dir_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 pub fn load_claude_oauth_route_from_settings(
     token_file: Option<&Path>,
     tokens_dir: Option<&Path>,
-    rr_counter: &AtomicUsize,
+    rr_counter: Option<&AtomicUsize>,
     staged_guest_secrets: &[String],
 ) -> Result<Option<LlmRouteConfig>, String> {
     if token_file.is_some() && tokens_dir.is_some() {
@@ -354,14 +359,19 @@ pub fn load_claude_oauth_route_from_settings(
         }
         (None, Some(dir)) => {
             let files = load_claude_oauth_dir_files(dir)?;
-            let idx = rr_counter.fetch_add(1, Ordering::Relaxed) % files.len();
+            let idx = match rr_counter {
+                Some(counter) => counter.fetch_add(1, Ordering::Relaxed) % files.len(),
+                None => 0,
+            };
             let chosen = files[idx].clone();
-            let account = chosen.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
-            tracing::info!(
-                account = %account,
-                pool_size = files.len(),
-                "selected host Claude OAuth token for /anthropic proxy route"
-            );
+            if rr_counter.is_some() {
+                let account = chosen.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
+                tracing::info!(
+                    account = %account,
+                    pool_size = files.len(),
+                    "selected host Claude OAuth token for /anthropic proxy route"
+                );
+            }
             chosen
         }
         _ => unreachable!("checked above"),
@@ -370,7 +380,7 @@ pub fn load_claude_oauth_route_from_settings(
     Ok(Some(LlmRouteConfig {
         prefix: "/anthropic".to_owned(),
         upstream: "https://api.anthropic.com".to_owned(),
-        auth_header: LlmAuthHeader::AuthorizationBearer,
+        auth_header: LlmAuthHeader::AnthropicOAuthBearer,
         secret_file: chosen,
     }))
 }
@@ -387,13 +397,10 @@ pub fn merge_claude_oauth_route(
     routes
 }
 
-/// Build validated [`LlmRouteConfig`]s from `SANDY_LLM_GATEWAY_URL`/`SANDY_LLM_GATEWAY_TOKEN_FILE`,
-/// `SANDY_OPERATOR_SECRETS_DIR`, and optional `SANDY_CLAUDE_OAUTH_TOKEN_FILE`/`SANDY_CLAUDE_OAUTH_TOKENS_DIR`,
-/// always enforcing INV-1 against `staged_guest_secrets`.
-///
-/// # Errors
-/// Returns an error message on INV-1 violation, invalid gateway/OAuth settings, or unsafe secret file metadata.
-pub fn load_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<Vec<LlmRouteConfig>, String> {
+fn read_llm_routes_from_env(
+    staged_guest_secrets: &[String],
+    rr_counter: Option<&AtomicUsize>,
+) -> Result<Vec<LlmRouteConfig>, String> {
     let gateway_url = match std::env::var_os(LLM_GATEWAY_URL_ENV) {
         Some(raw) if !raw.is_empty() => {
             let s = raw
@@ -425,10 +432,49 @@ pub fn load_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<Vec<L
     let oauth_route = load_claude_oauth_route_from_settings(
         claude_oauth_file.as_deref(),
         claude_oauth_dir.as_deref(),
-        &CLAUDE_OAUTH_RR_INDEX,
+        rr_counter,
         staged_guest_secrets,
     )?;
     Ok(merge_claude_oauth_route(base_routes, oauth_route))
+}
+
+/// Build validated [`LlmRouteConfig`]s from `SANDY_LLM_GATEWAY_URL`/`SANDY_LLM_GATEWAY_TOKEN_FILE`,
+/// `SANDY_OPERATOR_SECRETS_DIR`, and optional `SANDY_CLAUDE_OAUTH_TOKEN_FILE`/`SANDY_CLAUDE_OAUTH_TOKENS_DIR`,
+/// always enforcing INV-1 against `staged_guest_secrets` and advancing round-robin selection when active.
+///
+/// # Errors
+/// Returns an error message on INV-1 violation, invalid gateway/OAuth settings, or unsafe secret file metadata.
+pub fn load_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<Vec<LlmRouteConfig>, String> {
+    read_llm_routes_from_env(staged_guest_secrets, Some(&CLAUDE_OAUTH_RR_INDEX))
+}
+
+/// Validate host LLM route settings and INV-1 against `staged_guest_secrets` without advancing round-robin state.
+///
+/// # Errors
+/// Returns an error message on INV-1 violation, invalid gateway/OAuth settings, or unsafe secret file metadata.
+pub fn validate_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<(), String> {
+    let _ = read_llm_routes_from_env(staged_guest_secrets, None)?;
+    Ok(())
+}
+
+/// Ensure the `anthropic-beta` header contains [`ANTHROPIC_OAUTH_BETA`] without dropping or duplicating guest values.
+fn ensure_anthropic_oauth_beta(headers: &mut HeaderMap) {
+    let name = HeaderName::from_static("anthropic-beta");
+    let mut betas: Vec<String> = headers
+        .get_all(&name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if !betas.iter().any(|b| b.eq_ignore_ascii_case(ANTHROPIC_OAUTH_BETA)) {
+        betas.push(ANTHROPIC_OAUTH_BETA.to_owned());
+    }
+    if let Ok(val) = HeaderValue::from_str(&betas.join(",")) {
+        headers.insert(name, val);
+    }
 }
 
 /// Supported authentication header types for upstream LLM routes.
@@ -439,6 +485,9 @@ pub enum LlmAuthHeader {
     XApiKey,
     /// `Authorization: Bearer <secret>` (OpenAI, Groq, OpenRouter, etc.)
     AuthorizationBearer,
+    /// `Authorization: Bearer <secret>` plus `anthropic-beta: oauth-2025-04-20` (Anthropic Claude subscription OAuth)
+    #[serde(rename = "anthropic-oauth-bearer")]
+    AnthropicOAuthBearer,
     /// `x-goog-api-key: <secret>` (Google Gemini)
     XGoogApiKey,
 }
@@ -861,7 +910,7 @@ impl LlmProxy {
                 };
                 headers.insert(HeaderName::from_static("x-api-key"), val);
             }
-            LlmAuthHeader::AuthorizationBearer => {
+            LlmAuthHeader::AuthorizationBearer | LlmAuthHeader::AnthropicOAuthBearer => {
                 let bearer = Zeroizing::new(format!("Bearer {}", secret.as_str()));
                 let val = match HeaderValue::from_str(&bearer) {
                     Ok(mut v) => {
@@ -874,6 +923,9 @@ impl LlmProxy {
                     }
                 };
                 headers.insert(hyper::header::AUTHORIZATION, val);
+                if route.auth_header == LlmAuthHeader::AnthropicOAuthBearer {
+                    ensure_anthropic_oauth_beta(&mut headers);
+                }
             }
             LlmAuthHeader::XGoogApiKey => {
                 let val = match HeaderValue::from_str(secret.as_str()) {
@@ -1149,7 +1201,7 @@ mod route_loader_tests {
         let rr = AtomicUsize::new(0);
         let base = load_llm_routes_from_settings(Some("https://llm.example.internal"), Some(&gw_tok), None, &[])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let oauth = load_claude_oauth_route_from_settings(Some(&oauth_tok), None, &rr, &[])
+        let oauth = load_claude_oauth_route_from_settings(Some(&oauth_tok), None, Some(&rr), &[])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         let merged = merge_claude_oauth_route(base, oauth);
 
@@ -1157,7 +1209,7 @@ mod route_loader_tests {
         let by_prefix: std::collections::HashMap<&str, &LlmRouteConfig> =
             merged.iter().map(|r| (r.prefix.as_str(), r)).collect();
         assert_eq!(by_prefix["/anthropic"].upstream, "https://api.anthropic.com");
-        assert_eq!(by_prefix["/anthropic"].auth_header, LlmAuthHeader::AuthorizationBearer);
+        assert_eq!(by_prefix["/anthropic"].auth_header, LlmAuthHeader::AnthropicOAuthBearer);
         assert_eq!(by_prefix["/anthropic"].secret_file, oauth_tok);
         assert_eq!(by_prefix["/openai"].upstream, "https://llm.example.internal");
         assert_eq!(by_prefix["/gemini"].upstream, "https://llm.example.internal");
@@ -1177,13 +1229,16 @@ mod route_loader_tests {
         }
 
         let rr = AtomicUsize::new(0);
-        let r1 = load_claude_oauth_route_from_settings(None, Some(dir.path()), &rr, &[])
+        let r1 = load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[])
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("expected route"))?;
-        let r2 = load_claude_oauth_route_from_settings(None, Some(dir.path()), &rr, &[])
+        // Validation-only check (rr_counter = None) must not advance rotation.
+        let _ = load_claude_oauth_route_from_settings(None, Some(dir.path()), None, &[])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let r2 = load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[])
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("expected route"))?;
-        let r3 = load_claude_oauth_route_from_settings(None, Some(dir.path()), &rr, &[])
+        let r3 = load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[])
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("expected route"))?;
 
@@ -1194,26 +1249,55 @@ mod route_loader_tests {
     }
 
     #[test]
+    fn ensure_anthropic_oauth_beta_should_preserve_and_deduplicate_values() -> anyhow::Result<()> {
+        let mut empty = HeaderMap::new();
+        ensure_anthropic_oauth_beta(&mut empty);
+        assert_eq!(
+            empty.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+            Some(ANTHROPIC_OAUTH_BETA)
+        );
+
+        let mut existing = HeaderMap::new();
+        existing.insert(
+            HeaderName::from_static("anthropic-beta"),
+            HeaderValue::from_static("claude-code-20250219,interleaved-thinking-2025-05-14"),
+        );
+        ensure_anthropic_oauth_beta(&mut existing);
+        assert_eq!(
+            existing.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+            Some("claude-code-20250219,interleaved-thinking-2025-05-14,oauth-2025-04-20")
+        );
+
+        // Calling again must not duplicate oauth-2025-04-20.
+        ensure_anthropic_oauth_beta(&mut existing);
+        assert_eq!(
+            existing.get("anthropic-beta").and_then(|v| v.to_str().ok()),
+            Some("claude-code-20250219,interleaved-thinking-2025-05-14,oauth-2025-04-20")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn claude_oauth_should_fail_closed_on_inv1_ambiguous_or_unsafe_inputs() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let rr = AtomicUsize::new(0);
 
         // Empty directory refused
-        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), &rr, &[]).is_err());
+        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[]).is_err());
 
         let tok = dir.path().join("bp");
         std::fs::write(&tok, "sk-ant-oat01-bp\n")?;
         std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600))?;
 
         // Both file and dir set refused
-        assert!(load_claude_oauth_route_from_settings(Some(&tok), Some(dir.path()), &rr, &[]).is_err());
+        assert!(load_claude_oauth_route_from_settings(Some(&tok), Some(dir.path()), Some(&rr), &[]).is_err());
 
         // INV-1: staged CLAUDE_CODE_OAUTH_TOKEN refused when host OAuth proxy is enabled
         let inv1 = load_claude_oauth_route_from_settings(
             Some(&tok),
             None,
-            &rr,
+            Some(&rr),
             &["/run/sandy/secrets/CLAUDE_CODE_OAUTH_TOKEN".to_string()],
         )
         .unwrap_err();
@@ -1221,21 +1305,21 @@ mod route_loader_tests {
 
         // Loose directory mode (0755) refused
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
-        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), &rr, &[]).is_err());
+        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[]).is_err());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
 
         // Symlink inside tokens dir refused
         let link = dir.path().join("hopr");
         std::os::unix::fs::symlink(&tok, &link)?;
-        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), &rr, &[]).is_err());
+        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[]).is_err());
         std::fs::remove_file(&link)?;
 
         // Empty token file refused
         let empty = dir.path().join("empty");
         std::fs::write(&empty, "\n")?;
         std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o600))?;
-        assert!(load_claude_oauth_route_from_settings(Some(&empty), None, &rr, &[]).is_err());
-        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), &rr, &[]).is_err());
+        assert!(load_claude_oauth_route_from_settings(Some(&empty), None, Some(&rr), &[]).is_err());
+        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[]).is_err());
         Ok(())
     }
 }
