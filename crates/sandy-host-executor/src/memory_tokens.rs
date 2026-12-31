@@ -754,6 +754,13 @@ impl MemoryTokenBracket {
         &self.token_id
     }
 
+    /// Host-side `0600` file holding the minted bearer token (consumed by [`crate::memory_proxy::MemoryProxyGuard`]
+    /// so the token never enters the guest under INV-1).
+    #[must_use]
+    pub fn token_path(&self) -> &Path {
+        &self.token_path
+    }
+
     /// File-sourced secret reference exposing `MEMORY_TOKEN` inside the guest's secret share.
     #[must_use]
     pub fn secret_ref(&self) -> SecretRef {

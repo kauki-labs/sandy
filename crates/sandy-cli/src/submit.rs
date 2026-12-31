@@ -103,6 +103,11 @@ pub fn template_source(template: &str) -> Result<(String, Option<String>), PlanE
             "a topology attr has exactly a system and a hypervisor".to_owned(),
         ));
     }
+    if template.starts_with(sandy_guest_template::agent_profiles::PROFILE_REF_PREFIX) {
+        sandy_guest_template::agent_profiles::parse_profile_ref(template)
+            .map_err(|e| PlanError::Invalid(e.to_string()))?;
+        return Ok((template.to_owned(), None));
+    }
     if template.contains(['/', ':']) || template == "." {
         return Ok((template.to_owned(), None));
     }
