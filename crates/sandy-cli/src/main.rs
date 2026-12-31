@@ -100,7 +100,8 @@ enum Command {
         /// `--env KEY=VALUE` (repeatable).
         #[arg(long = "env")]
         env: Vec<String>,
-        /// Identity profile `sandyd` resolves by name; its credentials reach the job by proxy. Not `--agent-profile`.
+        /// Identity profile `sandyd` resolves by name; it applies the profile's egress preset, and the credential
+        /// reaches the job by proxy only when the profile sets `delivery = "proxy"`. Not `--agent-profile`.
         #[arg(long, value_name = "NAME", value_parser = non_blank_profile)]
         profile: Option<String>,
         /// `--allow HOST:PORT` egress allow-list entry (repeatable).
@@ -344,7 +345,8 @@ enum DaemonOp {
         /// `read-pr` | `write-pr` (repeatable; default `read-code`).
         #[arg(long = "cred-capability", requires = "credential")]
         cred_capability: Vec<String>,
-        /// Identity profile `sandyd` resolves by name; its credentials reach the job by proxy. Not `--agent-profile`.
+        /// Identity profile `sandyd` resolves by name; it applies the profile's egress preset, and the credential
+        /// reaches the job by proxy only when the profile sets `delivery = "proxy"`. Not `--agent-profile`.
         #[arg(long, value_name = "NAME", value_parser = non_blank_profile)]
         profile: Option<String>,
         /// `--allow HOST:PORT` egress allow-list entry (repeatable), as `sandy run --allow` (A1 of #483). Any

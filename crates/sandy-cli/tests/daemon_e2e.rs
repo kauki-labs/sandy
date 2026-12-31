@@ -166,6 +166,9 @@ fn spawn_mesh_daemon(tmp: &std::path::Path, register_host: bool) -> anyhow::Resu
     let host_identity = sandy_conn::TlsIdentity::generate().context("generate a stand-in host identity")?;
     drop((mesh_reserved, link_reserved));
     let child = Command::new(sandyd_bin()?)
+        // A developer's own registry must not leak in: the `--profile` test needs a daemon with none.
+        .env_remove("SANDY_PROFILES")
+        .env_remove("SANDY_EGRESS_PRESETS")
         .env("SANDY_SOCK", &sock)
         .env("SANDY_DB", tmp.join("sandyd.db"))
         .env("SANDY_MESH_LISTEN", mesh_addr.to_string())
