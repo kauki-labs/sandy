@@ -112,7 +112,7 @@ pub(crate) struct EgressLaunch<'a> {
 pub struct ProxyCredentials {
     /// Broker base URL (`https`).
     pub broker_url: String,
-    /// CA certificate PEM that alone is trusted for the broker (`SANDY_CRED_CA`).
+    /// PEM file of one or more CA certificates that alone are trusted for the broker (`SANDY_CRED_CA`).
     pub ca_path: PathBuf,
     /// Host runner client certificate PEM (`SANDY_CRED_CERT`).
     pub client_cert_path: PathBuf,

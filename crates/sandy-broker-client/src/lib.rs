@@ -62,12 +62,51 @@ pub enum BrokerError {
     Malformed(&'static str),
 }
 
+/// Read the CA file `SANDY_CRED_CA` names and return every certificate in it, so a bundle (a system
+/// store, a chain, a rotation overlap) is valid and the broker's root can sit anywhere in it.
+///
+/// Fails closed: an unreadable file, one with no certificate, and one with any malformed certificate
+/// (bad PEM framing, base64 or DER) are all errors, never a smaller trust set. Errors name the
+/// variable and the path, never the file's content.
+///
+/// # Errors
+/// [`BrokerError::Config`] as above.
+pub fn load_ca_bundle(path: &Path) -> Result<Vec<reqwest::Certificate>, BrokerError> {
+    let pem = std::fs::read(path)
+        .map_err(|e| BrokerError::Config(format!("SANDY_CRED_CA {}: cannot read: {e}", path.display())))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| {
+        BrokerError::Config(format!(
+            "SANDY_CRED_CA {}: a certificate is not valid PEM",
+            path.display()
+        ))
+    })?;
+    if certs.is_empty() {
+        return Err(BrokerError::Config(format!(
+            "SANDY_CRED_CA {}: holds no certificate",
+            path.display()
+        )));
+    }
+    // The DER of each entry is only checked when a client loads it, so load them into a throwaway one.
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_certs_only(certs.clone())
+        .build()
+        .map_err(|_| {
+            BrokerError::Config(format!(
+                "SANDY_CRED_CA {}: a certificate is not a valid X.509 certificate",
+                path.display()
+            ))
+        })?;
+    Ok(certs)
+}
+
 /// Where and as whom to reach the broker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientConfig {
     /// Broker base URL, for example `https://127.0.0.1:8443`.
     pub url: String,
-    /// CA certificate PEM that alone is trusted for the broker. `None` trusts the system roots.
+    /// PEM file of one or more CA certificates that alone are trusted for the broker, see [`load_ca_bundle`]. `None`
+    /// trusts the system roots.
     pub ca_path: Option<PathBuf>,
     /// Client certificate PEM.
     pub cert_path: PathBuf,
@@ -199,11 +238,7 @@ impl BrokerClient {
             .no_proxy()
             .timeout(config.call_deadline);
         if let Some(ca) = &config.ca_path {
-            let ca_pem =
-                std::fs::read(ca).map_err(|e| BrokerError::Config(format!("read CA cert {}: {e}", ca.display())))?;
-            let ca_cert = reqwest::Certificate::from_pem(&ca_pem)
-                .map_err(|e| BrokerError::Config(format!("parse CA certificate: {e}")))?;
-            builder = builder.tls_certs_only([ca_cert]);
+            builder = builder.tls_certs_only(load_ca_bundle(ca)?);
         }
         let http = builder
             .build()
