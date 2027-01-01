@@ -99,3 +99,62 @@ naming a preset the registry lacks exits 1. Renders nothing.
   {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+True (non-empty) when a client CA is configured (decision 11).
+*/}}
+{{- define "sandyd.clientCaEnabled" -}}
+{{- $ca := .Values.broker.clientCa | default dict -}}
+{{- if or $ca.configMap $ca.secret -}}true{{- end -}}
+{{- end }}
+
+{{/*
+Validate broker.clientCa and operator `uri` client records against the rules sandy-broker enforces at start
+(decision 11): a CA needs mTLS, a uri record needs a CA and mTLS, a record has certs or a uri and never both, a uri
+starts with the operator prefix and is the record's id. Renders nothing.
+*/}}
+{{- define "sandyd.clientCaCheck" -}}
+{{- $ca := .Values.broker.clientCa | default dict -}}
+{{- $hasCa := include "sandyd.clientCaEnabled" . -}}
+{{- $tls := and .Values.broker.tls .Values.broker.tls.enabled -}}
+{{- if and $ca.configMap $ca.secret -}}
+  {{- fail "broker.clientCa.configMap and broker.clientCa.secret are mutually exclusive" -}}
+{{- end -}}
+{{- if $hasCa -}}
+  {{- if not $tls -}}
+    {{- fail "broker.clientCa needs broker.tls.enabled (sandy-broker --client-ca requires --tls-identity-dir)" -}}
+  {{- end -}}
+  {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]*$" ($ca.key | default "ca.pem")) -}}
+    {{- fail "broker.clientCa.key must be a plain file name (letters, digits, . _ -)" -}}
+  {{- end -}}
+{{- end -}}
+{{- $clients := list -}}
+{{- if .Values.broker.clientsJson -}}
+  {{- $clients = fromJsonArray .Values.broker.clientsJson -}}
+{{- else if kindIs "slice" .Values.broker.clients -}}
+  {{- $clients = .Values.broker.clients -}}
+{{- else if kindIs "map" .Values.broker.clients -}}
+  {{- range $k, $v := .Values.broker.clients -}}
+    {{- $clients = append $clients $v -}}
+  {{- end -}}
+{{- end -}}
+{{- range $clients -}}
+  {{- if and (kindIs "map" .) .uri -}}
+    {{- if not $hasCa -}}
+      {{- fail (printf "broker client uri %q needs broker.clientCa (sandy-broker refuses a uri record without --client-ca)" .uri) -}}
+    {{- end -}}
+    {{- if .certs -}}
+      {{- fail (printf "broker client uri %q: a client is authenticated by certs or by uri, not both" .uri) -}}
+    {{- end -}}
+    {{- if .token_sha256 -}}
+      {{- fail (printf "broker client uri %q must not contain a bearer token (token_sha256)" .uri) -}}
+    {{- end -}}
+    {{- if not (and (hasPrefix "spiffe://kauki.xyz/operator/" .uri) (gt (len .uri) (len "spiffe://kauki.xyz/operator/"))) -}}
+      {{- fail (printf "broker client uri %q must start with spiffe://kauki.xyz/operator/ and name an operator" .uri) -}}
+    {{- end -}}
+    {{- if and .id (ne .id .uri) -}}
+      {{- fail (printf "broker client uri %q: an operator's id is its uri; remove id %q" .uri .id) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end }}
