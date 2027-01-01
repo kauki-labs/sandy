@@ -397,6 +397,8 @@ fn hex_decode(s: &str) -> Option<[u8; 32]> {
 /// [`Fingerprint`].
 pub struct TlsIdentity {
     cert: rustls::pki_types::CertificateDer<'static>,
+    /// Certificates after the leaf, presented to a peer that validates a chain (client side only).
+    intermediates: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 }
 
@@ -412,8 +414,29 @@ impl TlsIdentity {
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
         Ok(TlsIdentity {
             cert: cert.der().clone(),
+            intermediates: Vec::new(),
             key: key_der,
         })
+    }
+
+    /// An identity from a PEM certificate chain (leaf first, then any intermediates) and one PEM private key, as an
+    /// issuing CA hands out. The chain is what [`connect_tls`] presents, so a server that validates a chain to a root
+    /// (`listen_tls_with_ca`) accepts it. Fails closed: no certificate, a non-certificate section in the chain, no key
+    /// or more than one, a certificate in the key slot, or malformed PEM refuse the identity. Errors name the failure
+    /// class and the section position, never any bytes. The caller owns the input buffers and should wipe them.
+    ///
+    /// # Errors
+    /// [`ConnError::Tls`] as above, or when the key does not match the leaf certificate.
+    pub fn from_pem(chain_pem: &[u8], key_pem: &[u8]) -> Result<Self, ConnError> {
+        let _ = (chain_pem, key_pem);
+        Err(ConnError::Tls("identity from PEM is not implemented".to_owned()))
+    }
+
+    /// The certificates to present: the leaf, then any intermediates.
+    fn chain(&self) -> Vec<rustls::pki_types::CertificateDer<'static>> {
+        std::iter::once(self.cert.clone())
+            .chain(self.intermediates.iter().cloned())
+            .collect()
     }
 
     /// This identity's [`Fingerprint`] — what a peer pins against.
@@ -453,6 +476,7 @@ impl TlsIdentity {
                 let key_bytes = std::fs::read(&key_path)?;
                 Ok(TlsIdentity {
                     cert: rustls::pki_types::CertificateDer::from(cert_bytes),
+                    intermediates: Vec::new(),
                     key: rustls::pki_types::PrivateKeyDer::try_from(key_bytes)
                         .map_err(|err| ConnError::Tls(format!("loading persisted TLS key: {err}")))?,
                 })
@@ -811,7 +835,7 @@ fn client_tls_config(
         .map_err(|err| ConnError::Tls(format!("selecting the TLS protocol versions: {err}")))?
         .dangerous()
         .with_custom_certificate_verifier(std::sync::Arc::new(verifier))
-        .with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key())
+        .with_client_auth_cert(identity.chain(), identity.key.clone_key())
         .map_err(|err| ConnError::Tls(format!("building the TLS client config: {err}")))?;
     Ok(std::sync::Arc::new(config))
 }
@@ -2054,6 +2078,77 @@ mod tests {
 
         let got = accept_chain(&listener, server_fp, vec![pinned.cert.clone()], pinned.key.clone_key()).await?;
         assert_eq!(got?.as_ref(), Some(&pinned.cert), "the pinned certificate");
+        Ok(())
+    }
+
+    /// `TlsIdentity::from_pem` with a leaf plus its intermediate: `connect_tls` presents the whole chain, so a server
+    /// that validates to the root accepts it, and reports the leaf.
+    #[tokio::test]
+    async fn an_identity_from_a_pem_chain_is_accepted_by_a_ca_listener() -> anyhow::Result<()> {
+        let root = pki::root("root")?;
+        let root_pem = pki::cert_pem(&root.der);
+        let inter = pki::intermediate(&root.into_issuer())?;
+        let inter_der = inter.der.clone();
+        let inter_issuer = inter.into_issuer();
+        let leaf = pki::issue(&inter_issuer, |_| {})?;
+        let chain = format!("{}{}", pki::cert_pem(&leaf.der), pki::cert_pem(&inter_der));
+        let key = pki::pem("PRIVATE KEY", leaf.key_der().secret_der());
+        let identity = TlsIdentity::from_pem(chain.as_bytes(), key.as_bytes())?;
+
+        let (listener, server_fp) = ca_listener(&root_pem, std::collections::HashSet::new(), |_| true).await?;
+        let bound = listener.local_addr()?;
+        let accept = async {
+            let raw = listener.accept_raw().await?;
+            raw.handshake_with_leaf().await.map(|(_, _, leaf)| leaf)
+        };
+        let (accepted, dialed) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), accept),
+            tokio::time::timeout(Duration::from_secs(10), connect_tls(bound, &identity, server_fp, None))
+        );
+        let reported = accepted.context("the accept timed out")??;
+        dialed.context("the dial timed out")??;
+        assert_eq!(reported.as_ref(), Some(&leaf.der), "the listener saw the leaf");
+        Ok(())
+    }
+
+    /// Every malformed identity is refused, and no refusal echoes the key or certificate text.
+    #[test]
+    fn an_identity_pem_that_is_malformed_is_refused_without_echoing_it() -> anyhow::Result<()> {
+        const SENTINEL: &str = "SENTINELKEYBYTES";
+        let root = pki::root("root")?;
+        let leaf = pki::issue(&root.into_issuer(), |_| {})?;
+        let cert = pki::cert_pem(&leaf.der);
+        let key = pki::pem("PRIVATE KEY", leaf.key_der().secret_der());
+        let other = pki::root("other")?;
+        let other_key = pki::pem("PRIVATE KEY", other.key_der().secret_der());
+        let sentinel_section = format!("-----BEGIN PRIVATE KEY-----\n{SENTINEL}\n-----END PRIVATE KEY-----\n");
+        let cases: Vec<(&str, String, String)> = vec![
+            ("empty chain", String::new(), key.clone()),
+            ("empty key", cert.clone(), String::new()),
+            ("a key in the chain", format!("{cert}{key}"), key.clone()),
+            ("a cert in the key slot", cert.clone(), cert.clone()),
+            ("two keys", cert.clone(), format!("{key}{key}")),
+            ("a key that is not the leaf's", cert.clone(), other_key),
+            ("garbage key body", cert.clone(), sentinel_section),
+            ("text only", "hello".to_owned(), "hello".to_owned()),
+            (
+                "an unknown section beside the key",
+                cert.clone(),
+                format!("{key}-----BEGIN MYSTERY-----\nAAAA\n-----END MYSTERY-----\n"),
+            ),
+        ];
+        for (name, chain, key) in cases {
+            let err = TlsIdentity::from_pem(chain.as_bytes(), key.as_bytes())
+                .err()
+                .with_context(|| format!("{name}: expected a refusal"))?
+                .to_string();
+            assert!(!err.contains(SENTINEL), "{name}: the refusal echoes key text: {err}");
+            assert!(!err.contains("MII"), "{name}: the refusal echoes DER text: {err}");
+        }
+        assert!(
+            TlsIdentity::from_pem(cert.as_bytes(), key.as_bytes()).is_ok(),
+            "the good pair"
+        );
         Ok(())
     }
 }

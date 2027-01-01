@@ -22,6 +22,9 @@ crate-type = ["rlib"]
 workspace = true
 
 [dependencies]
+base64.workspace = true
+# The throwaway PKI helper (`pki`): a CA and client-auth leaves for mTLS tests.
+rcgen.workspace = true
 sandy-api.workspace = true
 
 [dev-dependencies]
