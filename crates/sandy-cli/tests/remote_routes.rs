@@ -74,6 +74,10 @@ struct Script {
     stream: Vec<String>,
     /// What the attach route answers as the stream location; `None` is the well-formed one.
     stream_url: Option<String>,
+    /// The stream stays open and quiet after its lines, as a running job's does.
+    hold_stream: bool,
+    /// The submit answer comes this late.
+    submit_delay: Duration,
 }
 
 impl Default for Script {
@@ -83,6 +87,8 @@ impl Default for Script {
             end: "succeeded",
             stream: vec![output_line(b"hello\n"), exit_line("closed")],
             stream_url: None,
+            hold_stream: false,
+            submit_delay: Duration::ZERO,
         }
     }
 }
@@ -106,7 +112,9 @@ fn jobs(script: Script) -> (Handler, Arc<AtomicBool>) {
             ("POST", "/v1/jobs") if seen.body.contains("\"/outside/") => {
                 Canned::json("403 Forbidden", r#"{"code":"forbidden"}"#)
             }
-            ("POST", "/v1/jobs") => Canned::json("202 Accepted", r#"{"job_id":"job-1","state":"pending"}"#),
+            ("POST", "/v1/jobs") => {
+                Canned::json("202 Accepted", r#"{"job_id":"job-1","state":"pending"}"#).after(script.submit_delay)
+            }
             ("GET", "/v1/jobs/job-1") => {
                 let state = if flag.load(Ordering::SeqCst) {
                     "cancelled"
@@ -137,7 +145,12 @@ fn jobs(script: Script) -> (Handler, Arc<AtomicBool>) {
                 &json!({"stream_url": script.stream_url.clone().unwrap_or_else(|| stream_path.clone()), "expires_in_s": 30})
                     .to_string(),
             ),
-            ("GET", path) if path == stream_path => Canned::stream(&script.stream),
+            // The real broker streams chunked.
+            ("GET", path) if path == stream_path => Canned::stream(&script.stream).framed(if script.hold_stream {
+                Framing::Hold
+            } else {
+                Framing::Chunked
+            }),
             _ => Canned::json("404 Not Found", r#"{"code":"not_found"}"#),
         }
     });
@@ -367,6 +380,28 @@ fn an_interrupt_during_submit_wait_cancels_the_job() -> Result<()> {
     Ok(())
 }
 
+/// Ctrl-C while the submit is still unanswered must not orphan the job: the submit finishes, the job is cancelled.
+#[test]
+fn an_interrupt_before_the_submit_answer_still_cancels_the_job() -> Result<()> {
+    let rig = make_rig(Script {
+        polls: usize::MAX,
+        submit_delay: Duration::from_secs(2),
+        ..Script::default()
+    })?;
+    let child = rig
+        .cmd(&SUBMIT)
+        .arg("--wait")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    wait_for(&rig, "POST /v1/jobs")?;
+    interrupt(&child)?;
+    let status = finish(child)?;
+    assert_eq!(status.code(), Some(1));
+    assert!(rig.broker.lines().contains(&"POST /v1/jobs/job-1/cancel".to_owned()));
+    Ok(())
+}
+
 /// Ctrl-C during `wait` stops the wait only: the job was not submitted by this command, so it is not cancelled.
 #[test]
 fn an_interrupt_during_wait_leaves_the_job_running() -> Result<()> {
@@ -426,6 +461,29 @@ fn attach_json_is_ndjson_without_a_cap() -> Result<()> {
             json!({"type": "exit", "reason": "closed"})
         ]
     );
+    Ok(())
+}
+
+/// Ctrl-C on a quiet attach drops the connection and exits 130; the job is not cancelled (a disconnect does not affect
+/// it).
+#[test]
+fn an_interrupt_during_attach_detaches_without_cancelling() -> Result<()> {
+    let rig = make_rig(Script {
+        stream: vec![output_line(b"hello\n")],
+        hold_stream: true,
+        ..Script::default()
+    })?;
+    let child = rig
+        .cmd(&["daemon", "attach", "job-1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    wait_for(&rig, &format!("GET /v1/jobs/job-1/stream/{TICKET}"))?;
+    std::thread::sleep(Duration::from_millis(300));
+    interrupt(&child)?;
+    let status = finish(child)?;
+    assert_eq!(status.code(), Some(130));
+    assert!(!rig.broker.lines().iter().any(|l| l.contains("cancel")));
     Ok(())
 }
 
@@ -563,6 +621,11 @@ fn hostile_job_ids_are_refused_before_any_request() -> Result<()> {
         ] {
             let out = rig.run(&verb)?;
             assert_eq!(out.status.code(), Some(2), "{verb:?}: {}", text(&out.stderr));
+            assert!(
+                text(&out.stderr).contains("not a job id"),
+                "{verb:?}: {}",
+                text(&out.stderr)
+            );
             let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
             assert!(!all.contains('\u{1b}') && !all.contains(&long), "{verb:?}: {all:?}");
         }
@@ -604,6 +667,7 @@ fn a_truncated_or_oversize_answer_is_a_fault() -> Result<()> {
         status: "200 OK",
         body: br#"{"job_id":"job-1","sta"#.to_vec(),
         framing: Framing::Truncated(40),
+        delay: Duration::ZERO,
     });
     let rig = rig_with(truncated)?;
     let out = rig.run(&["status", "job-1"])?;
@@ -632,7 +696,10 @@ fn a_host_path_outside_the_broker_roots_fails_with_a_clear_message() -> Result<(
         assert_eq!(out.status.code(), Some(2), "{flag:?}: {}", text(&out.stderr));
         let err = text(&out.stderr);
         assert!(err.contains("403") && err.contains("roots"), "{flag:?}: {err}");
-        assert!(err.contains("host path"), "{flag:?}: {err}");
+        assert!(
+            err.contains("host path") && err.contains("profile") && err.contains("isolation class"),
+            "{flag:?}: {err}"
+        );
     }
     // A path under a root is sent as typed.
     let out = rig.cmd(&SUBMIT).args(["--input", "/srv/in/data:d"]).output()?;

@@ -32,6 +32,10 @@ pub enum Framing {
     Close,
     /// A `Content-Length` this many bytes longer than what is sent, then the connection closes.
     Truncated(usize),
+    /// `Transfer-Encoding: chunked`, as the real broker streams, one chunk per line; ends with the terminating chunk.
+    Chunked,
+    /// The body without a length, then the connection stays open (a quiet stream) for a long while.
+    Hold,
 }
 
 /// One canned answer.
@@ -39,6 +43,8 @@ pub struct Canned {
     pub status: &'static str,
     pub body: Vec<u8>,
     pub framing: Framing,
+    /// How long the broker waits before it answers.
+    pub delay: Duration,
 }
 
 impl Canned {
@@ -47,7 +53,13 @@ impl Canned {
             status,
             body: body.as_bytes().to_vec(),
             framing: Framing::Length,
+            delay: Duration::ZERO,
         }
+    }
+
+    pub fn after(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 
     /// A `200` NDJSON stream that ends when the broker closes the connection.
@@ -61,7 +73,13 @@ impl Canned {
             status: "200 OK",
             body,
             framing: Framing::Close,
+            delay: Duration::ZERO,
         }
+    }
+
+    pub fn framed(mut self, framing: Framing) -> Self {
+        self.framing = framing;
+        self
     }
 }
 
@@ -180,19 +198,32 @@ pub fn start_with(ca: &Ca, handler: Handler) -> anyhow::Result<TestBroker> {
                         earlier
                     };
                     let canned = handler(&request, count);
-                    let length = match canned.framing {
-                        Framing::Length => Some(canned.body.len()),
-                        Framing::Close => None,
-                        Framing::Truncated(extra) => Some(canned.body.len() + extra),
-                    };
+                    tokio::time::sleep(canned.delay).await;
                     let mut head = format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\n", canned.status);
-                    if let Some(length) = length {
-                        head.push_str(&format!("Content-Length: {length}\r\n"));
+                    match canned.framing {
+                        Framing::Length => head.push_str(&format!("Content-Length: {}\r\n", canned.body.len())),
+                        Framing::Truncated(extra) => {
+                            head.push_str(&format!("Content-Length: {}\r\n", canned.body.len() + extra));
+                        }
+                        Framing::Chunked => head.push_str("Transfer-Encoding: chunked\r\n"),
+                        Framing::Close | Framing::Hold => {}
                     }
                     head.push_str("Connection: close\r\n\r\n");
                     let mut response = head.into_bytes();
-                    response.extend_from_slice(&canned.body);
+                    if matches!(canned.framing, Framing::Chunked) {
+                        for line in canned.body.split_inclusive(|b| *b == b'\n') {
+                            response.extend_from_slice(format!("{:x}\r\n", line.len()).as_bytes());
+                            response.extend_from_slice(line);
+                            response.extend_from_slice(b"\r\n");
+                        }
+                        response.extend_from_slice(b"0\r\n\r\n");
+                    } else {
+                        response.extend_from_slice(&canned.body);
+                    }
                     let _ = conn.write_all(&response).await;
+                    if matches!(canned.framing, Framing::Hold) {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
                     let _ = conn.shutdown().await;
                 });
             }
