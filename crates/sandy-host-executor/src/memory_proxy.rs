@@ -48,6 +48,14 @@ pub enum MemoryTokenSource {
     File(PathBuf),
     /// Zero-disk in-memory token source, updated dynamically.
     Memory(Arc<RwLock<Option<Zeroizing<String>>>>),
+    /// Broker-backed in-memory token source.
+    Broker(Arc<RwLock<Option<Zeroizing<String>>>>),
+}
+
+impl From<PathBuf> for MemoryTokenSource {
+    fn from(path: PathBuf) -> Self {
+        Self::File(path)
+    }
 }
 
 /// Errors returned while configuring or starting the host-side memory proxy.
@@ -261,7 +269,7 @@ impl LiveMemoryProxy {
                 *guard = Some(CachedTokenState::File(stamp, Arc::clone(&fresh)));
                 Ok(fresh)
             }
-            MemoryTokenSource::Memory(token_holder) => {
+            MemoryTokenSource::Memory(token_holder) | MemoryTokenSource::Broker(token_holder) => {
                 let token_opt = token_holder
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -316,15 +324,9 @@ impl MemoryProxyGuard {
         socket_path: PathBuf,
         owned_dir: Option<tempfile::TempDir>,
         upstream_url: &str,
-        token_path: PathBuf,
+        token_source: impl Into<MemoryTokenSource>,
     ) -> Result<Self, MemoryProxyError> {
-        Self::start_with_token_source(
-            rt,
-            socket_path,
-            owned_dir,
-            upstream_url,
-            MemoryTokenSource::File(token_path),
-        )
+        Self::start_with_token_source(rt, socket_path, owned_dir, upstream_url, token_source.into())
     }
 
     /// Start a memory proxy with an arbitrary [`MemoryTokenSource`] (file or in-memory zero-disk source).
@@ -483,20 +485,16 @@ impl Drop for MemoryProxyGuard {
 }
 
 /// Dynamically minted and refreshed Memory Seam token source driven by `sandy-broker-client`.
-pub struct BrokerMemoryTokenSource<B = sandy_broker_client::BrokerClient> {
-    broker: B,
+pub struct BrokerMemoryTokenSource {
     token_holder: Arc<RwLock<Option<Zeroizing<String>>>>,
     lease_id: Arc<RwLock<Option<String>>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
 }
 
-impl<B> BrokerMemoryTokenSource<B>
-where
-    B: sandy_egress_proxy::credential::LeaseBroker + Clone + Send + Sync + 'static,
-{
+impl BrokerMemoryTokenSource {
     /// Mint initial memory lease and spawn background revalidate/supersede task.
-    pub async fn mint_and_start(
+    pub async fn mint_and_start<B>(
         broker: B,
         target: &str,
         requested_mounts: &[sandy_executor_proto::MemoryBankMount],
@@ -504,7 +502,10 @@ where
         run_id: Option<String>,
         profile: Option<String>,
         ttl_secs: Option<u64>,
-    ) -> Result<Self, MemoryProxyError> {
+    ) -> Result<Self, MemoryProxyError>
+    where
+        B: sandy_egress_proxy::credential::LeaseBroker + Clone + Send + Sync + 'static,
+    {
         Self::mint_and_start_with_interval(
             broker,
             target,
@@ -520,7 +521,7 @@ where
 
     /// Mint initial memory lease and spawn background revalidate/supersede task with custom refresh cadence.
     #[allow(clippy::too_many_arguments)]
-    pub async fn mint_and_start_with_interval(
+    pub async fn mint_and_start_with_interval<B>(
         broker: B,
         target: &str,
         requested_mounts: &[sandy_executor_proto::MemoryBankMount],
@@ -529,7 +530,10 @@ where
         profile: Option<String>,
         ttl_secs: Option<u64>,
         refresh_interval: std::time::Duration,
-    ) -> Result<Self, MemoryProxyError> {
+    ) -> Result<Self, MemoryProxyError>
+    where
+        B: sandy_egress_proxy::credential::LeaseBroker + Clone + Send + Sync + 'static,
+    {
         let rules = crate::memory_tokens::BankPolicyRule::parse_allowlist(allowed_banks_raw)
             .map_err(|e| MemoryProxyError::Config(format!("SANDY_MEMORY_ALLOWED_BANKS invalid: {e}")))?;
         let spec = sandy_executor_proto::MemorySpec {
@@ -601,7 +605,7 @@ where
                             | Ok(sandy_broker_client::Revalidation::Gone)
                             | Err(sandy_broker_client::BrokerError::Status { status: 403 | 404 | 410 }) => {
                                 tracing::warn!(lease_id = %id, "memory lease denied/revoked; clearing in-memory token immediately");
-                                *task_holder.write().unwrap() = None;
+                                *task_holder.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                                 break;
                             }
                             Err(e) => {
@@ -611,10 +615,17 @@ where
                     }
                 }
             }
+            *task_holder.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            let id_to_release = task_lease
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(id) = id_to_release {
+                let _ = task_broker.release(&id).await;
+            }
         });
 
         Ok(Self {
-            broker,
             token_holder,
             lease_id,
             shutdown_tx: Some(shutdown_tx),
@@ -625,28 +636,47 @@ where
     /// Return an in-memory token source for pairing with [`MemoryProxyGuard`].
     #[must_use]
     pub fn token_source(&self) -> MemoryTokenSource {
-        MemoryTokenSource::Memory(Arc::clone(&self.token_holder))
+        MemoryTokenSource::Broker(Arc::clone(&self.token_holder))
+    }
+
+    /// Return the raw in-memory token holder handle.
+    #[must_use]
+    pub fn token_holder(&self) -> Arc<RwLock<Option<Zeroizing<String>>>> {
+        Arc::clone(&self.token_holder)
     }
 
     /// Explicitly supersede the active token and lease ID.
     pub fn supersede(&self, new_token: Zeroizing<String>, new_lease_id: String) {
-        *self.token_holder.write().unwrap() = Some(new_token);
-        *self.lease_id.write().unwrap() = Some(new_lease_id);
+        *self
+            .token_holder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_token);
+        *self.lease_id.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_lease_id);
     }
 
     /// Graceful shutdown releasing active lease.
-    pub async fn shutdown(&mut self) -> Result<(), sandy_broker_client::BrokerError> {
+    pub async fn shutdown(mut self) -> Result<(), sandy_broker_client::BrokerError> {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
-        let cur_id = self.lease_id.write().unwrap().take();
-        if let Some(id) = cur_id {
-            self.broker.release(&id).await?;
-        }
         Ok(())
+    }
+}
+
+impl From<&BrokerMemoryTokenSource> for MemoryTokenSource {
+    fn from(b: &BrokerMemoryTokenSource) -> Self {
+        b.token_source()
+    }
+}
+
+impl Drop for BrokerMemoryTokenSource {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
     }
 }
 
@@ -894,7 +924,7 @@ mod memory_proxy_tests {
         let sock_path = dir.path().join("memory.sock");
 
         let broker = MockMemoryBroker::new();
-        let mut broker_source = BrokerMemoryTokenSource::mint_and_start(
+        let broker_source = BrokerMemoryTokenSource::mint_and_start(
             broker.clone(),
             "memory-sandbox.apps.int.kauki.xyz",
             &[sandy_executor_proto::MemoryBankMount {
@@ -993,7 +1023,7 @@ mod memory_proxy_tests {
         let sock_path = dir.path().join("memory.sock");
 
         let broker = MockMemoryBroker::new();
-        let mut broker_source = BrokerMemoryTokenSource::mint_and_start_with_interval(
+        let broker_source = BrokerMemoryTokenSource::mint_and_start_with_interval(
             broker.clone(),
             "memory-sandbox.apps.int.kauki.xyz",
             &[sandy_executor_proto::MemoryBankMount {
@@ -1046,6 +1076,41 @@ mod memory_proxy_tests {
         let _ = broker_source.shutdown().await;
         drop(guard);
         let _ = server_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn broker_memory_token_source_drop_without_shutdown_should_release_lease() -> anyhow::Result<()> {
+        let broker = MockMemoryBroker::new();
+        let source = BrokerMemoryTokenSource::mint_and_start(
+            broker.clone(),
+            "memory-sandbox.apps.int.kauki.xyz",
+            &[sandy_executor_proto::MemoryBankMount {
+                bank: "org-shared".into(),
+                mode: "ro".into(),
+            }],
+            "org-shared:ro",
+            Some("run-123".into()),
+            None,
+            Some(3600),
+        )
+        .await?;
+
+        assert_eq!(broker.mint_calls.read().unwrap().len(), 1);
+        assert!(broker.release_calls.read().unwrap().is_empty());
+
+        // Drop the source without calling .shutdown().await
+        drop(source);
+
+        // Give the background task a moment to observe the shutdown/drop and release the lease
+        for _ in 0..50 {
+            if !broker.release_calls.read().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(*broker.release_calls.read().unwrap(), vec!["lease-mem-1".to_owned()]);
         Ok(())
     }
 }
