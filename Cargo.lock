@@ -2470,6 +2470,7 @@ dependencies = [
  "hyper-util",
  "insta",
  "octocrab",
+ "rcgen",
  "rstest",
  "rustix",
  "sandy-api",

@@ -122,7 +122,17 @@ async fn a_job_id_that_is_not_a_plain_token_is_refused_before_any_request() -> R
     let (dir, _) = identity_dir(&ca)?;
     let cfg = config(&broker, broker.fingerprint, IdentitySource::Dir(dir.path().to_owned()))?;
     let client = RemoteClient::open(&cfg, Limits::default()).await?;
-    for bad in ["", "../x", "job-1/output", "job 1", "job-1?x=1", "a\r\nb"] {
+    for bad in [
+        "",
+        "..",
+        ".",
+        ".hidden",
+        "../x",
+        "job-1/output",
+        "job 1",
+        "job-1?x=1",
+        "a\r\nb",
+    ] {
         let err = client.job_status(bad).await.err().with_context(|| format!("{bad:?}"))?;
         assert!(matches!(err, RemoteError::BadJobId), "{bad:?}: {err}");
     }
@@ -304,6 +314,7 @@ fn remote_flags_with_sandy_sock_are_refused() -> Result<()> {
         .args(SUBMIT)
         .output()?;
     assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("SANDY_SOCK"), "{}", text(&out.stderr));
     assert!(broker.requests().is_empty());
     Ok(())
 }
@@ -325,6 +336,11 @@ fn an_incomplete_remote_configuration_is_refused() -> Result<()> {
     let fp = broker.fingerprint.to_hex();
     let no_identity = run(vec!["--broker", &url, "--broker-fingerprint", &fp])?;
     assert_eq!(no_identity.status.code(), Some(2));
+    assert!(
+        text(&no_identity.stderr).contains("give exactly one of"),
+        "{}",
+        text(&no_identity.stderr)
+    );
     let both = run(vec![
         "--broker",
         &url,
@@ -336,8 +352,18 @@ fn an_incomplete_remote_configuration_is_refused() -> Result<()> {
         "true",
     ])?;
     assert_eq!(both.status.code(), Some(2));
+    assert!(
+        text(&both.stderr).contains("give exactly one of"),
+        "{}",
+        text(&both.stderr)
+    );
     let no_url = run(vec!["--broker-fingerprint", &fp, "--identity-dir", &dir_s])?;
     assert_eq!(no_url.status.code(), Some(2));
+    assert!(
+        text(&no_url.stderr).contains("--broker (or SANDY_BROKER_URL) is required"),
+        "{}",
+        text(&no_url.stderr)
+    );
     assert!(broker.requests().is_empty());
     Ok(())
 }
@@ -420,6 +446,13 @@ fn commands_not_wired_over_the_broker_are_refused() -> Result<()> {
             .args(&args)
             .output()?;
         assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out.stderr));
+        let err = text(&out.stderr);
+        let want = if args[0] == "doctor" {
+            "does not use a broker"
+        } else {
+            "not available over --broker"
+        };
+        assert!(err.contains(want), "{args:?}: {err}");
     }
     // `--wait` is refused before anything is sent.
     let out = sandy(home.path())
@@ -465,5 +498,27 @@ fn an_expired_identity_from_a_command_fails_without_leaking_the_key() -> Result<
         "key bytes leaked: {all}"
     );
     assert!(broker.requests().is_empty());
+    Ok(())
+}
+
+/// A remote variable alone must not break commands that never use the broker, and an explicit remote flag on them is
+/// refused.
+#[test]
+fn broker_free_commands_ignore_the_remote_environment() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let out = sandy(home.path())
+        .env("SANDY_IDENTITY_DIR", "/nonexistent")
+        .args(["mesh", "key", "fingerprint", "/nonexistent"])
+        .output()?;
+    assert!(!text(&out.stderr).contains("--broker"), "{}", text(&out.stderr));
+    let out = sandy(home.path())
+        .args(["--broker", "https://h"])
+        .arg("doctor")
+        .output()?;
+    assert!(
+        text(&out.stderr).contains("does not use a broker"),
+        "{}",
+        text(&out.stderr)
+    );
     Ok(())
 }

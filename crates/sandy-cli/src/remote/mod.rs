@@ -92,6 +92,12 @@ pub struct BrokerUrl {
 }
 
 impl BrokerUrl {
+    /// `host:port` as a Host header and a dial target name it.
+    #[must_use]
+    pub fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
     /// Parse and check `raw`. The refusals do not echo the URL: it may carry a password in its userinfo.
     ///
     /// # Errors
@@ -235,6 +241,15 @@ mod tests {
         ] {
             assert!(matches!(BrokerUrl::parse(bad), Err(ConfigError::BadUrl(_))), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_authority_keeps_brackets_on_an_ipv6_host() {
+        assert_eq!(BrokerUrl::parse("https://[::1]:9").unwrap().authority(), "[::1]:9");
+        assert_eq!(
+            BrokerUrl::parse("https://h.example").unwrap().authority(),
+            "h.example:443"
+        );
     }
 
     #[test]

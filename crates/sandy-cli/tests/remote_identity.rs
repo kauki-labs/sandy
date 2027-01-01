@@ -301,3 +301,77 @@ fn the_debug_text_of_a_command_source_hides_the_line() {
     let source = IdentitySource::Command(format!("issue --token {SENTINEL}"));
     assert!(!format!("{source:?}").contains(SENTINEL));
 }
+
+/// A command that prints its identity, exits 0 and leaves a background process holding stdout is a success, not a
+/// timeout, and the leftover process does not outlive the load.
+#[tokio::test]
+async fn a_background_process_holding_stdout_neither_stalls_nor_outlives_the_load() -> Result<()> {
+    let leaf = leaf()?;
+    let dir = tempfile::tempdir()?;
+    let issued = json!({"cert": leaf.chain_pem, "key": leaf.key_pem, "not_after": in_a_day()});
+    let file = dir.path().join("issued.json");
+    std::fs::write(&file, issued.to_string())?;
+    let pidfile = dir.path().join("pid");
+    let cmd = script(
+        dir.path(),
+        "bg",
+        &format!(
+            "cat '{}'\nsleep 40 &\necho $! > '{}'",
+            file.display(),
+            pidfile.display()
+        ),
+    )?;
+    let started = std::time::Instant::now();
+    run(
+        cmd,
+        Limits {
+            timeout: Duration::from_secs(20),
+            max_bytes: DEFAULT_MAX_BYTES,
+        },
+    )
+    .await?;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "stalled on the pipe: {:?}",
+        started.elapsed()
+    );
+    let pid = std::fs::read_to_string(&pidfile)?.trim().to_owned();
+    let mut gone = false;
+    for _ in 0..50 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        if !alive.success() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the background process {pid} outlived the load");
+    Ok(())
+}
+
+/// The certificate's own notAfter is checked, whatever the JSON claims, and for a directory identity too.
+#[tokio::test]
+async fn an_expired_certificate_is_refused_even_when_the_json_says_otherwise() -> Result<()> {
+    let ca = Ca::root("ca")?;
+    let expired = ca.issue(&["spiffe://kauki.xyz/operator/alice"], &[], |p| {
+        p.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        p.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    })?;
+    let dir = tempfile::tempdir()?;
+    let issued = json!({"cert": expired.chain_pem, "key": expired.key_pem, "not_after": in_a_day()});
+    let cmd = printing(dir.path(), "issue", &issued.to_string())?;
+    let err = run(cmd, Limits::default())
+        .await
+        .err()
+        .context("expired cert via command")?;
+    assert!(matches!(err, IdentityError::Expired), "{err}");
+    let err = from_dir(write_dir(&expired, 0o600)?.path())
+        .await
+        .err()
+        .context("expired cert via dir")?;
+    assert!(matches!(err, IdentityError::Expired), "{err}");
+    Ok(())
+}

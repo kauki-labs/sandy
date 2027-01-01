@@ -113,6 +113,7 @@ rustix = { workspace = true, features = ["termios"] }
 
 [dev-dependencies]
 anyhow.workspace = true
+rcgen.workspace = true
 # Formats RFC 3339 times in the identity tests.
 time = { version = "0.3", features = ["formatting"] }
 base64.workspace = true
