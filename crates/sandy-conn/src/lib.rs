@@ -428,8 +428,79 @@ impl TlsIdentity {
     /// # Errors
     /// [`ConnError::Tls`] as above, or when the key does not match the leaf certificate.
     pub fn from_pem(chain_pem: &[u8], key_pem: &[u8]) -> Result<Self, ConnError> {
-        let _ = (chain_pem, key_pem);
-        Err(ConnError::Tls("identity from PEM is not implemented".to_owned()))
+        use rustls::pki_types::pem::SectionKind;
+        let mut certs = Vec::new();
+        let mut reader = std::io::Cursor::new(chain_pem);
+        loop {
+            match rustls::pki_types::pem::from_buf(&mut reader) {
+                Ok(None) => break,
+                Ok(Some((SectionKind::Certificate, der))) => certs.push(rustls::pki_types::CertificateDer::from(der)),
+                Ok(Some(_)) => {
+                    return Err(ConnError::Tls(format!(
+                        "identity chain entry {} is not a CERTIFICATE",
+                        certs.len() + 1
+                    )));
+                }
+                Err(_) => return Err(ConnError::Tls("identity chain is not valid PEM".to_owned())),
+            }
+        }
+        // `from_buf` silently skips a section with a label it does not know: count every BEGIN marker.
+        if chain_pem.windows(11).filter(|w| *w == b"-----BEGIN ").count() != certs.len() {
+            return Err(ConnError::Tls(
+                "identity chain holds a PEM section that is not a certificate".to_owned(),
+            ));
+        }
+        if certs.is_empty() {
+            return Err(ConnError::Tls("identity chain holds no certificate".to_owned()));
+        }
+        let mut keys = Vec::new();
+        let mut reader = std::io::Cursor::new(key_pem);
+        loop {
+            match rustls::pki_types::pem::from_buf(&mut reader) {
+                Ok(None) => break,
+                Ok(Some((
+                    kind @ (SectionKind::PrivateKey | SectionKind::RsaPrivateKey | SectionKind::EcPrivateKey),
+                    der,
+                ))) => {
+                    let der = rustls::pki_types::PrivateKeyDer::try_from(der)
+                        .map_err(|_| ConnError::Tls("identity key does not parse".to_owned()))?;
+                    // `try_from` sniffs the encoding; the label must agree so a mislabelled section is not trusted.
+                    let agrees = matches!(
+                        (&kind, &der),
+                        (SectionKind::PrivateKey, rustls::pki_types::PrivateKeyDer::Pkcs8(_))
+                            | (SectionKind::RsaPrivateKey, rustls::pki_types::PrivateKeyDer::Pkcs1(_))
+                            | (SectionKind::EcPrivateKey, rustls::pki_types::PrivateKeyDer::Sec1(_))
+                    );
+                    if !agrees {
+                        return Err(ConnError::Tls("identity key label and encoding disagree".to_owned()));
+                    }
+                    keys.push(der);
+                }
+                Ok(Some(_)) => return Err(ConnError::Tls("identity key section is not a private key".to_owned())),
+                Err(_) => return Err(ConnError::Tls("identity key is not valid PEM".to_owned())),
+            }
+        }
+        if key_pem.windows(11).filter(|w| *w == b"-----BEGIN ").count() != keys.len() {
+            return Err(ConnError::Tls(
+                "identity key holds a PEM section that is not a key".to_owned(),
+            ));
+        }
+        let key = match <[_; 1]>::try_from(keys) {
+            Ok([key]) => key,
+            Err(keys) if keys.is_empty() => return Err(ConnError::Tls("identity holds no private key".to_owned())),
+            Err(_) => return Err(ConnError::Tls("identity holds more than one private key".to_owned())),
+        };
+        let mut certs = certs.into_iter();
+        let cert = certs.next().expect("a non-empty chain has a leaf");
+        let identity = TlsIdentity {
+            cert,
+            intermediates: certs.collect(),
+            key,
+        };
+        // Catch a key that does not belong to the leaf here, not as an opaque handshake failure.
+        client_tls_config(&identity, Fingerprint([0; 32]))
+            .map_err(|_| ConnError::Tls("identity key does not match the leaf certificate".to_owned()))?;
+        Ok(identity)
     }
 
     /// The certificates to present: the leaf, then any intermediates.
