@@ -29,7 +29,12 @@
 //! [`check_isolation_class`]'s re-probe — never trust the orchestrator's
 //! placement decision, or this host's own earlier `Register`, alone).
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use sandy::{
     BrokerConfig, BrokerCredentialProvider, CredentialBracket, DirFingerprint, StagingTarget, admits_untrusted,
@@ -1235,19 +1240,124 @@ fn validate_memory_socket(dispatch: &Dispatch) -> Result<Option<PathBuf>, Dispat
     Ok(Some(sock_path))
 }
 
-fn validate_executor_memory_policy(
-    spec: &sandy_executor_proto::MemorySpec,
-) -> Result<crate::memory_tokens::MemoryGatewayConfig, DispatchError> {
-    let config = crate::memory_tokens::MemoryGatewayConfig::from_env()
-        .map_err(|e| DispatchError::MemoryToken(e.to_string()))?
-        .ok_or_else(|| {
-            DispatchError::MemoryToken(
-                "no memory gateway configured on this host (SANDY_MEMORY_GATEWAY_URL unset)".to_string(),
-            )
-        })?;
-    crate::memory_tokens::validate_mounts_against_policy(spec, &config.allowed_banks)
-        .map_err(|e| DispatchError::MemoryToken(e.to_string()))?;
-    Ok(config)
+/// Plan for acquiring memory proxy credentials via `sandy-broker-client`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerMemoryPlan {
+    /// Broker connection configuration.
+    pub broker_cfg: BrokerConfig,
+    /// Upstream target service name.
+    pub target: String,
+    /// Intersected memory bank mounts.
+    pub mounts: Vec<sandy_executor_proto::MemoryBankMount>,
+    /// Raw host ceiling rules for memory bank access.
+    pub allowed_banks_raw: String,
+}
+
+/// Resolved memory proxy execution plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedMemoryPlan {
+    /// Memory proxy not needed or caller provided explicit socket.
+    None,
+    /// Broker-backed memory proxy token lease.
+    Broker(BrokerMemoryPlan),
+    /// Legacy memory token bracket backed by memory gateway / host token file.
+    Legacy {
+        /// Gateway configuration if gateway URL was configured.
+        gateway_cfg: Option<crate::memory_tokens::MemoryGatewayConfig>,
+    },
+}
+
+/// Resolves whether memory access is requested and which credential plan to execute.
+pub fn resolve_memory_plan_from(
+    dispatch: &Dispatch,
+    memory_socket: Option<&Path>,
+    memory_proxy_cfg: Option<&crate::memory_proxy::MemoryProxyConfig>,
+    profile_wants_memory: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<ResolvedMemoryPlan, DispatchError> {
+    if memory_socket.is_some() {
+        return Ok(ResolvedMemoryPlan::None);
+    }
+
+    let memory_requested = dispatch.memory_spec.is_some()
+        || profile_wants_memory
+        || (dispatch.acp && memory_proxy_cfg.is_some_and(|c| c.auto_enable));
+
+    if !memory_requested {
+        return Ok(ResolvedMemoryPlan::None);
+    }
+
+    let broker_cfg = BrokerConfig::from_get(&get).map_err(DispatchError::CredentialBrokerUnavailable)?;
+
+    if let Some(broker_cfg) = broker_cfg {
+        let target =
+            get("SANDY_MEMORY_BROKER_TARGET").unwrap_or_else(|| "memory-sandbox.apps.int.kauki.xyz".to_string());
+        let allowed_banks_raw = get("SANDY_MEMORY_ALLOWED_BANKS").unwrap_or_default();
+        let rules = crate::memory_tokens::BankPolicyRule::parse_allowlist(&allowed_banks_raw)
+            .map_err(|e| DispatchError::MemoryToken(format!("SANDY_MEMORY_ALLOWED_BANKS invalid: {e}")))?;
+
+        let mounts = if let Some(ref spec) = dispatch.memory_spec {
+            crate::memory_tokens::validate_mounts_against_policy(spec, &rules)
+                .map_err(|e| DispatchError::MemoryToken(e.to_string()))?;
+            spec.mounts.clone()
+        } else {
+            let derived: Vec<sandy_executor_proto::MemoryBankMount> = rules
+                .iter()
+                .filter(|r| !r.pattern.contains('*'))
+                .map(|r| sandy_executor_proto::MemoryBankMount {
+                    bank: r.pattern.clone(),
+                    mode: match r.max_mode {
+                        crate::memory_tokens::BankMode::Ro => "ro".to_string(),
+                        crate::memory_tokens::BankMode::Rw => "rw".to_string(),
+                    },
+                })
+                .collect();
+            if derived.is_empty() {
+                return Err(DispatchError::MemoryToken(
+                    "SANDY_MEMORY_ALLOWED_BANKS has no concrete banks to mount for auto-enabled memory".to_string(),
+                ));
+            }
+            derived
+        };
+
+        Ok(ResolvedMemoryPlan::Broker(BrokerMemoryPlan {
+            broker_cfg,
+            target,
+            mounts,
+            allowed_banks_raw,
+        }))
+    } else {
+        // Fail closed on legacy host secrets unless explicitly permitted (INV-8).
+        let legacy_allowed = get(sandy_egress_proxy::llm::ALLOW_LEGACY_HOST_SECRETS_ENV).is_some_and(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        });
+        if !legacy_allowed {
+            return Err(DispatchError::MemoryToken(
+                "legacy host memory secrets are forbidden when credential broker is unconfigured \
+                 (SANDY_ALLOW_LEGACY_HOST_SECRETS=1 required, INV-8)"
+                    .to_string(),
+            ));
+        }
+
+        let gateway_cfg = match dispatch.memory_spec.as_ref() {
+            Some(spec) => {
+                let config = crate::memory_tokens::MemoryGatewayConfig::from_get(&get)
+                    .map_err(|e| DispatchError::MemoryToken(e.to_string()))?
+                    .ok_or_else(|| {
+                        DispatchError::MemoryToken(
+                            "no memory gateway configured on this host (SANDY_MEMORY_GATEWAY_URL unset)".to_string(),
+                        )
+                    })?;
+                crate::memory_tokens::validate_mounts_against_policy(spec, &config.allowed_banks)
+                    .map_err(|e| DispatchError::MemoryToken(e.to_string()))?;
+                Some(config)
+            }
+            None => None,
+        };
+
+        Ok(ResolvedMemoryPlan::Legacy { gateway_cfg })
+    }
 }
 
 fn resolve_agent_profile_for_dispatch(
@@ -1497,15 +1607,18 @@ pub fn handle_dispatch(
             )?;
             let memory_socket = validate_memory_socket(dispatch)?;
             let decoded = decode_flake_dispatch_manifest(&dispatch.manifest_encoding, &dispatch.manifest)?;
-            // Before flake resolution: validate host gateway config and SANDY_MEMORY_ALLOWED_BANKS ceiling
-            // so policy denials or unconfigured hosts fail closed immediately. Minting itself happens after
-            // flake resolution and input staging so slow cold builds do not burn through the token TTL.
-            let memory_gateway_cfg = match dispatch.memory_spec.as_ref() {
-                Some(spec) => Some(validate_executor_memory_policy(spec)?),
-                None => None,
-            };
             let memory_proxy_cfg = crate::memory_proxy::MemoryProxyConfig::from_env()
                 .map_err(|e| DispatchError::MemoryProxy(e.to_string()))?;
+            // Before flake resolution: validate host broker or gateway config and SANDY_MEMORY_ALLOWED_BANKS ceiling
+            // so policy denials or unconfigured hosts fail closed immediately. Minting itself happens after
+            // flake resolution and input staging so slow cold builds do not burn through the token TTL.
+            let memory_plan = resolve_memory_plan_from(
+                dispatch,
+                memory_socket.as_deref(),
+                memory_proxy_cfg.as_ref(),
+                false,
+                |k| std::env::var(k).ok(),
+            )?;
             // Before flake resolution: an oversized or unencodable spec is refused at once, not after the
             // sequential dispatch loop spent up to FLAKE_RESOLVE_TIMEOUT_SECS on it (CodeRabbit on #632).
             // The manifest's own env first, the plumbing entries last so they always win a key collision
@@ -1555,6 +1668,18 @@ pub fn handle_dispatch(
                 })?;
                 (resolved, None)
             };
+            let profile_wants_memory = selected_profile.as_ref().is_some_and(|p| p.runtime.memory.enable);
+            let memory_plan = if profile_wants_memory && matches!(memory_plan, ResolvedMemoryPlan::None) {
+                resolve_memory_plan_from(
+                    dispatch,
+                    memory_socket.as_deref(),
+                    memory_proxy_cfg.as_ref(),
+                    true,
+                    |k| std::env::var(k).ok(),
+                )?
+            } else {
+                memory_plan
+            };
             let effective_command: Vec<String> = if decoded.command.is_empty() {
                 selected_profile
                     .as_ref()
@@ -1590,30 +1715,85 @@ pub fn handle_dispatch(
             let run_inputs: &[Input] = staged.as_ref().map_or(&path_inputs[..], |s| &s.inputs[..]);
             let staging = stage_outputs(&dispatch.outputs, staged.as_ref())?;
             let run_outputs: &[Output] = staging.as_ref().map_or(&path_outputs[..], OutputStaging::run_outputs);
-            let memory_bracket = match (dispatch.memory_spec.as_ref(), memory_gateway_cfg.as_ref()) {
-                (Some(spec), Some(cfg)) => Some(
-                    crate::memory_tokens::MemoryTokenBracket::mint_and_stage(cfg, spec, &dispatch.job_id, timeout_secs)
+            let memory_bracket = match &memory_plan {
+                ResolvedMemoryPlan::Legacy { gateway_cfg: Some(cfg) } => match dispatch.memory_spec.as_ref() {
+                    Some(spec) => Some(
+                        crate::memory_tokens::MemoryTokenBracket::mint_and_stage(
+                            cfg,
+                            spec,
+                            &dispatch.job_id,
+                            timeout_secs,
+                        )
                         .map_err(|e| DispatchError::MemoryToken(e.to_string()))?,
-                ),
+                    ),
+                    None => None,
+                },
                 _ => None,
             };
-            let profile_wants_memory = selected_profile.as_ref().is_some_and(|p| p.runtime.memory.enable);
-            let should_start_memory_proxy = memory_socket.is_none()
-                && memory_proxy_cfg.as_ref().is_some_and(|cfg| {
-                    memory_bracket.is_some() || (cfg.auto_enable && (dispatch.acp || profile_wants_memory))
-                });
-            let memory_proxy_guard = if should_start_memory_proxy {
-                let cfg = memory_proxy_cfg.as_ref().expect("checked memory_proxy_cfg.is_some()");
-                let token_path = memory_bracket
-                    .as_ref()
-                    .map(|b| b.token_path().to_path_buf())
-                    .or_else(|| cfg.token_file.clone())
-                    .ok_or_else(|| {
-                        DispatchError::MemoryProxy(
-                            "host memory proxy requested without a minted memory_spec token or SANDY_MEMORY_TOKEN_FILE"
-                                .to_string(),
+            struct BrokerMemorySourceGuard<'a> {
+                source: Option<crate::memory_proxy::BrokerMemoryTokenSource>,
+                rt: &'a tokio::runtime::Handle,
+            }
+
+            impl<'a> BrokerMemorySourceGuard<'a> {
+                fn new(source: crate::memory_proxy::BrokerMemoryTokenSource, rt: &'a tokio::runtime::Handle) -> Self {
+                    Self {
+                        source: Some(source),
+                        rt,
+                    }
+                }
+
+                fn as_ref(&self) -> Option<&crate::memory_proxy::BrokerMemoryTokenSource> {
+                    self.source.as_ref()
+                }
+
+                fn shutdown(&mut self) {
+                    if let Some(source) = self.source.take() {
+                        let _ = self.rt.block_on(source.shutdown());
+                    }
+                }
+            }
+
+            impl<'a> Drop for BrokerMemorySourceGuard<'a> {
+                fn drop(&mut self) {
+                    self.shutdown();
+                }
+            }
+
+            let mut broker_memory_source = if let ResolvedMemoryPlan::Broker(ref plan) = memory_plan {
+                let client_config = sandy_broker_client::ClientConfig {
+                    url: plan.broker_cfg.url.clone(),
+                    ca_path: plan.broker_cfg.ca_path.clone(),
+                    cert_path: plan.broker_cfg.cert_path.clone(),
+                    key_path: plan.broker_cfg.key_path.clone(),
+                    call_deadline: std::time::Duration::from_secs(10),
+                };
+                let broker_client = sandy_broker_client::BrokerClient::new(&client_config)
+                    .map_err(|e| DispatchError::MemoryProxy(format!("build broker client: {e}")))?;
+                let source = data_link_rt
+                    .block_on(async {
+                        crate::memory_proxy::BrokerMemoryTokenSource::mint_and_start(
+                            Arc::new(broker_client),
+                            &plan.target,
+                            &plan.mounts,
+                            &plan.allowed_banks_raw,
+                            Some(dispatch.job_id.clone()),
+                            selected_profile.as_ref().map(|p| p.name.clone()),
+                            Some(timeout_secs.into()),
                         )
-                    })?;
+                        .await
+                    })
+                    .map_err(|e| DispatchError::MemoryProxy(format!("mint broker memory token: {e}")))?;
+                Some(BrokerMemorySourceGuard::new(source, &data_link_rt))
+            } else {
+                None
+            };
+            let should_start_memory_proxy = memory_socket.is_none()
+                && (broker_memory_source.is_some()
+                    || memory_proxy_cfg.as_ref().is_some_and(|cfg| {
+                        memory_bracket.is_some() || (cfg.auto_enable && (dispatch.acp || profile_wants_memory))
+                    }));
+            let memory_proxy_guard = if should_start_memory_proxy {
                 let (sock_path, owned_dir) = if let Some((ref acp_sock, _)) = acp_setup {
                     (acp_sock.with_file_name("memory.sock"), None)
                 } else {
@@ -1626,12 +1806,38 @@ pub fn handle_dispatch(
                         .map_err(|e| DispatchError::MemoryProxy(format!("chmod 0700 socket dir: {e}")))?;
                     (dir.path().join("memory.sock"), Some(dir))
                 };
+                let token_source: crate::memory_proxy::MemoryTokenSource =
+                    if let Some(ref source) = broker_memory_source {
+                        source.as_ref().expect("broker memory source present").token_source()
+                    } else {
+                        let cfg = memory_proxy_cfg.as_ref().expect("checked memory_proxy_cfg.is_some()");
+                        let token_path = memory_bracket
+                            .as_ref()
+                            .map(|b| b.token_path().to_path_buf())
+                            .or_else(|| cfg.token_file.clone())
+                            .ok_or_else(|| {
+                                DispatchError::MemoryProxy(
+                                    "host memory proxy requested without a minted memory_spec token or \
+                                     SANDY_MEMORY_TOKEN_FILE"
+                                        .to_string(),
+                                )
+                            })?;
+                        crate::memory_proxy::MemoryTokenSource::File(token_path)
+                    };
+                let upstream_url = memory_proxy_cfg
+                    .as_ref()
+                    .map(|c| c.upstream_url.clone())
+                    .or_else(|| match &memory_plan {
+                        ResolvedMemoryPlan::Broker(b) => Some(format!("https://{}", b.target)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| DispatchError::MemoryProxy("no memory proxy upstream URL configured".to_string()))?;
                 let guard = crate::memory_proxy::MemoryProxyGuard::start(
                     &data_link_rt,
                     sock_path,
                     owned_dir,
-                    &cfg.upstream_url,
-                    token_path,
+                    &upstream_url,
+                    token_source,
                 )
                 .map_err(|e| DispatchError::MemoryProxy(e.to_string()))?;
                 tracing::info!(
@@ -1711,6 +1917,9 @@ pub fn handle_dispatch(
             // — held in scope here, across the call, not dropped before it.
             let run = backend.run(&spec);
             drop(memory_proxy_guard);
+            if let Some(mut source) = broker_memory_source.take() {
+                source.shutdown();
+            }
             if let Some(bracket) = &memory_bracket {
                 let _ = bracket.revoke();
             }
@@ -4081,6 +4290,103 @@ mod tests {
             resolved,
             sandy_guest_template::ResolvedTemplate::Prebuilt { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_memory_plan_should_select_broker_reject_out_of_ceiling_and_refuse_legacy_without_flag()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut env = broker_env(dir.path())?;
+        env.insert(
+            "SANDY_MEMORY_ALLOWED_BANKS".to_owned(),
+            "org-shared:ro,org-private:rw".to_owned(),
+        );
+        env.insert(
+            "SANDY_MEMORY_BROKER_TARGET".to_owned(),
+            "memory-sandbox.apps.int.kauki.xyz".to_owned(),
+        );
+
+        let valid_dispatch = Dispatch {
+            job_id: "job-mem-1".to_owned(),
+            memory_spec: Some(sandy_executor_proto::MemorySpec {
+                mounts: vec![sandy_executor_proto::MemoryBankMount {
+                    bank: "org-shared".to_owned(),
+                    mode: "ro".to_owned(),
+                }],
+                ttl_slack_secs: 0,
+            }),
+            ..Dispatch::default()
+        };
+
+        // 1. Proves dispatch selects BrokerMemoryTokenSource when broker env is configured
+        let plan = resolve_memory_plan_from(&valid_dispatch, None, None, false, |k| env.get(k).cloned())?;
+        let ResolvedMemoryPlan::Broker(broker_plan) = plan else {
+            anyhow::bail!("expected ResolvedMemoryPlan::Broker");
+        };
+        assert_eq!(broker_plan.target, "memory-sandbox.apps.int.kauki.xyz");
+        assert_eq!(broker_plan.mounts.len(), 1);
+        assert_eq!(broker_plan.mounts[0].bank, "org-shared");
+        assert_eq!(broker_plan.mounts[0].mode, "ro");
+
+        // 2. Rejects out-of-ceiling banks fail-closed before VM spawn
+        let out_of_ceiling_dispatch = Dispatch {
+            job_id: "job-mem-2".to_owned(),
+            memory_spec: Some(sandy_executor_proto::MemorySpec {
+                mounts: vec![sandy_executor_proto::MemoryBankMount {
+                    bank: "org-shared".to_owned(),
+                    mode: "rw".to_owned(), // allowed ceiling is only :ro
+                }],
+                ttl_slack_secs: 0,
+            }),
+            ..Dispatch::default()
+        };
+        let ceiling_err =
+            resolve_memory_plan_from(&out_of_ceiling_dispatch, None, None, false, |k| env.get(k).cloned());
+        assert!(
+            matches!(
+                ceiling_err,
+                Err(DispatchError::MemoryToken(ref msg))
+                    if msg.contains("exceeds SANDY_MEMORY_ALLOWED_BANKS host ceiling")
+            ),
+            "expected policy denial for out-of-ceiling bank, got: {ceiling_err:?}"
+        );
+
+        // 3. Refuses legacy host files when SANDY_ALLOW_LEGACY_HOST_SECRETS is unset
+        let mut unconfigured_broker_env = env.clone();
+        unconfigured_broker_env.remove("SANDY_CRED_BROKER_URL");
+        unconfigured_broker_env.remove("SANDY_ALLOW_LEGACY_HOST_SECRETS");
+
+        let legacy_err = resolve_memory_plan_from(&valid_dispatch, None, None, false, |k| {
+            unconfigured_broker_env.get(k).cloned()
+        });
+        assert!(
+            matches!(
+                legacy_err,
+                Err(DispatchError::MemoryToken(ref msg))
+                    if msg.contains("legacy host memory secrets are forbidden")
+            ),
+            "expected legacy refusal when SANDY_ALLOW_LEGACY_HOST_SECRETS is unset, got: {legacy_err:?}"
+        );
+
+        // When SANDY_ALLOW_LEGACY_HOST_SECRETS=1 is set, legacy path is permitted
+        unconfigured_broker_env.insert("SANDY_ALLOW_LEGACY_HOST_SECRETS".to_owned(), "1".to_owned());
+        unconfigured_broker_env.insert(
+            "SANDY_MEMORY_GATEWAY_URL".to_owned(),
+            "https://memory.gateway.example:8443".to_owned(),
+        );
+        unconfigured_broker_env.insert(
+            "SANDY_MEMORY_ADMIN_TOKEN_FILE".to_owned(),
+            "/run/sandy/admin.token".to_owned(),
+        );
+        let legacy_ok = resolve_memory_plan_from(&valid_dispatch, None, None, false, |k| {
+            unconfigured_broker_env.get(k).cloned()
+        })?;
+        assert!(
+            matches!(legacy_ok, ResolvedMemoryPlan::Legacy { .. }),
+            "expected ResolvedMemoryPlan::Legacy when flag is set, got: {legacy_ok:?}"
+        );
+
         Ok(())
     }
 }

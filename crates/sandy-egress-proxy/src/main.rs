@@ -592,9 +592,14 @@ async fn run() -> Result<(), String> {
         Some(envelope) => {
             let stop = install_stop_signal()?;
             let client = BrokerClient::new(&envelope.client_config()).map_err(|e| format!("broker client: {e}"))?;
-            let source = CredentialSource::fetch(client, Arc::new(SystemClock::new()), envelope)
-                .await
-                .map_err(|e| format!("fetching credentials: {e}"))?;
+            let source = CredentialSource::fetch_with_policy(
+                client,
+                Arc::new(SystemClock::new()),
+                envelope,
+                Some(Arc::new(policy.clone())),
+            )
+            .await
+            .map_err(|e| format!("fetching credentials: {e}"))?;
             (Some(Arc::new(source)), Some(stop))
         }
         None => (None, None),

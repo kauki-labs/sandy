@@ -58,8 +58,9 @@ impl LeaseBroker for Broker {
     fn mint(&self, _: &LeaseRequest) -> impl Future<Output = Result<Lease, BrokerError>> + Send {
         let lease = Lease {
             lease_id: "lease-1".into(),
-            token: Zeroizing::new("tok-live".into()),
+            token: Some(Zeroizing::new("tok-live".into())),
             expires_at: self.clock.wall() + self.ttl,
+            route: None,
         };
         async move { Ok(lease) }
     }

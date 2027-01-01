@@ -11,7 +11,8 @@ use std::{
 use anyhow::Context as _;
 use common::{FakeBroker, Files, Pki, Reply, write_files, write_mode};
 use sandy_broker_client::{
-    BrokerClient, BrokerError, ClientConfig, DenyReason, LeaseRequest, Revalidation, read_client_key_0600,
+    BrokerClient, BrokerError, ClientConfig, DeliveryMode, DenyReason, LeaseRequest, MemoryMount, MemoryMountMode,
+    Revalidation, read_client_key_0600,
 };
 use serde_json::json;
 
@@ -62,7 +63,7 @@ async fn mint_revalidate_release_each_return_the_typed_result() -> anyhow::Resul
 
     let lease = client.mint(&request()).await.context("mint")?;
     assert_eq!(lease.lease_id, "lease-1");
-    assert_eq!(lease.token.as_str(), TOKEN);
+    assert_eq!(lease.token_str(), Some(TOKEN));
     assert_eq!(lease.expires_at, expires_2030());
 
     let status = client.revalidate(&lease.lease_id).await.context("revalidate")?;
@@ -103,6 +104,7 @@ async fn mint_body_omits_unset_fields_and_carries_the_v2_ones() -> anyhow::Resul
             run_id: Some("run_1".to_string()),
             profile: Some("ci".to_string()),
             supersedes: Some("lease-0".to_string()),
+            mounts: None,
         })
         .await?;
 
@@ -744,5 +746,411 @@ fn one_malformed_certificate_among_valid_ones_fails_closed() -> anyhow::Result<(
             assert!(err.to_string().contains("SANDY_CRED_CA"), "names the variable: {err}");
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v2_lease_serde_round_trip_for_all_delivery_modes() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let files = write_files(&pki, &pki.client)?;
+
+    let cases = [
+        (
+            json!({
+                "lease_id": "lease-direct",
+                "token": "tok-direct",
+                "expires_at": "2030-01-01T00:00:00Z",
+                "route": {
+                    "upstream_url": "https://api.github.com",
+                    "delivery_mode": "direct",
+                    "injection": {
+                        "header_name": "Authorization",
+                        "scheme": "Bearer",
+                        "extra_headers": {}
+                    }
+                }
+            }),
+            DeliveryMode::Direct,
+            Some("tok-direct"),
+        ),
+        (
+            json!({
+                "lease_id": "lease-rr",
+                "token": "tok-rr",
+                "expires_at": "2030-01-01T00:00:00Z",
+                "route": {
+                    "upstream_url": "https://api.anthropic.com",
+                    "delivery_mode": "round_robin",
+                    "injection": {
+                        "header_name": "Authorization",
+                        "scheme": "Bearer",
+                        "extra_headers": {
+                            "anthropic-beta": "oauth-2025-04-20"
+                        }
+                    }
+                }
+            }),
+            DeliveryMode::RoundRobin,
+            Some("tok-rr"),
+        ),
+        (
+            json!({
+                "lease_id": "lease-mint",
+                "token": "jwt-token",
+                "expires_at": "2030-01-01T00:00:00Z",
+                "route": {
+                    "upstream_url": "https://memory-sandbox.apps.int.kauki.xyz",
+                    "delivery_mode": "mint",
+                    "injection": {
+                        "header_name": "Authorization",
+                        "scheme": "Bearer",
+                        "extra_headers": {}
+                    }
+                }
+            }),
+            DeliveryMode::Mint,
+            Some("jwt-token"),
+        ),
+        (
+            json!({
+                "lease_id": "lease-pass",
+                "token": null,
+                "expires_at": "2030-01-01T00:00:00Z",
+                "route": {
+                    "upstream_url": "https://pypi.org",
+                    "delivery_mode": "pass_through",
+                    "injection": null
+                }
+            }),
+            DeliveryMode::PassThrough,
+            None,
+        ),
+    ];
+
+    for (body, expected_mode, expected_token) in cases {
+        let reply_body = body.clone();
+        let broker = FakeBroker::start(&pki, move |_| Reply::json(201, reply_body.clone()))?;
+        let client = BrokerClient::new(&config(&broker, &files))?;
+        let lease = client.mint(&request()).await?;
+
+        assert_eq!(lease.token_str(), expected_token);
+        let route = lease.route.as_ref().expect("route should be present");
+        assert_eq!(route.delivery_mode, expected_mode);
+
+        let debug_str = format!("{lease:?}");
+        if expected_token.is_some() {
+            assert!(debug_str.contains("[redacted]"));
+            assert!(!debug_str.contains("tok-"));
+            assert!(!debug_str.contains("jwt-"));
+        } else {
+            assert!(debug_str.contains("None"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v1_backward_compatibility_omitting_route() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let files = write_files(&pki, &pki.client)?;
+    let broker = FakeBroker::start(&pki, |_| {
+        Reply::json(
+            201,
+            json!({
+                "lease_id": "lease-v1",
+                "token": "tok-legacy-v1",
+                "expires_at": "2030-01-01T00:00:00Z"
+            }),
+        )
+    })?;
+    let client = BrokerClient::new(&config(&broker, &files))?;
+    let lease = client.mint(&request()).await?;
+    assert_eq!(lease.lease_id, "lease-v1");
+    assert_eq!(lease.token_str(), Some("tok-legacy-v1"));
+    assert_eq!(lease.route, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lease_request_with_mounts_serializes_scope_narrow_mounts() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let broker = FakeBroker::start(&pki, |_| lease_reply())?;
+    let files = write_files(&pki, &pki.client)?;
+    let client = BrokerClient::new(&config(&broker, &files))?;
+
+    let mut req = request();
+    req.mounts = Some(vec![MemoryMount {
+        bank: "org/curated".to_string(),
+        mode: MemoryMountMode::Ro,
+    }]);
+
+    client.mint(&req).await?;
+
+    let bodies: Vec<_> = broker.recorded().into_iter().map(|r| r.body).collect();
+    assert_eq!(
+        bodies[0],
+        json!({
+            "target": "api.github.com",
+            "scope_narrow": {
+                "mounts": [
+                    {
+                        "bank": "org/curated",
+                        "mode": "ro"
+                    }
+                ]
+            }
+        })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_insecure_http_upstream_rejected() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let files = write_files(&pki, &pki.client)?;
+    let broker = FakeBroker::start(&pki, |_| {
+        Reply::json(
+            201,
+            json!({
+                "lease_id": "lease-bad",
+                "token": "tok-bad",
+                "expires_at": "2030-01-01T00:00:00Z",
+                "route": {
+                    "upstream_url": "http://api.anthropic.com",
+                    "delivery_mode": "direct",
+                    "injection": {
+                        "header_name": "Authorization"
+                    }
+                }
+            }),
+        )
+    })?;
+    let client = BrokerClient::new(&config(&broker, &files))?;
+    let err = client.mint(&request()).await.expect_err("http upstream must fail");
+    assert!(
+        matches!(err, BrokerError::Malformed(_)),
+        "expected Malformed, got {err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_upstream_url_with_userinfo_query_fragment_rejected() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let files = write_files(&pki, &pki.client)?;
+
+    for bad_url in [
+        "https://user:pass@api.anthropic.com",
+        "https://user@api.anthropic.com",
+        "https://api.anthropic.com/v1?query=yes",
+        "https://api.anthropic.com/v1#fragment",
+    ] {
+        let broker = FakeBroker::start(&pki, move |_| {
+            Reply::json(
+                201,
+                json!({
+                    "lease_id": "lease-bad-url",
+                    "token": "tok-bad",
+                    "expires_at": "2030-01-01T00:00:00Z",
+                    "route": {
+                        "upstream_url": bad_url,
+                        "delivery_mode": "direct",
+                        "injection": {
+                            "header_name": "Authorization"
+                        }
+                    }
+                }),
+            )
+        })?;
+        let client = BrokerClient::new(&config(&broker, &files))?;
+        let err = client.mint(&request()).await.expect_err("bad url must fail");
+        assert!(
+            matches!(err, BrokerError::Malformed(_)),
+            "expected Malformed for {bad_url}, got {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_forbidden_injection_headers_rejected() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let files = write_files(&pki, &pki.client)?;
+
+    let bad_routes = [
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
+                "header_name": "Host"
+            }
+        }),
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
+                "header_name": "Transfer-Encoding"
+            }
+        }),
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
+                "header_name": "Proxy-Connection"
+            }
+        }),
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
+                "header_name": "Proxy-Custom"
+            }
+        }),
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
+                "header_name": "Authorization",
+                "extra_headers": {
+                    "Proxy-Connection": "keep-alive"
+                }
+            }
+        }),
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
+                "header_name": "Authorization",
+                "extra_headers": {
+                    "Host": "evil.example"
+                }
+            }
+        }),
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
+                "header_name": "Authorization",
+                "extra_headers": {
+                    "x-forwarded-for": "1.2.3.4"
+                }
+            }
+        }),
+    ];
+
+    for bad_route in bad_routes {
+        let broker = FakeBroker::start(&pki, move |_| {
+            Reply::json(
+                201,
+                json!({
+                    "lease_id": "lease-bad-hdr",
+                    "token": "tok-bad",
+                    "expires_at": "2030-01-01T00:00:00Z",
+                    "route": bad_route.clone()
+                }),
+            )
+        })?;
+        let client = BrokerClient::new(&config(&broker, &files))?;
+        let err = client.mint(&request()).await.expect_err("forbidden header must fail");
+        assert!(
+            matches!(err, BrokerError::Malformed(_)),
+            "expected Malformed, got {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_null_token_on_non_pass_through_rejected() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let files = write_files(&pki, &pki.client)?;
+    let broker = FakeBroker::start(&pki, |_| {
+        Reply::json(
+            201,
+            json!({
+                "lease_id": "lease-no-tok",
+                "token": null,
+                "expires_at": "2030-01-01T00:00:00Z",
+                "route": {
+                    "upstream_url": "https://api.github.com",
+                    "delivery_mode": "direct",
+                    "injection": {
+                        "header_name": "Authorization"
+                    }
+                }
+            }),
+        )
+    })?;
+    let client = BrokerClient::new(&config(&broker, &files))?;
+    let err = client
+        .mint(&request())
+        .await
+        .expect_err("null token on direct must fail");
+    assert!(
+        matches!(err, BrokerError::Malformed(_)),
+        "expected Malformed, got {err:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn adversarial_pass_through_invariants_enforced() -> anyhow::Result<()> {
+    let pki = Pki::new()?;
+    let files = write_files(&pki, &pki.client)?;
+
+    // pass_through with non-null token must fail
+    let broker = FakeBroker::start(&pki, |_| {
+        Reply::json(
+            201,
+            json!({
+                "lease_id": "lease-pt-tok",
+                "token": "unexpected-token",
+                "expires_at": "2030-01-01T00:00:00Z",
+                "route": {
+                    "upstream_url": "https://pypi.org",
+                    "delivery_mode": "pass_through",
+                    "injection": null
+                }
+            }),
+        )
+    })?;
+    let client = BrokerClient::new(&config(&broker, &files))?;
+    let err = client
+        .mint(&request())
+        .await
+        .expect_err("pass_through with token must fail");
+    assert!(
+        matches!(err, BrokerError::Malformed(_)),
+        "expected Malformed, got {err:?}"
+    );
+
+    // pass_through with injection spec must fail
+    let broker2 = FakeBroker::start(&pki, |_| {
+        Reply::json(
+            201,
+            json!({
+                "lease_id": "lease-pt-inj",
+                "token": null,
+                "expires_at": "2030-01-01T00:00:00Z",
+                "route": {
+                    "upstream_url": "https://pypi.org",
+                    "delivery_mode": "pass_through",
+                    "injection": {
+                        "header_name": "Authorization"
+                    }
+                }
+            }),
+        )
+    })?;
+    let client2 = BrokerClient::new(&config(&broker2, &files))?;
+    let err2 = client2
+        .mint(&request())
+        .await
+        .expect_err("pass_through with injection must fail");
+    assert!(
+        matches!(err2, BrokerError::Malformed(_)),
+        "expected Malformed, got {err2:?}"
+    );
+
     Ok(())
 }

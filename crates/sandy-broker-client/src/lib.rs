@@ -20,7 +20,7 @@
 //! zeroized.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -116,6 +116,65 @@ pub struct ClientConfig {
     pub call_deadline: Duration,
 }
 
+/// Memory mount mode: read-only or read-write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MemoryMountMode {
+    /// Read-only access.
+    #[serde(rename = "ro")]
+    Ro,
+    /// Read-write access.
+    #[serde(rename = "rw")]
+    Rw,
+}
+
+/// A memory bank mount request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryMount {
+    /// Memory bank name (for example `org/curated`).
+    pub bank: String,
+    /// Mount mode (`ro` or `rw`).
+    pub mode: MemoryMountMode,
+}
+
+/// Route delivery mode from the broker catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    /// Static single-token route.
+    Direct,
+    /// Deterministic round-robin account rotation pool.
+    RoundRobin,
+    /// On-demand signed token mint (e.g. OpenBao memory JWT).
+    Mint,
+    /// Pass-through without credential injection.
+    PassThrough,
+}
+
+/// HTTP header injection specification for authenticated routes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InjectionSpec {
+    /// Target header name (for example `Authorization` or `x-api-key`).
+    pub header_name: String,
+    /// Optional header scheme (for example `Bearer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// Additional headers to inject into the upstream request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+/// Broker-returned upstream route specification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteSpec {
+    /// Verified HTTPS upstream URL.
+    pub upstream_url: String,
+    /// Credential delivery mode.
+    pub delivery_mode: DeliveryMode,
+    /// Optional header injection specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injection: Option<InjectionSpec>,
+}
+
 /// A lease request: the v1 body plus the optional v2 fields. Unset fields are left out of the
 /// body, so a request that sets none is today's request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -128,6 +187,8 @@ pub struct LeaseRequest {
     pub repositories: Option<Vec<String>>,
     /// Permissions to narrow the lease to.
     pub permissions: Option<HashMap<String, String>>,
+    /// Memory mounts to narrow the lease to.
+    pub mounts: Option<Vec<MemoryMount>>,
     /// Run the lease belongs to (1 to 64 of `A-Za-z0-9_-`); the broker validates it.
     pub run_id: Option<String>,
     /// Identity profile name; the broker validates it.
@@ -141,18 +202,33 @@ pub struct LeaseRequest {
 pub struct Lease {
     /// The broker's id for the lease; not secret.
     pub lease_id: String,
-    /// The credential.
-    pub token: Zeroizing<String>,
+    /// The credential; `None` only for `pass_through` routes.
+    pub token: Option<Zeroizing<String>>,
     /// When the broker says the lease ends, or `now + ttl` when it did not say.
     pub expires_at: SystemTime,
+    /// Upstream route specification (additive v2).
+    pub route: Option<RouteSpec>,
+}
+
+impl Lease {
+    /// Token string slice if present.
+    #[must_use]
+    pub fn token_str(&self) -> Option<&str> {
+        self.token.as_deref().map(|s| s.as_str())
+    }
 }
 
 impl std::fmt::Debug for Lease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let token_disp = match &self.token {
+            Some(_) => "[redacted]",
+            None => "None",
+        };
         f.debug_struct("Lease")
             .field("lease_id", &self.lease_id)
-            .field("token", &"[redacted]")
+            .field("token", &token_disp)
             .field("expires_at", &self.expires_at)
+            .field("route", &self.route)
             .finish()
     }
 }
@@ -253,9 +329,13 @@ impl BrokerClient {
     /// [`BrokerError::Transport`], [`BrokerError::Status`] for anything but `201`, or
     /// [`BrokerError::Malformed`] for a `201` without a usable lease.
     pub async fn mint(&self, request: &LeaseRequest) -> Result<Lease, BrokerError> {
-        let scope_narrow = (request.repositories.is_some() || request.permissions.is_some()).then_some(ScopeNarrow {
+        let scope_narrow = (request.repositories.is_some()
+            || request.permissions.is_some()
+            || request.mounts.is_some())
+        .then_some(ScopeNarrow {
             repositories: request.repositories.as_deref(),
             permissions: request.permissions.as_ref(),
+            mounts: request.mounts.as_deref(),
         });
         let body = CreateLeaseBody {
             target: &request.target,
@@ -284,10 +364,48 @@ impl BrokerClient {
                 .and_then(|ttl| SystemTime::now().checked_add(Duration::from_secs(ttl)))
                 .ok_or(BrokerError::Malformed("lease has no usable expiry"))?,
         };
+
+        if let Some(ref route) = parsed.route {
+            validate_upstream_url(&route.upstream_url)?;
+            match route.delivery_mode {
+                DeliveryMode::PassThrough => {
+                    if parsed.token.is_some() {
+                        return Err(BrokerError::Malformed("pass_through route must have token == null"));
+                    }
+                    if route.injection.is_some() {
+                        return Err(BrokerError::Malformed(
+                            "pass_through route must not have injection spec",
+                        ));
+                    }
+                }
+                DeliveryMode::Direct | DeliveryMode::RoundRobin | DeliveryMode::Mint => {
+                    if parsed.token.as_ref().is_none_or(|t| t.is_empty()) {
+                        return Err(BrokerError::Malformed(
+                            "non-pass-through route must have non-empty token",
+                        ));
+                    }
+                    let injection = route.injection.as_ref().ok_or(BrokerError::Malformed(
+                        "non-pass-through route must have injection spec",
+                    ))?;
+                    validate_header_name(&injection.header_name)?;
+                    if let Some(ref scheme) = injection.scheme {
+                        validate_scheme(scheme)?;
+                    }
+                    for (k, v) in &injection.extra_headers {
+                        validate_header_name(k)?;
+                        validate_header_value(v)?;
+                    }
+                }
+            }
+        } else if parsed.token.as_ref().is_none_or(|t| t.is_empty()) {
+            return Err(BrokerError::Malformed("legacy lease token is missing or empty"));
+        }
+
         Ok(Lease {
             lease_id: parsed.lease_id,
-            token: Zeroizing::new(parsed.token),
+            token: parsed.token.map(Zeroizing::new),
             expires_at,
+            route: parsed.route,
         })
     }
 
@@ -405,6 +523,77 @@ struct ScopeNarrow<'a> {
     repositories: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     permissions: Option<&'a HashMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mounts: Option<&'a [MemoryMount]>,
+}
+
+const FORBIDDEN_HEADERS: &[&str] = &[
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "content-encoding",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+];
+
+fn validate_header_name(name: &str) -> Result<(), BrokerError> {
+    if name.is_empty() {
+        return Err(BrokerError::Malformed("header name must not be empty"));
+    }
+    if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+        return Err(BrokerError::Malformed("invalid HTTP header name"));
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("proxy-") || FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+        return Err(BrokerError::Malformed("forbidden header in injection spec (INV-2)"));
+    }
+    Ok(())
+}
+
+fn validate_header_value(val: &str) -> Result<(), BrokerError> {
+    if val
+        .chars()
+        .any(|c| c == '\r' || c == '\n' || c == '\0' || (c.is_ascii() && c.is_ascii_control() && c != '\t'))
+    {
+        return Err(BrokerError::Malformed("invalid characters in header value"));
+    }
+    Ok(())
+}
+
+fn validate_scheme(scheme: &str) -> Result<(), BrokerError> {
+    if scheme.is_empty() || scheme.chars().any(|c| c.is_ascii_control() || c == ' ') {
+        return Err(BrokerError::Malformed("invalid characters in scheme"));
+    }
+    Ok(())
+}
+
+fn validate_upstream_url(raw: &str) -> Result<(), BrokerError> {
+    let url = reqwest::Url::parse(raw).map_err(|_| BrokerError::Malformed("upstream_url is not a valid URL"))?;
+    if url.scheme() != "https" {
+        return Err(BrokerError::Malformed("upstream_url scheme must be https (INV-7)"));
+    }
+    if url.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(BrokerError::Malformed("upstream_url must have a non-empty host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() || raw.contains('@') {
+        return Err(BrokerError::Malformed("upstream_url must not contain userinfo (INV-7)"));
+    }
+    if url.query().is_some() || raw.contains('?') {
+        return Err(BrokerError::Malformed("upstream_url must not contain query (INV-7)"));
+    }
+    if url.fragment().is_some() || raw.contains('#') {
+        return Err(BrokerError::Malformed("upstream_url must not contain fragment (INV-7)"));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -425,9 +614,12 @@ struct CreateLeaseBody<'a> {
 #[derive(Deserialize)]
 struct CreateLeaseResponse {
     lease_id: String,
-    token: String,
+    #[serde(default)]
+    token: Option<String>,
     #[serde(default)]
     expires_at: Option<serde_json::Value>,
+    #[serde(default)]
+    route: Option<RouteSpec>,
 }
 
 #[derive(Deserialize)]
