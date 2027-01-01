@@ -107,5 +107,7 @@ reject "client CA from a configMap and a secret" --set "$CA_CM" --set broker.cli
 reject "client CA key that is a path" --set "$CA_CM" --set broker.clientCa.key=../x
 reject "uri in clientsJson with neither CA nor certs" --set-string "$(json '[{"uri":"spiffe://kauki.xyz/operator/alice"}]')"
 reject "clientsJson client with uri and certs" --set "$CA_CM" --set-string "$(json '[{"uri":"spiffe://kauki.xyz/operator/alice","certs":[{"sha256":"aa"}]}]')"
+reject "empty clientsJson array" --set-string "$(json '[]')"
+reject "clientsJson that is not an array" --set-string "$(json '{"uri":"spiffe://kauki.xyz/operator/alice"}')"
 
 exit "$fail"
