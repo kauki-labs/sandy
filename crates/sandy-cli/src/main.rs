@@ -20,6 +20,7 @@ use sandy_cli::{
         AttachEvent, AttachedChannel, CancelledJob, JobStatusReport, JobSummaries, MeshFingerprint, OutputFormat,
         Render, SubmittedJob, emit,
     },
+    remote::Transport,
 };
 use sandy_control_proto::{
     AttachRequest, CancelRequest, ListRequest, PruneRequest, StatusRequest, SubmitRequest, control_request,
@@ -36,6 +37,9 @@ struct Cli {
     /// Output format: `plain` (human, default) or `json` (for agents/automation).
     #[arg(long = "output", short = 'o', value_enum, default_value = "plain", global = true)]
     output: OutputFormat,
+    /// Reach the hosted broker over mutual TLS instead of the local control socket.
+    #[command(flatten)]
+    remote: sandy_cli::remote::RemoteFlags,
 }
 
 /// Top-level `sandy` subcommands.
@@ -542,7 +546,28 @@ enum GithubOp {
 
 fn main() {
     let cli = Cli::parse();
-    std::process::exit(dispatch(cli.command, cli.output));
+    // Commands that never use the control socket ignore the remote environment; an explicit remote flag on one is
+    // refused rather than silently dropped.
+    let transport = if matches!(
+        cli.command,
+        Command::Doctor | Command::Cred { .. } | Command::Mesh { .. }
+    ) {
+        if cli.remote.any() {
+            eprintln!("sandy: this command does not use a broker; drop --broker and the other remote flags");
+            std::process::exit(ProcessExit::InvalidPlan.code());
+        }
+        Transport::Local
+    } else {
+        let flags = cli.remote.with_env(|name| std::env::var_os(name));
+        match Transport::resolve(&flags, std::env::var_os("SANDY_SOCK").as_deref()) {
+            Ok(transport) => transport,
+            Err(e) => {
+                eprintln!("sandy: {e}");
+                std::process::exit(ProcessExit::InvalidPlan.code());
+            }
+        }
+    };
+    std::process::exit(dispatch(cli.command, cli.output, transport));
 }
 
 /// Dispatch a `sandy mesh <op>` command.
@@ -802,6 +827,17 @@ fn absolutize_host_path(path: &std::path::Path) -> std::io::Result<std::path::Pa
     std::path::absolute(path)
 }
 
+/// The host path of a submit input/output/secret. Local: made absolute against this process's working directory.
+/// Remote: the path names a file on the broker host, so it is checked as given and never joined to this host's cwd.
+fn submit_host_path(path: &std::path::Path, remote: bool) -> Result<std::path::PathBuf, String> {
+    if remote {
+        sandy_cli::plan::require_broker_path(path).map_err(|e| e.to_string())?;
+        Ok(path.to_owned())
+    } else {
+        absolutize_host_path(path).map_err(|e| e.to_string())
+    }
+}
+
 /// A malformed or unreadable path refuses the whole submit outright, naming
 /// it, never silently dropping it and falling back to a direct-mint submit
 /// the caller didn't ask for.
@@ -823,10 +859,19 @@ fn read_submitter_caps(paths: &[String]) -> Result<Vec<Vec<u8>>, String> {
         .collect()
 }
 
+/// How one daemon call reaches its server: the connected local socket, or the broker to dial once the request is built.
+enum Link {
+    Local {
+        socket: std::path::PathBuf,
+        stream: tokio::net::UnixStream,
+    },
+    Remote(sandy_cli::remote::RemoteConfig),
+}
+
 /// Dispatch `sandy daemon <op>`: drives its own async connection, since `main`
 /// is synchronous like the rest of the CLI (`app_register`'s octocrab calls
 /// use the same build-a-runtime-and-block-on pattern for the same reason).
-fn dispatch_daemon(op: DaemonOp, output: OutputFormat) -> i32 {
+fn dispatch_daemon(op: DaemonOp, output: OutputFormat, transport: Transport) -> i32 {
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -834,7 +879,7 @@ fn dispatch_daemon(op: DaemonOp, output: OutputFormat) -> i32 {
             return ProcessExit::InfraFault.code();
         }
     };
-    runtime.block_on(dispatch_daemon_async(op, output))
+    runtime.block_on(dispatch_daemon_async(op, output, transport))
 }
 
 /// How long `daemon wait` and `daemon submit --wait` wait by default: an hour, longer than the host ceiling on a job's
@@ -1007,7 +1052,7 @@ async fn wait_and_report(
 /// result, and map it to a process exit band (INV-11). A fresh connection per
 /// invocation: the control RPC is strictly one-request-one-response with no
 /// pipelining (#211 §1), so there is nothing to pool across a single CLI run.
-async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
+async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Transport) -> i32 {
     // #232 (CodeRabbit on this PR): validate `--cap-file` before opening any
     // connection — a malformed or unreadable path is a pure client-side
     // input error, and refusing it must never depend on a live daemon being
@@ -1161,10 +1206,16 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
         ..
     } = &op
     {
+        let remote = matches!(transport, Transport::Remote(_));
+        let parse_input = if remote {
+            sandy_cli::plan::parse_input_unresolved
+        } else {
+            sandy_cli::plan::parse_input
+        };
         let parsed_inputs = match inputs
             .iter()
             .enumerate()
-            .map(|(i, raw)| sandy_cli::plan::parse_input(raw, i))
+            .map(|(i, raw)| parse_input(raw, i))
             .collect::<Result<Vec<_>, _>>()
             .and_then(|parsed| {
                 sandy_cli::plan::reject_duplicate_input_names(&parsed)?;
@@ -1200,7 +1251,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
         };
         let mut inputs = Vec::with_capacity(parsed_inputs.len());
         for i in parsed_inputs {
-            let host = match absolutize_host_path(&i.host) {
+            let host = match submit_host_path(&i.host, remote) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("sandy: --input {:?}: {e}", i.host);
@@ -1216,7 +1267,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
         }
         let mut outputs = Vec::with_capacity(parsed_outputs.len());
         for o in parsed_outputs {
-            let dest = match absolutize_host_path(&o.dest) {
+            let dest = match submit_host_path(&o.dest, remote) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("sandy: --out {:?}: {e}", o.dest);
@@ -1234,7 +1285,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
             let sandy::SecretSource::File(path) = s.source else {
                 unreachable!("parse_secret only ever produces a File source")
             };
-            let path = match absolutize_host_path(&path) {
+            let path = match submit_host_path(&path, remote) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("sandy: --secret {}: {e}", s.name);
@@ -1252,18 +1303,25 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
         (Vec::new(), Vec::new(), Vec::new())
     };
 
-    let socket = match daemon_socket_path() {
-        Ok(socket) => socket,
-        Err(e) => {
-            eprintln!("sandy: could not resolve the control socket path: {e}");
-            return ProcessExit::InfraFault.code();
-        }
-    };
-    let mut stream = match tokio::net::UnixStream::connect(&socket).await {
-        Ok(stream) => stream,
-        Err(e) => {
-            eprintln!("sandy: could not connect to sandyd at {}: {e}", socket.display());
-            return ProcessExit::InfraFault.code();
+    // Remote mode has no local socket to resolve or dial; the request goes to the broker after it is built below.
+    let link = match transport {
+        Transport::Remote(config) => Link::Remote(config),
+        Transport::Local => {
+            let socket = match daemon_socket_path() {
+                Ok(socket) => socket,
+                Err(e) => {
+                    eprintln!("sandy: could not resolve the control socket path: {e}");
+                    return ProcessExit::InfraFault.code();
+                }
+            };
+            let stream = match tokio::net::UnixStream::connect(&socket).await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    eprintln!("sandy: could not connect to sandyd at {}: {e}", socket.display());
+                    return ProcessExit::InfraFault.code();
+                }
+            };
+            Link::Local { socket, stream }
         }
     };
 
@@ -1392,6 +1450,12 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat) -> i32 {
         }),
     };
 
+    let (socket, mut stream) = match link {
+        Link::Local { socket, stream } => (socket, stream),
+        Link::Remote(config) => {
+            return sandy_cli::remote::dispatch(&config, request_op, output, wait_bound.is_some()).await;
+        }
+    };
     let response = match sandy_control_proto::client::call(&mut stream, 1, request_op).await {
         Ok(response) => response,
         Err(e) => {
@@ -1622,12 +1686,12 @@ fn dispatch_doctor(output: OutputFormat) -> i32 {
 }
 
 /// Dispatch one parsed command and return the process exit band (INV-11).
-fn dispatch(command: Command, output: OutputFormat) -> i32 {
+fn dispatch(command: Command, output: OutputFormat, transport: Transport) -> i32 {
     match command {
         Command::Doctor => dispatch_doctor(output),
         Command::Cred { provider } => dispatch_cred(provider, output),
         Command::Mesh { op } => dispatch_mesh(op, output),
-        Command::Daemon { op } => dispatch_daemon(op, output),
+        Command::Daemon { op } => dispatch_daemon(op, output, transport),
         // The job verbs are the daemon's: each is the `sandy daemon` call of the same meaning.
         Command::Run {
             template,
@@ -1681,12 +1745,15 @@ fn dispatch(command: Command, output: OutputFormat) -> i32 {
                 wait_timeout: run_wait_bound(timeout),
             },
             output,
+            transport,
         ),
-        Command::Ls => dispatch_daemon(DaemonOp::List, output),
-        Command::Status { job_id } => dispatch_daemon(DaemonOp::Status { job_id }, output),
-        Command::Wait { job_id, wait_timeout } => dispatch_daemon(DaemonOp::Wait { job_id, wait_timeout }, output),
-        Command::Kill { job_id } => dispatch_daemon(DaemonOp::Cancel { job_id }, output),
-        Command::Gc { keep_last } => dispatch_daemon(DaemonOp::Prune { keep_last }, output),
+        Command::Ls => dispatch_daemon(DaemonOp::List, output, transport),
+        Command::Status { job_id } => dispatch_daemon(DaemonOp::Status { job_id }, output, transport),
+        Command::Wait { job_id, wait_timeout } => {
+            dispatch_daemon(DaemonOp::Wait { job_id, wait_timeout }, output, transport)
+        }
+        Command::Kill { job_id } => dispatch_daemon(DaemonOp::Cancel { job_id }, output, transport),
+        Command::Gc { keep_last } => dispatch_daemon(DaemonOp::Prune { keep_last }, output, transport),
     }
 }
 

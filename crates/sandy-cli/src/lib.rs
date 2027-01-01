@@ -24,5 +24,6 @@ pub use sandy_guest_template::host_target;
 pub mod live_target;
 pub mod output;
 pub mod plan;
+pub mod remote;
 pub mod submit;
 pub mod wait;
