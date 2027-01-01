@@ -23,7 +23,11 @@
     {{- if contains "token_sha256" .Values.broker.clientsJson -}}
       {{- fail "non-loopback broker clientsJson must not contain bearer tokens (token_sha256) (INV-7)" -}}
     {{- end -}}
-    {{- range fromJsonArray .Values.broker.clientsJson -}}
+    {{- $jsonClients := fromJsonArray .Values.broker.clientsJson -}}
+    {{- if not $jsonClients -}}
+      {{- fail "non-loopback broker clientsJson must be a non-empty JSON array of clients with certs or an operator uri (INV-7)" -}}
+    {{- end -}}
+    {{- range $jsonClients -}}
       {{- if not (and (kindIs "map" .) (or .certs .uri)) -}}
         {{- fail "every non-loopback broker clientsJson client requires certs with pinned fingerprints or an operator uri (INV-7)" -}}
       {{- end -}}
