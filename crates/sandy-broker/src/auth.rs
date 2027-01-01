@@ -123,17 +123,53 @@ impl Operators {
     }
 
     /// The client a chain-verified leaf (DER) maps to, and the leaf's `notAfter` in unix seconds. `None` refuses it.
+    ///
+    /// Decision 11: the leaf must list the client-auth EKU (webpki passes a leaf with no EKU extension at all), carry
+    /// exactly one URI SAN starting with [`OPERATOR_PREFIX`], and that whole URI must equal a record's `uri` byte for
+    /// byte. Other SAN types and URIs with another prefix are ignored. No case folding, normalisation or prefix match.
     pub(crate) fn leaf(&self, der: &[u8]) -> Option<(usize, u64)> {
-        let _ = der;
-        None
+        let cert = parse_whole(der)?;
+        if !cert.extended_key_usage().ok()??.value.client_auth {
+            return None;
+        }
+        let san = cert.subject_alternative_name().ok()??;
+        let mut operator = operator_uris(&san.value.general_names);
+        let uri = operator.next()?;
+        if operator.next().is_some() {
+            return None;
+        }
+        let client = *self.0.get(uri)?;
+        let not_after = u64::try_from(cert.validity().not_after.timestamp()).ok()?;
+        Some((client, not_after))
     }
 }
 
-/// Whether a leaf carries at least one operator URI SAN. A leaf that does not parse counts as carrying one, so the
-/// caller refuses it (decision 11: a pinned certificate with an operator URI is refused).
+/// The certificate in `der`, refused when anything follows it.
+fn parse_whole(der: &[u8]) -> Option<x509_parser::certificate::X509Certificate<'_>> {
+    match x509_parser::parse_x509_certificate(der) {
+        Ok(([], cert)) => Some(cert),
+        _ => None,
+    }
+}
+
+fn operator_uris<'a>(names: &'a [x509_parser::extensions::GeneralName<'a>]) -> impl Iterator<Item = &'a str> {
+    names.iter().filter_map(|name| match name {
+        x509_parser::extensions::GeneralName::URI(uri) if uri.starts_with(OPERATOR_PREFIX) => Some(*uri),
+        _ => None,
+    })
+}
+
+/// Whether a leaf carries at least one operator URI SAN. A leaf or SAN extension that does not parse counts as
+/// carrying one, so the caller refuses it (decision 11: a pinned certificate with an operator URI is refused).
 pub(crate) fn carries_operator_uri(der: &[u8]) -> bool {
-    let _ = der;
-    false
+    let Some(cert) = parse_whole(der) else {
+        return true;
+    };
+    match cert.subject_alternative_name() {
+        Ok(None) => false,
+        Ok(Some(san)) => operator_uris(&san.value.general_names).next().is_some(),
+        Err(_) => true,
+    }
 }
 
 /// Finds the client whose token hash matches `authorization` (`Bearer <token>`).

@@ -659,14 +659,42 @@ impl ClientCa {
     /// Parse a PEM bundle of one or more root certificates. Fails closed: a file with no certificate, a section that
     /// is not a `CERTIFICATE` (a private key, say), a malformed section, or a certificate that does not parse as a
     /// trust anchor refuses the whole file, never skipping the bad entry. The error names the entry's position, never
-    /// its bytes.
+    /// its bytes. Each certificate is trusted as given: its basicConstraints, key usage and validity are not checked
+    /// here, so the file must hold only the CA roots.
     ///
     /// # Errors
     /// [`ConnError::Tls`] as above.
     pub fn from_pem(pem: &[u8]) -> Result<Self, ConnError> {
-        let _ = pem;
+        use rustls::pki_types::pem::SectionKind;
+        let mut roots = rustls::RootCertStore::empty();
+        let mut reader = std::io::Cursor::new(pem);
+        let mut entry = 0_usize;
+        loop {
+            entry += 1;
+            match rustls::pki_types::pem::from_buf(&mut reader) {
+                Ok(None) => break,
+                Ok(Some((SectionKind::Certificate, der))) => roots
+                    .add(rustls::pki_types::CertificateDer::from(der))
+                    .map_err(|_| ConnError::Tls(format!("client CA entry {entry} does not parse as a certificate")))?,
+                Ok(Some(_)) => return Err(ConnError::Tls(format!("client CA entry {entry} is not a CERTIFICATE"))),
+                // The parser's own error carries the offending line: never echo it.
+                Err(_) => return Err(ConnError::Tls(format!("client CA entry {entry} is not valid PEM"))),
+            }
+        }
+        // `from_buf` skips a section whose label it does not know, and one whose BEGIN is not at a line start
+        // (indented, or glued to the previous END): count every BEGIN marker anywhere, so such a section refuses the
+        // file instead of being dropped. Base64 has no `-`, so a body cannot fake one.
+        let begins = pem.windows(11).filter(|w| *w == b"-----BEGIN ").count();
+        if begins != roots.len() {
+            return Err(ConnError::Tls(
+                "client CA file holds a PEM section that is not a certificate".to_owned(),
+            ));
+        }
+        if roots.is_empty() {
+            return Err(ConnError::Tls("client CA file holds no certificate".to_owned()));
+        }
         Ok(Self {
-            roots: std::sync::Arc::new(rustls::RootCertStore::empty()),
+            roots: std::sync::Arc::new(roots),
             admit: std::sync::Arc::new(|_| true),
         })
     }
@@ -734,8 +762,17 @@ impl rustls::server::danger::ClientCertVerifier for PinnedOrChainClientVerifier 
         intermediates: &[rustls::pki_types::CertificateDer<'_>],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-        let _ = (end_entity, intermediates, now, &self.chain, &self.admit);
-        Err(rustls::Error::General("not implemented".to_owned()))
+        if self.pinned.contains(&Fingerprint::of(end_entity)) {
+            return Ok(rustls::server::danger::ClientCertVerified::assertion());
+        }
+        let verified = self.chain.verify_client_cert(end_entity, intermediates, now)?;
+        if (self.admit)(end_entity) {
+            Ok(verified)
+        } else {
+            Err(rustls::Error::General(
+                "client certificate chains to the client CA but is not admitted".to_owned(),
+            ))
+        }
     }
 
     fn verify_tls12_signature(
@@ -1851,7 +1888,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), accept),
             tokio::time::timeout(Duration::from_secs(10), dial)
         );
-        Ok(accepted.context("the accept timed out")?)
+        accepted.context("the accept timed out")
     }
 
     async fn ca_listener(
@@ -1888,6 +1925,13 @@ mod tests {
             ("not a certificate", garbage_der),
             ("no end marker", "-----BEGIN CERTIFICATE-----\nAAAA\n".to_owned()),
             ("an unknown section", format!("{good}{}", pki::pem("FOO", b"bar"))),
+            ("an indented key", format!("{good} {key}")),
+            ("an indented certificate", format!("{good} {good}")),
+            ("a BOM before the certificate", format!("\u{feff}{good}")),
+            (
+                "a certificate glued to the previous END",
+                format!("{}{good}", good.trim_end()),
+            ),
         ];
         for (name, pem) in cases {
             let err = ClientCa::from_pem(pem.as_bytes())
@@ -1899,6 +1943,17 @@ mod tests {
             assert!(!text.contains("AAAA"), "{name}: the error echoes entry bytes: {text}");
         }
         assert_eq!(ClientCa::from_pem(good.as_bytes())?.root_count(), 1);
+        let two = format!("{good}{}", pki::cert_pem(&pki::root("second")?.der));
+        for (name, text) in [
+            ("CRLF", two.replace('\n', "\r\n")),
+            ("CR only", two.replace('\n', "\r")),
+        ] {
+            assert_eq!(
+                ClientCa::from_pem(text.as_bytes())?.root_count(),
+                2,
+                "{name} line endings"
+            );
+        }
         Ok(())
     }
 

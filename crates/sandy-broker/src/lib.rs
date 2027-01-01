@@ -180,12 +180,38 @@ const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// `sandyd` would refuse (#888), a hash that is not 64 lowercase hex, and, by mode (decision 10), a certificate pin
 /// where only bearer tokens work or a bearer token where only certificates do. Returns the parsed pins, empty in
 /// bearer mode.
-fn validate_clients(clients: &[Client], tls: bool) -> Result<auth::Pins, BrokerError> {
+fn validate_clients(clients: &[Client], tls: bool, client_ca: bool) -> Result<auth::Pins, BrokerError> {
     let bad = |m: String| Err(BrokerError::InvalidClients(m));
     let mut ids = std::collections::HashSet::new();
     let mut hashes = std::collections::HashSet::new();
     let mut prefixes = std::collections::HashSet::new();
     for c in clients {
+        // Decision 11: an operator record is authenticated by its URI alone, and its id is that URI, so a duplicate
+        // URI is a duplicate id (refused below) and the id check covers the URI's length and characters.
+        if let Some(uri) = &c.uri {
+            if !tls || !client_ca {
+                return bad(format!(
+                    "client {uri:?}: uri needs mutual TLS with a client CA (--tls-identity-dir and --client-ca)"
+                ));
+            }
+            if !c.certs.is_empty() {
+                return bad(format!(
+                    "client {uri:?}: a client is authenticated by certs or by uri, not both"
+                ));
+            }
+            if uri.len() <= auth::OPERATOR_PREFIX.len() || !uri.starts_with(auth::OPERATOR_PREFIX) {
+                return bad(format!(
+                    "client {uri:?}: uri must start with {} and name an operator",
+                    auth::OPERATOR_PREFIX
+                ));
+            }
+            if c.id != *uri {
+                return bad(format!(
+                    "client {uri:?}: an operator's id is its uri; remove id {:?}",
+                    c.id
+                ));
+            }
+        }
         // The one check `sandyd` applies to a Submit's client id (#888), so a client whose id `sandyd` would refuse
         // never starts, instead of failing every submit later.
         if let Some(why) = sandy_control_proto::client_id_problem(&c.id) {
@@ -203,9 +229,9 @@ fn validate_clients(clients: &[Client], tls: bool) -> Result<auth::Pins, BrokerE
                     c.id
                 ));
             }
-            if c.certs.is_empty() {
+            if c.certs.is_empty() && c.uri.is_none() {
                 return bad(format!(
-                    "client {:?}: mTLS mode needs at least one certificate pin in certs",
+                    "client {:?}: mTLS mode needs at least one certificate pin in certs, or an operator uri",
                     c.id
                 ));
             }
@@ -365,10 +391,20 @@ pub async fn serve_with_tuning(config: BrokerConfig, tuning: Tuning) -> Result<R
     if !config.bind.ip().is_loopback() && config.tls.is_none() {
         return Err(BrokerError::NonLoopback { addr: config.bind });
     }
-    let pins = validate_clients(&config.clients, config.tls.is_some())?;
+    let mut config = config;
+    // Decision 11: an operator record's id is its URI, so the id is derived from nothing else.
+    for client in &mut config.clients {
+        if let Some(uri) = &client.uri
+            && client.id.is_empty()
+        {
+            client.id = uri.clone();
+        }
+    }
+    let client_ca = config.tls.as_ref().and_then(|tls| tls.client_ca.clone());
+    let pins = validate_clients(&config.clients, config.tls.is_some(), client_ca.is_some())?;
+    let operators = Arc::new(auth::Operators::build(&config.clients));
     // Each root is resolved once, here: the canonical path is what the broker sends to sandyd as the root (#618), so a
     // client never controls it.
-    let mut config = config;
     for client in &mut config.clients {
         client.roots = paths::canonical_roots(&client.roots)
             .map_err(|e| BrokerError::InvalidClients(format!("client {:?}: {e}", client.id)))?;
@@ -379,24 +415,43 @@ pub async fn serve_with_tuning(config: BrokerConfig, tuning: Tuning) -> Result<R
     let (acceptor, addr, fingerprint) = if let Some(tls) = &config.tls {
         let now = auth::now_unix();
         let allowed = pins.live(now);
-        if allowed.is_empty() {
-            return Err(BrokerError::Tls(if now.is_none() {
-                "the system clock cannot be read, so no certificate pin can be checked: fix the clock".to_owned()
-            } else {
-                "no usable certificate pin: every pin is past its not_after".to_owned()
-            }));
+        if now.is_none() {
+            return Err(BrokerError::Tls(
+                "the system clock cannot be read, so no certificate can be checked: fix the clock".to_owned(),
+            ));
         }
+        // Operator records (decision 11) admit peers without a pin.
+        if allowed.is_empty() && operators.is_empty() {
+            return Err(BrokerError::Tls(
+                "no usable certificate pin: every pin is past its not_after".to_owned(),
+            ));
+        }
+        // Read before the identity directory is touched, so a bad CA file leaves nothing behind.
+        let ca = match &client_ca {
+            Some(path) => Some(
+                sandy_conn::ClientCa::from_pem_file(path)
+                    .map_err(|e| BrokerError::Tls(format!("client CA {}: {e}", path.display())))?,
+            ),
+            None => None,
+        };
         let tls_err =
             |e: &dyn std::fmt::Display| BrokerError::Tls(format!("identity in {}: {e}", tls.identity_dir.display()));
         prepare_identity_dir(&tls.identity_dir).map_err(|e| tls_err(&e))?;
         let identity = sandy_conn::TlsIdentity::load_or_generate(&tls.identity_dir).map_err(|e| tls_err(&e))?;
         let fingerprint = identity.fingerprint().to_hex();
-        let listener = sandy_conn::listen_tls(bind, identity, allowed, TLS_HANDSHAKE_TIMEOUT, None)
-            .await
-            .map_err(|e| match e {
-                sandy_conn::ConnError::Io(source) => bind_err(source),
-                other => BrokerError::Tls(other.to_string()),
-            })?;
+        let listener = match ca {
+            // Decision 11: a chain to the CA completes the handshake only if its leaf maps to an operator record.
+            Some(ca) => {
+                let admit = Arc::clone(&operators);
+                let ca = ca.admit_only(move |leaf| admit.leaf(leaf.as_ref()).is_some());
+                sandy_conn::listen_tls_with_ca(bind, identity, allowed, ca, TLS_HANDSHAKE_TIMEOUT, None).await
+            }
+            None => sandy_conn::listen_tls(bind, identity, allowed, TLS_HANDSHAKE_TIMEOUT, None).await,
+        }
+        .map_err(|e| match e {
+            sandy_conn::ConnError::Io(source) => bind_err(source),
+            other => BrokerError::Tls(other.to_string()),
+        })?;
         let addr = listener
             .local_addr()
             .map_err(|e| BrokerError::Tls(format!("the bound address: {e}")))?;
@@ -428,8 +483,8 @@ pub async fn serve_with_tuning(config: BrokerConfig, tuning: Tuning) -> Result<R
         rpc_deadline: config.rpc_deadline,
         clients: config.clients,
         pins,
-        operators: Arc::default(),
-        client_ca: false,
+        operators,
+        client_ca: client_ca.is_some(),
         env_create,
     });
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
@@ -473,10 +528,14 @@ pub async fn serve_with_tuning(config: BrokerConfig, tuning: Tuning) -> Result<R
                             sandy_conn::AcceptedStream::PendingTls(_, addr, ..) => Some(*addr),
                             sandy_conn::AcceptedStream::Ready(..) => None,
                         };
-                        match raw.handshake().await {
-                            Ok((conn, sandy_conn::PeerAddr::TcpTls(_, fingerprint))) => {
-                                serve_stream(TokioIo::new(conn), server::Peer::Cert(fingerprint), state, handlers)
-                                    .await;
+                        match raw.handshake_with_leaf().await {
+                            Ok((conn, sandy_conn::PeerAddr::TcpTls(_, fingerprint), leaf)) => {
+                                let peer = peer_of(&state, fingerprint, leaf.as_deref());
+                                if matches!(peer, server::Peer::Refused) {
+                                    // No URI or certificate bytes: the SAN is the peer's own text.
+                                    tracing::warn!(peer = ?peer_addr, "certificate refused: it maps to no client");
+                                }
+                                serve_stream(TokioIo::new(conn), peer, state, handlers).await;
                             }
                             Ok(_) => tracing::error!("a TLS listener produced a peer with no certificate; dropped"),
                             Err(e) => {
@@ -500,6 +559,23 @@ pub async fn serve_with_tuning(config: BrokerConfig, tuning: Tuning) -> Result<R
         task,
         outputs,
     })
+}
+
+/// How a verified TLS peer authenticates. A pinned fingerprint, expired or not, takes the pin path (decision 10); with
+/// a client CA, a pinned leaf that also carries an operator URI is refused, so a pin and a URI never pick two records
+/// (decision 11). Any other leaf chained to the CA and was admitted by its operator URI at the handshake; it is mapped
+/// again here, and refused if that fails.
+fn peer_of(state: &server::State, fingerprint: sandy_conn::Fingerprint, leaf: Option<&[u8]>) -> server::Peer {
+    if state.pins.contains(&fingerprint) {
+        if state.client_ca && leaf.is_none_or(auth::carries_operator_uri) {
+            return server::Peer::Refused;
+        }
+        return server::Peer::Cert(fingerprint);
+    }
+    match leaf.and_then(|der| state.operators.leaf(der)) {
+        Some((client, not_after)) => server::Peer::Operator { client, not_after },
+        None => server::Peer::Refused,
+    }
 }
 
 /// What the broker accepts connections on: plaintext TCP (loopback, bearer) or mutual TLS.

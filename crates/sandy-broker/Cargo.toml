@@ -43,6 +43,7 @@ tokio = { workspace = true, features = [
 ] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

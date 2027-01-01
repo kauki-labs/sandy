@@ -337,7 +337,7 @@ components:
     mutualTLS:
       type: mutualTLS
       description: >-
-        A broker started with --tls-identity-dir serves mutual TLS only, on any address. The client is the one whose pinned certificate fingerprint the connection presented; the Authorization header is not read. A handshake that fails (not pinned, a pin already expired when the broker started, plaintext on the TLS port) gets no HTTP response. Pins already expired at startup are excluded from the handshake list; a pin that expires later still completes the handshake, and each request is re-checked and answered 401 unauthenticated. A system clock that cannot be read refuses every pin. See docs/decisions/broker-api.md decision 10.
+        A broker started with --tls-identity-dir serves mutual TLS only, on any address. The client is the one whose pinned certificate fingerprint the connection presented; the Authorization header is not read. A handshake that fails (not pinned, a pin already expired when the broker started, plaintext on the TLS port) gets no HTTP response. Pins already expired at startup are excluded from the handshake list; a pin that expires later still completes the handshake, and each request is re-checked and answered 401 unauthenticated. A system clock that cannot be read refuses every pin. See docs/decisions/broker-api.md decision 10. With --client-ca, a certificate chaining to a configured root is also accepted when its one spiffe://kauki.xyz/operator/ URI SAN equals a client's uri exactly; the client id is that URI, and the certificate's notAfter ends its requests (401) and attach streams. See decision 11.
   parameters:
     JobId:
       name: job_id

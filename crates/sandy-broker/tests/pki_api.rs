@@ -18,10 +18,14 @@ fn pki_opts() -> Opts {
     }
 }
 
-/// A request that got no response (the handshake refused the certificate) or a `401`.
+/// A request that got no response (the handshake refused the certificate) or a `401`. A dial error counts as a
+/// refusal only because each caller also proves the same dial path works with a positive control.
 fn assert_refused(what: &str, got: Result<(u16, Value)>) {
     match got {
-        Err(_) => {}
+        Err(e) => assert!(
+            !format!("{e:#}").contains("not the broker"),
+            "{what}: the client refused the broker, not the reverse: {e:#}"
+        ),
         Ok((401, _)) => {}
         Ok((status, body)) => panic!("{what}: expected a refusal, got {status} {body}"),
     }
@@ -154,6 +158,10 @@ async fn certificates_that_do_not_map_exactly_to_a_record_are_refused() -> Resul
     for (name, leaf) in &cases {
         assert_refused(name, m.call_leaf(leaf, "GET", "/v1/jobs", None).await);
     }
+    // Positive control on the same fixture and client path: the refusals above are the broker's, not a broken dial.
+    let alice = pki::operator(ca, ALICE)?;
+    let (status, body) = m.call_leaf(&alice, "GET", "/v1/jobs", None).await?;
+    assert_eq!(status, 200, "the control leaf must be served: {body}");
     Ok(())
 }
 
@@ -238,7 +246,7 @@ async fn a_leaf_that_expires_ends_its_requests_and_its_stream() -> Result<()> {
     let f = fixture_with_opts(pki_opts()).await?;
     let m = f.mtls.as_ref().context("an mTLS fixture")?;
     let p = m.pki.as_ref().context("a PKI fixture")?;
-    let deadline = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
     let alice = pki::issue(&p.ca1, vec![pki::uri(ALICE)?], |params| {
         params.not_after = deadline.into()
     })?;
@@ -261,8 +269,21 @@ async fn a_leaf_that_expires_ends_its_requests_and_its_stream() -> Result<()> {
     let (status, _) = http_over(&mut requests, "GET", "/v1/jobs", None, None, false).await?;
     assert_eq!(status, 200, "valid before notAfter");
 
+    // Keep the request connection busy (the broker drops one idle past its header timeout) until a request on it is
+    // refused, while the stream runs to its end.
+    let poll = async {
+        let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let (status, _) = http_over(&mut requests, "GET", "/v1/jobs", None, None, false).await?;
+            if status != 200 || std::time::Instant::now() > give_up {
+                return anyhow::Ok((status, std::time::SystemTime::now()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    };
     let mut body = Vec::new();
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(20), stream.read_to_end(&mut body)).await;
+    let read = tokio::time::timeout(std::time::Duration::from_secs(30), stream.read_to_end(&mut body));
+    let (ended, polled) = tokio::join!(read, poll);
     let text = String::from_utf8_lossy(&body).into_owned();
     ended
         .with_context(|| format!("the stream outlived the leaf by more than the bound: {text}"))?
@@ -276,8 +297,9 @@ async fn a_leaf_that_expires_ends_its_requests_and_its_stream() -> Result<()> {
         text.contains("\"reason\":\"fault:credential expired\""),
         "the stream must end with the fixed fault text: {text}"
     );
-    let (status, _) = http_over(&mut requests, "GET", "/v1/jobs", None, None, false).await?;
+    let (status, refused_at) = polled?;
     assert_eq!(status, 401, "the same connection must stop working after notAfter");
+    assert!(refused_at > deadline, "a request was refused before notAfter");
     Ok(())
 }
 
