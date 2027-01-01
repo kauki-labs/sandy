@@ -282,13 +282,16 @@ async fn a_leaf_that_expires_ends_its_requests_and_its_stream() -> Result<()> {
         }
     };
     let mut body = Vec::new();
-    let read = tokio::time::timeout(std::time::Duration::from_secs(30), stream.read_to_end(&mut body));
-    let (ended, polled) = tokio::join!(read, poll);
+    let read = async {
+        let r = tokio::time::timeout(std::time::Duration::from_secs(30), stream.read_to_end(&mut body)).await;
+        (r, std::time::SystemTime::now())
+    };
+    let ((ended, ended_at), polled) = tokio::join!(read, poll);
     let text = String::from_utf8_lossy(&body).into_owned();
     ended
         .with_context(|| format!("the stream outlived the leaf by more than the bound: {text}"))?
         .with_context(|| format!("the stream ended on a read error: {text}"))?;
-    assert!(std::time::SystemTime::now() > deadline, "ended before notAfter: {text}");
+    assert!(ended_at > deadline, "ended before notAfter: {text}");
     assert!(
         text.contains("\"type\":\"output\""),
         "output before the deadline: {text}"
