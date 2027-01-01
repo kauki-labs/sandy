@@ -4,10 +4,18 @@
 //! the command, not here). Its key is held in memory only. Every error names a failure class, never certificate or key
 //! bytes, and the buffers that held them are wiped on drop.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    io::Read as _,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use sandy_conn::TlsIdentity;
-use time::OffsetDateTime;
+use serde::Deserialize;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::io::AsyncReadExt as _;
+use zeroize::{Zeroize, Zeroizing};
 
 /// How long an identity command may run.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -94,12 +102,139 @@ pub enum IdentityError {
     },
 }
 
+/// The command's JSON. Its strings are wiped on drop.
+#[derive(Deserialize)]
+struct Issued {
+    cert: String,
+    key: String,
+    not_after: String,
+}
+
+impl Drop for Issued {
+    fn drop(&mut self) {
+        self.cert.zeroize();
+        self.key.zeroize();
+        self.not_after.zeroize();
+    }
+}
+
 /// Load the identity from `source`. `now` is the clock the command's `not_after` is judged against.
 ///
 /// # Errors
 /// [`IdentityError`] for a command that fails, times out or writes too much or malformed output, an expired or
 /// unparseable `not_after`, a refused chain or key, or an unsafe identity file.
 pub async fn load(source: &IdentitySource, limits: Limits, now: OffsetDateTime) -> Result<TlsIdentity, IdentityError> {
-    let _ = (source, limits, now);
-    Err(IdentityError::Malformed)
+    match source {
+        IdentitySource::Command(line) => from_command(line, limits, now).await,
+        IdentitySource::Dir(dir) => from_dir(dir, limits.max_bytes),
+    }
+}
+
+async fn from_command(line: &str, limits: Limits, now: OffsetDateTime) -> Result<TlsIdentity, IdentityError> {
+    // No shell: the line is split into an argv and run directly, so a metacharacter is just a character.
+    let argv = shlex::split(line)
+        .filter(|argv| !argv.is_empty())
+        .ok_or(IdentityError::BadCommandLine)?;
+    let mut child = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        // The command's own prompts (a device-code URL, say) reach the user's terminal.
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| IdentityError::Spawn(e.kind()))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or(IdentityError::Spawn(std::io::ErrorKind::BrokenPipe))?;
+    let deadline = tokio::time::Instant::now() + limits.timeout;
+    // Capacity up front: a growing buffer would leave unwiped copies of the key behind.
+    let mut out = Zeroizing::new(Vec::with_capacity(limits.max_bytes + 1));
+    // One byte over the limit tells "exactly the limit" from "more".
+    let read = tokio::time::timeout_at(
+        deadline,
+        (&mut stdout).take(limits.max_bytes as u64 + 1).read_to_end(&mut out),
+    )
+    .await;
+    let outcome = match read {
+        Err(_) => Err(IdentityError::TimedOut(limits.timeout)),
+        Ok(Err(e)) => Err(IdentityError::Read(e.kind())),
+        Ok(Ok(_)) if out.len() > limits.max_bytes => Err(IdentityError::Oversize(limits.max_bytes)),
+        Ok(Ok(_)) => match tokio::time::timeout_at(deadline, child.wait()).await {
+            Err(_) => Err(IdentityError::TimedOut(limits.timeout)),
+            Ok(Err(e)) => Err(IdentityError::Read(e.kind())),
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => Err(IdentityError::Failed(
+                status
+                    .code()
+                    .map_or_else(|| "killed by a signal".to_owned(), |c| format!("exit status {c}")),
+            )),
+        },
+    };
+    if outcome.is_err() {
+        // A command still running (timeout, oversize) must not outlive the error.
+        let _ = child.kill().await;
+    }
+    outcome?;
+    parse_issued(&out, now)
+}
+
+fn parse_issued(out: &[u8], now: OffsetDateTime) -> Result<TlsIdentity, IdentityError> {
+    // serde_json's error text can quote the offending value: keep only the class.
+    let issued: Issued = serde_json::from_slice(out).map_err(|_| IdentityError::Malformed)?;
+    let not_after = OffsetDateTime::parse(&issued.not_after, &Rfc3339).map_err(|_| IdentityError::BadNotAfter)?;
+    if not_after <= now {
+        return Err(IdentityError::Expired);
+    }
+    TlsIdentity::from_pem(issued.cert.as_bytes(), issued.key.as_bytes())
+        .map_err(|e| IdentityError::Material(e.to_string()))
+}
+
+fn from_dir(dir: &Path, max_bytes: usize) -> Result<TlsIdentity, IdentityError> {
+    let cert = read_file(&dir.join("cert.pem"), max_bytes, false)?;
+    let key = read_file(&dir.join("key.pem"), max_bytes, true)?;
+    TlsIdentity::from_pem(&cert, &key).map_err(|e| IdentityError::Material(e.to_string()))
+}
+
+/// Read `path` without following a symlink. `private` also requires a regular file owned by this user that no group
+/// or other can access, like the broker's own key file check.
+fn read_file(path: &Path, max_bytes: usize, private: bool) -> Result<Zeroizing<Vec<u8>>, IdentityError> {
+    use rustix::fs::{Mode, OFlags};
+    let fail = |problem: &'static str| IdentityError::File {
+        path: path.to_owned(),
+        problem,
+    };
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|e| match e {
+        rustix::io::Errno::LOOP => fail("is a symlink; refusing to follow it"),
+        rustix::io::Errno::NOENT => fail("does not exist"),
+        _ => fail("cannot be opened"),
+    })?;
+    let mut file = std::fs::File::from(fd);
+    let meta = file.metadata().map_err(|_| fail("cannot be inspected"))?;
+    if !meta.is_file() {
+        return Err(fail("is not a regular file"));
+    }
+    if private {
+        if meta.uid() != rustix::process::getuid().as_raw() {
+            return Err(fail("is owned by another user"));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(fail("is group or world accessible; it must be mode 0600 or tighter"));
+        }
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(max_bytes + 1));
+    (&mut file)
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| fail("cannot be read"))?;
+    if bytes.len() > max_bytes {
+        return Err(fail("is larger than an identity file can be"));
+    }
+    Ok(bytes)
 }

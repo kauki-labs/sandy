@@ -128,6 +128,24 @@ sandy daemon list
 `submit` without `--wait`, `attach`, and the manifest and isolation-class flags
 (see [`docs/decisions/sandyd.md`](docs/decisions/sandyd.md)).
 
+#### Remote mode (`--broker`)
+
+`sandy daemon submit` can reach a hosted broker's `/v1/*` API over mutual TLS
+instead of the local socket ([`docs/decisions/broker-api.md`](docs/decisions/broker-api.md), decisions 10 and 11).
+Only `daemon submit` without `--wait` is wired so far (`sandy run` waits, so it is not); every other command refuses the remote flags rather than
+fall back to the local socket. Without any remote flag or variable the local socket is used exactly as before, and
+remote flags together with `$SANDY_SOCK` are refused.
+
+| Flag                       | Env                        | Effect                                                                                                                                                                                                                    |
+| -------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--broker URL`             | `SANDY_BROKER_URL`         | the broker, `https://host[:port]`; userinfo, a path, a query and any other scheme are refused                                                                                                                             |
+| `--broker-fingerprint HEX` | `SANDY_BROKER_FINGERPRINT` | SHA-256 of the broker's certificate, 64 hex characters; required, a wrong pin fails the handshake                                                                                                                         |
+| `--identity-cmd CMD`       | none                       | run `CMD` (split like a shell, run without one) and read `{"cert": PEM chain, "key": PEM, "not_after": RFC 3339}` from stdout; the key stays in memory; an expired `not_after`, 30 s runtime or 64 KiB output is an error |
+| `--identity-dir DIR`       | `SANDY_IDENTITY_DIR`       | read `cert.pem` (chain, leaf first) and `key.pem` from `DIR`; a symlinked file, or a key that is not yours or is group or world accessible, is refused                                                                    |
+
+Give exactly one of `--identity-cmd` and `--identity-dir`. Errors name the failure class and never print certificate
+or key bytes.
+
 ### Running `sandyd` across multiple hosts
 
 `sandyd` can dispatch a job to a remote `sandy-host-executor` over a mesh

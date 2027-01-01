@@ -38,7 +38,16 @@ impl RemoteFlags {
     /// counts as unset.
     #[must_use]
     pub fn with_env(mut self, env: impl Fn(&str) -> Option<OsString>) -> Self {
-        let _ = env;
+        let get = |name: &str| env(name).filter(|v| !v.is_empty());
+        if self.broker.is_none() {
+            self.broker = get("SANDY_BROKER_URL").and_then(|v| v.into_string().ok());
+        }
+        if self.broker_fingerprint.is_none() {
+            self.broker_fingerprint = get("SANDY_BROKER_FINGERPRINT").and_then(|v| v.into_string().ok());
+        }
+        if self.identity_dir.is_none() {
+            self.identity_dir = get("SANDY_IDENTITY_DIR").map(PathBuf::from);
+        }
         self
     }
 
@@ -89,8 +98,35 @@ impl BrokerUrl {
     /// [`ConfigError::BadUrl`] for a non-`https` scheme, userinfo, a path other than `/`, a query or fragment, no
     /// host, or text that is not a URL.
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
-        let _ = raw;
-        Err(ConfigError::BadUrl("stub"))
+        let bad = ConfigError::BadUrl;
+        if raw.contains('#') {
+            return Err(bad("a fragment is not allowed"));
+        }
+        let uri: hyper::Uri = raw.parse().map_err(|_| bad("not a valid URL"))?;
+        if uri.scheme_str() != Some("https") {
+            return Err(bad("the scheme must be https"));
+        }
+        let authority = uri.authority().ok_or_else(|| bad("no host"))?;
+        if authority.as_str().contains('@') {
+            return Err(bad("userinfo is not allowed"));
+        }
+        if uri.query().is_some() || !matches!(uri.path(), "" | "/") {
+            return Err(bad("a path or query is not allowed"));
+        }
+        // `http::Uri` leaves a port that is not a number as "no port": a typo must not become 443.
+        let text = authority.as_str();
+        let port = match text.rfind(':').filter(|&i| !text[i..].contains(']')) {
+            None => 443,
+            Some(_) => authority.port_u16().ok_or_else(|| bad("the port is not a number"))?,
+        };
+        let host = authority.host().trim_start_matches('[').trim_end_matches(']');
+        if host.is_empty() {
+            return Err(bad("no host"));
+        }
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+        })
     }
 }
 
@@ -121,8 +157,25 @@ impl Transport {
     /// # Errors
     /// [`ConfigError`] as its variants say.
     pub fn resolve(flags: &RemoteFlags, local_sock: Option<&std::ffi::OsStr>) -> Result<Self, ConfigError> {
-        let _ = (flags, local_sock);
-        Ok(Self::Local)
+        if !flags.any() {
+            return Ok(Self::Local);
+        }
+        if local_sock.is_some_and(|s| !s.is_empty()) {
+            return Err(ConfigError::BothTransports);
+        }
+        let url = BrokerUrl::parse(flags.broker.as_deref().ok_or(ConfigError::NoBroker)?)?;
+        let fingerprint = Fingerprint::from_hex(flags.broker_fingerprint.as_deref().ok_or(ConfigError::NoFingerprint)?)
+            .map_err(|_| ConfigError::BadFingerprint)?;
+        let identity = match (&flags.identity_cmd, &flags.identity_dir) {
+            (Some(cmd), None) => IdentitySource::Command(cmd.clone()),
+            (None, Some(dir)) => IdentitySource::Dir(dir.clone()),
+            _ => return Err(ConfigError::IdentitySource),
+        };
+        Ok(Self::Remote(RemoteConfig {
+            url,
+            fingerprint,
+            identity,
+        }))
     }
 }
 

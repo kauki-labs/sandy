@@ -30,6 +30,8 @@ pub enum Mode {
     Normal,
     /// A `200` body far larger than the client reads.
     HugeBody,
+    /// Answers every request with a job id and an error code that carry terminal escape sequences.
+    Escapes,
 }
 
 pub struct TestBroker {
@@ -93,6 +95,8 @@ pub fn start(ca: &Ca, mode: Mode) -> anyhow::Result<TestBroker> {
                         body,
                     });
                     let (status, payload) = match (mode, method.as_str(), path.as_str()) {
+                        (Mode::Escapes, "POST", _) => ("202 Accepted", r#"{"job_id":"job\u001b[31mRED"}"#.to_owned()),
+                        (Mode::Escapes, ..) => ("403 Forbidden", r#"{"code":"bad\u001b[31mRED"}"#.to_owned()),
                         (Mode::HugeBody, ..) => ("200 OK", format!("\"{}\"", "a".repeat(4 * 1024 * 1024))),
                         (_, "POST", "/v1/jobs") => {
                             ("202 Accepted", r#"{"job_id":"job-1","state":"pending"}"#.to_owned())

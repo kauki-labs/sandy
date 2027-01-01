@@ -144,7 +144,7 @@ async fn a_command_that_fails_times_out_or_misbehaves_is_refused_by_class() -> R
         .err()
         .context("just now")?;
     assert!(matches!(err, IdentityError::Expired), "{err}");
-    for junk in ["tomorrow", "", "2001-01-01", "1700000000", &format!("{SENTINEL}")] {
+    for junk in ["tomorrow", "", "2001-01-01", "1700000000", SENTINEL] {
         let cmd = printing(p, "junk", &good(junk))?;
         let err = run(cmd, Limits::default())
             .await

@@ -147,6 +147,23 @@ async fn a_response_larger_than_the_cap_is_refused() -> Result<()> {
     Ok(())
 }
 
+/// A pinned but hostile or buggy broker cannot write escape sequences to the user's terminal through the job id or
+/// the error code.
+#[tokio::test]
+async fn a_job_id_or_error_code_with_escape_sequences_is_not_echoed() -> Result<()> {
+    let ca = Ca::root("apps-ca")?;
+    let broker = start(&ca, Mode::Escapes)?;
+    let (dir, _) = identity_dir(&ca)?;
+    let cfg = config(&broker, broker.fingerprint, IdentitySource::Dir(dir.path().to_owned()))?;
+    let client = RemoteClient::open(&cfg, Limits::default()).await?;
+    let err = client.submit_job(&submit_body()).await.err().context("a refusal")?;
+    assert!(matches!(err, RemoteError::Shape), "{err}");
+    let err = client.job_status("job-1").await.err().context("a refusal")?;
+    let shown = err.to_string();
+    assert!(!shown.contains('\u{1b}') && !shown.contains("RED"), "{shown:?}");
+    Ok(())
+}
+
 /// The broker API has no field for these, so they are refused rather than dropped.
 #[test]
 fn submit_fields_the_broker_has_no_field_for_are_refused() {
