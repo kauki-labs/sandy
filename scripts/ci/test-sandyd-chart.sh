@@ -72,6 +72,7 @@ reject "duplicate profile names" --set 'sandyd.profiles[0].name=dev,sandyd.profi
 reject "presets not a list" --set-string 'sandyd.egressPresets=x'
 reject "profiles not a list" --set-string 'sandyd.profiles=x'
 
+json() { printf 'broker.clientsJson=%s' "${1//,/\\,}"; }
 # Operator client CA and uri records (#1003, broker decision 11).
 OP='spiffe://kauki.xyz/operator/alice'
 CA_CM='broker.clientCa.configMap=operator-ca'
@@ -83,15 +84,15 @@ else ok "default render has no client CA"; fi
 
 out="$(render --set "$CA_CM" --set "$URI_CLIENT")"
 has "$out" '"--client-ca=/etc/sandy-broker-ca/ca.pem"' && ok "configMap CA passes --client-ca" || bad "configMap CA passes --client-ca"
-has "$out" 'name: operator-ca' && has "$out" 'mountPath: /etc/sandy-broker-ca' && ok "configMap CA mounted" || bad "configMap CA mounted"
+has "$out" 'name: "operator-ca"' && has "$out" 'mountPath: /etc/sandy-broker-ca' && ok "configMap CA mounted" || bad "configMap CA mounted"
 has "$out" '"uri":"spiffe://kauki.xyz/operator/alice"' && ! has "$out" '"certs"' && ok "uri record rendered, no certs" || bad "uri record rendered"
 out="$(render --set broker.clientCa.secret=operator-ca-secret --set broker.clientCa.key=bundle.pem --set "$URI_CLIENT")"
-has "$out" '"--client-ca=/etc/sandy-broker-ca/bundle.pem"' && has "$out" 'secretName: operator-ca-secret' && ok "secret CA with custom key" || bad "secret CA with custom key"
+has "$out" '"--client-ca=/etc/sandy-broker-ca/bundle.pem"' && has "$out" 'secretName: "operator-ca-secret"' && ok "secret CA with custom key" || bad "secret CA with custom key"
 # A CA beside a pinned-cert client is allowed (decision 11: the CA and the pins can be set together).
 out="$(render --set "$CA_CM")"
 has "$out" '--client-ca=' && ok "CA beside pinned clients" || bad "CA beside pinned clients"
 # A uri and a certs record side by side, as raw JSON.
-out="$(render --set "$CA_CM" --set-string 'broker.clientsJson=[{"uri":"spiffe://kauki.xyz/operator/alice","max_isolation_class":"untrusted"},{"id":"pin","certs":[{"sha256":"aa"}]}]')"
+out="$(render --set "$CA_CM" --set-string "$(json '[{"uri":"spiffe://kauki.xyz/operator/alice","max_isolation_class":"untrusted"},{"id":"pin","certs":[{"sha256":"aa"}]}]')")"
 has "$out" 'operator/alice' && ok "clientsJson uri beside certs client" || bad "clientsJson uri beside certs client"
 
 reject "uri and certs on one record" --set "$CA_CM" --set "$URI_CLIENT" \
@@ -104,7 +105,7 @@ reject "uri with a bearer token" --set "$CA_CM" --set "$URI_CLIENT" --set 'broke
 reject "client CA without TLS" --set "$CA_CM" --set broker.tls.enabled=false --set broker.listen=127.0.0.1:8443
 reject "client CA from a configMap and a secret" --set "$CA_CM" --set broker.clientCa.secret=s
 reject "client CA key that is a path" --set "$CA_CM" --set broker.clientCa.key=../x
-reject "uri in clientsJson with neither CA nor certs" --set-string 'broker.clientsJson=[{"uri":"spiffe://kauki.xyz/operator/alice"}]'
-reject "clientsJson client with uri and certs" --set "$CA_CM" --set-string 'broker.clientsJson=[{"uri":"spiffe://kauki.xyz/operator/alice","certs":[{"sha256":"aa"}]}]'
+reject "uri in clientsJson with neither CA nor certs" --set-string "$(json '[{"uri":"spiffe://kauki.xyz/operator/alice"}]')"
+reject "clientsJson client with uri and certs" --set "$CA_CM" --set-string "$(json '[{"uri":"spiffe://kauki.xyz/operator/alice","certs":[{"sha256":"aa"}]}]')"
 
 exit "$fail"

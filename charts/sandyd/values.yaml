@@ -53,7 +53,18 @@ broker:
   tls:
     enabled: true
     identityDir: "/var/lib/sandyd/broker-tls"
-  # List of allowed clients with pinned certificate fingerprints (INV-7)
+  # Optional CA for remote operator certificates (broker decision 11). Point at an existing ConfigMap or Secret
+  # (not both) holding a PEM bundle under `key`; the chart mounts it read-only and passes --client-ca. Needs
+  # broker.tls.enabled. Unset (default) renders nothing. Public certificates only, never a private key.
+  clientCa:
+    configMap: ""
+    secret: ""
+    key: "ca.pem"
+  # List of allowed clients. Each has certs (pinned fingerprints, INV-7) or, with clientCa, an operator `uri`
+  # (spiffe://kauki.xyz/operator/<name>, no id, no certs), never both. Operator example:
+  #   - uri: "spiffe://kauki.xyz/operator/alice"
+  #     max_isolation_class: "untrusted"
+  #     roots: []
   clients:
     - id: "example-client"
       certs:
