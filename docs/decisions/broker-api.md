@@ -424,8 +424,10 @@ certificates (decision 10) stay valid and keep their rules.
 
 - **The broker can trust a CA.** A configurable CA file (PEM) is the trust anchor for client certificates. It may hold
   two roots, so a CA rotation runs both until the old one's leaves have expired. With no CA file the broker behaves as
-  in decision 10. The CA file and the pins can be set together: a certificate is accepted by a pin (decision 10) or by
-  chain plus SAN (below), and a client record says which.
+  in decision 10. The CA file and the pins can be set together, but a client record is authenticated one way: by `certs`
+  pins (decision 10) or by an operator `uri` (below), never both. A presented certificate whose fingerprint is pinned
+  is the pin path; if its leaf also carries an operator URI, the request is refused, so a pin and a URI can never
+  select two records.
 - **The chain proves the issuer only.** The certificate must chain to a configured root, be within its validity window
   and be usable for TLS client auth. The chain alone grants nothing.
 - **Exactly one URI SAN with the operator prefix.** The leaf must carry exactly one URI SAN that starts with
@@ -446,19 +448,26 @@ certificates (decision 10) stay valid and keep their rules.
   secret-store code and never prints or logs key bytes. The broker's own certificate stays pinned by fingerprint for now.
 - **Startup validation, fail-closed.** A URI on a record must start with the operator prefix and appear on one record
   only. A CA file that is unreadable, empty or holds no certificate is refused. A record with a URI and no CA file is
-  refused, so an operator is never left believing a chain is checked.
+  refused, so an operator is never left believing a chain is checked. The decision 10 rule "every client needs at
+  least one pin" becomes: every client needs at least one pin or one URI, and not both. Decision 10's other startup
+  rules (no bearer token in mTLS mode, exact 64-hex fingerprints, a fingerprint on one client only) are unchanged.
+- **Issuer constraint.** The mapping trusts the PKI not to sign an `operator/` URI for anyone but that operator. Only
+  the operator identity flow may issue it, bound to the authenticated operator. Runner and every other role are issued
+  their own URI prefix only, never an `operator/` one. The broker cannot check this: it is a requirement on the issuer.
 
 **Adversarial review.**
 
-| Attack                                                  | Why it fails                                                                                                                                                               |
-| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A runner certificate from the same CA submits jobs      | Its URI SAN is a runner URI, not under the operator prefix: no operator SAN, refused. A valid chain alone grants nothing.                                                  |
-| A certificate from a foreign CA with an operator URI    | It does not chain to a configured root: the handshake fails.                                                                                                               |
-| An expired operator certificate                         | The handshake fails, or (window opened before expiry) each request and each admitted stream re-checks `notAfter` and ends `unauthenticated` or `fault:credential expired`. |
-| A SAN that contains or extends an operator URI          | The URI must start with the prefix and then equal a record's URI as a whole. `.../operator/alice-evil` and `x.../operator/alice` do not equal `.../operator/alice`.        |
-| A certificate with no URI SAN (subject only or DNS SAN) | No operator SAN: refused. The subject is never read.                                                                                                                       |
-| Two operator URI SANs on one certificate                | Exactly one is required: refused, so no ambiguity picks a record.                                                                                                          |
-| A stolen operator key                                   | Bounded by the short TTL; removing the record and restarting ends it at once. Nothing binds a key to an address (decision 10 residual).                                    |
+| Attack                                                       | Why it fails                                                                                                                                                               |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A runner certificate from the same CA submits jobs           | Its URI SAN is a runner URI, not under the operator prefix: no operator SAN, refused. A valid chain alone grants nothing.                                                  |
+| A certificate from a foreign CA with an operator URI         | It does not chain to a configured root: the handshake fails.                                                                                                               |
+| An expired operator certificate                              | The handshake fails, or (window opened before expiry) each request and each admitted stream re-checks `notAfter` and ends `unauthenticated` or `fault:credential expired`. |
+| A SAN that contains or extends an operator URI               | The URI must start with the prefix and then equal a record's URI as a whole. `.../operator/alice-evil` and `x.../operator/alice` do not equal `.../operator/alice`.        |
+| A certificate with no URI SAN (subject only or DNS SAN)      | No operator SAN: refused. The subject is never read.                                                                                                                       |
+| Two operator URI SANs on one certificate                     | Exactly one is required: refused, so no ambiguity picks a record.                                                                                                          |
+| A runner role is issued a certificate with an operator URI   | Not stopped by the broker: the issuer constraint above is the control. Only the operator identity flow signs `operator/` URIs; audit issuance for that prefix.             |
+| A pinned certificate whose leaf carries another record's URI | Refused: a pinned fingerprint with an operator URI is never accepted, so pin and URI cannot pick different records.                                                        |
+| A stolen operator key                                        | Bounded by the short TTL; removing the record and restarting ends it at once. Nothing binds a key to an address (decision 10 residual).                                    |
 
 **Set aside.** Matching by prefix or glob (a second name rule to get wrong). CRL, OCSP and hot reload (the short TTL is
 the smaller step). Moving OIDC or secret-store code into sandy (it lives in the identity command in infra). Replacing
