@@ -359,10 +359,10 @@ async fn pump(state: Arc<State>, id: String, conn: UnixStream, tx: mpsc::Sender<
 fn still_authenticated(state: &State, peer: Peer) -> bool {
     match peer {
         Peer::Bearer => true,
-        Peer::Cert(fingerprint) => state
-            .pins
-            .client(&state.clients, &fingerprint, crate::auth::now_unix())
-            .is_some(),
+        // A pin's not_after, or an operator leaf's notAfter (decision 11): the header plays no part over mTLS.
+        Peer::Cert(_) | Peer::Operator { .. } | Peer::Refused => {
+            crate::auth::resolve(&state.clients, &state.pins, peer, None, crate::auth::now_unix()).is_some()
+        }
     }
 }
 
@@ -521,6 +521,8 @@ mod tests {
             rpc_deadline: Duration::from_secs(30),
             clients: Vec::new(),
             pins: crate::auth::Pins::default(),
+            operators: Arc::default(),
+            client_ca: false,
             owners: crate::owners::Owners::open(&dir.join("state"))?,
             tickets: Tickets::new(Duration::from_secs(30)),
             outputs: Arc::new(crate::output::Outputs::new(
@@ -543,6 +545,8 @@ mod tests {
             rpc_deadline: Duration::from_secs(30),
             clients: Vec::new(),
             pins: crate::auth::Pins::default(),
+            operators: Arc::default(),
+            client_ca: false,
             owners: crate::owners::Owners::open(&dir.join("state"))?,
             tickets: Tickets::new(Duration::from_secs(30)),
             outputs: Arc::new(crate::output::Outputs::new(

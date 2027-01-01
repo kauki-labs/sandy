@@ -43,8 +43,14 @@ pub struct CertPin {
 /// One API client, as read from the clients file.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct Client {
-    /// Stable client id, the owner key of its jobs.
+    /// Stable client id, the owner key of its jobs. For an operator record (`uri`) it is the URI: leave it out, or
+    /// give the URI itself (decision 11).
+    #[serde(default)]
     pub id: String,
+    /// The operator SPIFFE URI that authenticates this client in mTLS mode with a client CA (decision 11): a
+    /// certificate chaining to the CA whose one operator URI SAN equals this, byte for byte. Refused beside `certs`.
+    #[serde(default)]
+    pub uri: Option<String>,
     /// Lowercase hex SHA-256 of the client's bearer token. Required in bearer mode, refused in mTLS mode.
     #[serde(default)]
     pub token_sha256: String,
@@ -98,6 +104,9 @@ pub struct BrokerConfig {
 pub struct TlsConfig {
     /// The directory holding the broker's persisted TLS identity, created on first use. A caller pins its fingerprint.
     pub identity_dir: PathBuf,
+    /// A PEM file of one or more roots that client certificates may chain to (decision 11). `None`: pinned
+    /// certificates only, as in decision 10.
+    pub client_ca: Option<PathBuf>,
 }
 
 /// A running broker. Dropping it stops the listener and the output collectors.
@@ -419,6 +428,8 @@ pub async fn serve_with_tuning(config: BrokerConfig, tuning: Tuning) -> Result<R
         rpc_deadline: config.rpc_deadline,
         clients: config.clients,
         pins,
+        operators: Arc::default(),
+        client_ca: false,
         env_create,
     });
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));

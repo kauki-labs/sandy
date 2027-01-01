@@ -36,12 +36,27 @@ pub(crate) enum Peer {
     /// Mutual TLS: the client is the one the verified certificate's fingerprint is pinned to. The `Authorization`
     /// header is never read.
     Cert(sandy_conn::Fingerprint),
+    /// Mutual TLS with a certificate from the client CA (decision 11): the client whose `uri` equals the leaf's one
+    /// operator URI SAN, found once at the handshake, while `not_after` (the leaf's, unix seconds) has not passed.
+    Operator {
+        /// The index of the client in the clients list.
+        client: usize,
+        /// The leaf's `notAfter`.
+        not_after: u64,
+    },
+    /// Mutual TLS with a certificate that maps to no client (a pinned leaf that carries an operator URI, decision 11):
+    /// every request is `unauthenticated`.
+    Refused,
 }
 
 pub(crate) struct State {
     pub(crate) control_socket: PathBuf,
     /// Every client's pinned certificates. Empty in bearer mode.
     pub(crate) pins: crate::auth::Pins,
+    /// Operator records by URI (decision 11). Empty without a client CA.
+    pub(crate) operators: Arc<crate::auth::Operators>,
+    /// Whether a client CA is configured (decision 11).
+    pub(crate) client_ca: bool,
     pub(crate) rpc_deadline: std::time::Duration,
     pub(crate) clients: Vec<Client>,
     pub(crate) owners: Owners,

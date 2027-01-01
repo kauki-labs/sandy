@@ -341,6 +341,7 @@ fn token_hash(token: &str) -> String {
 fn client(id: &str, token: Option<&str>, certs: Vec<CertPin>) -> Client {
     Client {
         id: id.to_owned(),
+        uri: None,
         token_sha256: token.map(token_hash).unwrap_or_default(),
         certs,
         max_isolation_class: IsolationClass::Trusted,
@@ -360,6 +361,7 @@ fn config(dir: &std::path::Path, bind: &str, clients: Vec<Client>, tls: bool) ->
         clients,
         tls: tls.then(|| TlsConfig {
             identity_dir: dir.join("tls"),
+            client_ca: None,
         }),
     })
 }

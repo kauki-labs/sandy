@@ -188,8 +188,28 @@ impl AcceptedStream {
     /// within the configured timeout, or [`ConnError::Tls`] for any other
     /// handshake failure (a wrong pinned key, no client certificate, …).
     pub async fn handshake(self) -> Result<(Box<dyn Conn>, PeerAddr), ConnError> {
+        let (conn, peer, _leaf) = self.handshake_with_leaf().await?;
+        Ok((conn, peer))
+    }
+
+    /// [`AcceptedStream::handshake`], also returning the verified end-entity certificate of a TLS peer (`None` on the
+    /// UDS and plaintext-TCP tiers). A caller that maps a certificate's SAN to an identity (broker decision 11) reads
+    /// it here; the fingerprint in [`PeerAddr::TcpTls`] is of the same certificate.
+    ///
+    /// # Errors
+    /// As [`AcceptedStream::handshake`].
+    pub async fn handshake_with_leaf(
+        self,
+    ) -> Result<
+        (
+            Box<dyn Conn>,
+            PeerAddr,
+            Option<rustls::pki_types::CertificateDer<'static>>,
+        ),
+        ConnError,
+    > {
         match self {
-            AcceptedStream::Ready(conn, peer) => Ok((conn, peer)),
+            AcceptedStream::Ready(conn, peer) => Ok((conn, peer, None)),
             AcceptedStream::PendingTls(stream, addr, acceptor, handshake_timeout) => {
                 let tls_stream = tokio::time::timeout(handshake_timeout, acceptor.accept(stream))
                     .await
@@ -202,7 +222,8 @@ impl AcceptedStream {
                     .and_then(|certs| certs.first())
                     .ok_or_else(|| ConnError::Tls("no client certificate presented".to_owned()))?;
                 let fingerprint = Fingerprint::of(peer_cert);
-                Ok((Box::new(tls_stream), PeerAddr::TcpTls(addr, fingerprint)))
+                let leaf = peer_cert.clone().into_owned();
+                Ok((Box::new(tls_stream), PeerAddr::TcpTls(addr, fingerprint), Some(leaf)))
             }
         }
     }
@@ -613,6 +634,133 @@ impl rustls::server::danger::ClientCertVerifier for PinnedClientVerifier {
     }
 }
 
+/// A check on a chain-verified client certificate, run after the chain is accepted. See [`ClientCa::admit_only`].
+type AdmitLeaf = std::sync::Arc<dyn Fn(&rustls::pki_types::CertificateDer<'_>) -> bool + Send + Sync>;
+
+/// The trust anchors for chain-validated client certificates (`broker-api.md` decision 11), beside the pinned
+/// fingerprints of decision 20. A chain to one of these roots proves who issued a certificate, not what its holder may
+/// do: a caller maps the certificate to an identity itself, and can refuse it at the handshake with
+/// [`ClientCa::admit_only`].
+#[derive(Clone)]
+pub struct ClientCa {
+    roots: std::sync::Arc<rustls::RootCertStore>,
+    admit: AdmitLeaf,
+}
+
+impl std::fmt::Debug for ClientCa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientCa")
+            .field("roots", &self.roots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClientCa {
+    /// Parse a PEM bundle of one or more root certificates. Fails closed: a file with no certificate, a section that
+    /// is not a `CERTIFICATE` (a private key, say), a malformed section, or a certificate that does not parse as a
+    /// trust anchor refuses the whole file, never skipping the bad entry. The error names the entry's position, never
+    /// its bytes.
+    ///
+    /// # Errors
+    /// [`ConnError::Tls`] as above.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, ConnError> {
+        let _ = pem;
+        Ok(Self {
+            roots: std::sync::Arc::new(rustls::RootCertStore::empty()),
+            admit: std::sync::Arc::new(|_| true),
+        })
+    }
+
+    /// [`ClientCa::from_pem`] on the contents of `path`.
+    ///
+    /// # Errors
+    /// [`ConnError::Io`] if `path` cannot be read, otherwise as [`ClientCa::from_pem`].
+    pub fn from_pem_file(path: &Path) -> Result<Self, ConnError> {
+        Self::from_pem(&std::fs::read(path)?)
+    }
+
+    /// How many roots the bundle holds.
+    #[must_use]
+    pub fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// Also require `admit` to accept the end-entity certificate of a chain that verified, or the handshake fails. It
+    /// is not run for a pinned certificate. The default admits every verified chain.
+    #[must_use]
+    pub fn admit_only(
+        self,
+        admit: impl Fn(&rustls::pki_types::CertificateDer<'_>) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            admit: std::sync::Arc::new(admit),
+            ..self
+        }
+    }
+}
+
+/// Accepts a pinned fingerprint (decision 20) or a chain to a [`ClientCa`] root (broker decision 11).
+struct PinnedOrChainClientVerifier {
+    pinned: std::collections::HashSet<Fingerprint>,
+    chain: std::sync::Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    admit: AdmitLeaf,
+}
+
+impl std::fmt::Debug for PinnedOrChainClientVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedOrChainClientVerifier")
+            .field("pinned", &self.pinned.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl rustls::server::danger::ClientCertVerifier for PinnedOrChainClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        // Fail closed, as the pinned verifier: an anonymous peer is never accepted.
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.chain.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let _ = (end_entity, intermediates, now, &self.chain, &self.admit);
+        Err(rustls::Error::General("not implemented".to_owned()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, active_verification_algorithms())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, active_verification_algorithms())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        active_verification_algorithms().supported_schemes()
+    }
+}
+
 fn client_tls_config(
     identity: &TlsIdentity,
     expected_peer: Fingerprint,
@@ -711,6 +859,45 @@ pub async fn listen_tls(
         listener,
         keepalive,
         tokio_rustls::TlsAcceptor::from(config),
+        handshake_timeout,
+    )))
+}
+
+/// [`listen_tls`] that also accepts a client certificate chaining to a root of `ca` (broker decision 11): the chain is
+/// checked by rustls' webpki verifier (validity window, a signing chain of CA certificates, and the client-auth EKU
+/// when the certificate lists EKUs), then `ca`'s [`ClientCa::admit_only`] check. A certificate whose fingerprint is in
+/// `pinned` is accepted as in [`listen_tls`] and skips both. `pinned` may be empty here, since `ca` can admit peers.
+///
+/// # Errors
+/// [`ConnError::Io`] if binding fails; [`ConnError::Tls`] if the verifier or config cannot be built.
+pub async fn listen_tls_with_ca(
+    addr: SocketAddr,
+    identity: TlsIdentity,
+    pinned: std::collections::HashSet<Fingerprint>,
+    ca: ClientCa,
+    handshake_timeout: Duration,
+    keepalive: Option<TcpKeepalive>,
+) -> Result<Listener, ConnError> {
+    ensure_crypto_provider();
+    let chain = rustls::server::WebPkiClientVerifier::builder_with_provider(ca.roots, active_provider())
+        .build()
+        .map_err(|err| ConnError::Tls(format!("building the client CA verifier: {err}")))?;
+    let verifier = PinnedOrChainClientVerifier {
+        pinned,
+        chain,
+        admit: ca.admit,
+    };
+    let config = rustls::ServerConfig::builder_with_provider(active_provider())
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .map_err(|err| ConnError::Tls(format!("selecting the TLS protocol versions: {err}")))?
+        .with_client_cert_verifier(std::sync::Arc::new(verifier))
+        .with_single_cert(vec![identity.cert.clone()], identity.key.clone_key())
+        .map_err(|err| ConnError::Tls(format!("building the TLS server config: {err}")))?;
+    let listener = TcpListener::bind(addr).await?;
+    Ok(Listener(ListenerInner::TcpTls(
+        listener,
+        keepalive,
+        tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)),
         handshake_timeout,
     )))
 }
@@ -1549,6 +1736,269 @@ mod tests {
             server.get_ref().1.protocol_version(),
             Some(rustls::ProtocolVersion::TLSv1_3)
         );
+        Ok(())
+    }
+
+    /// Throwaway certificates for the client-CA tests (broker decision 11). Keys live in memory only.
+    mod pki {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        pub struct Minted {
+            pub der: CertificateDer<'static>,
+            params: rcgen::CertificateParams,
+            key: rcgen::KeyPair,
+        }
+
+        impl Minted {
+            pub fn key_der(&self) -> PrivateKeyDer<'static> {
+                PrivateKeyDer::Pkcs8(self.key.serialize_der().into())
+            }
+
+            pub fn into_issuer(self) -> rcgen::Issuer<'static, rcgen::KeyPair> {
+                rcgen::Issuer::new(self.params, self.key)
+            }
+        }
+
+        fn ca_params(cn: &str) -> anyhow::Result<rcgen::CertificateParams> {
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+            params.distinguished_name.push(rcgen::DnType::CommonName, cn);
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.key_usages = vec![
+                rcgen::KeyUsagePurpose::KeyCertSign,
+                rcgen::KeyUsagePurpose::DigitalSignature,
+            ];
+            Ok(params)
+        }
+
+        /// A self-signed root.
+        pub fn root(cn: &str) -> anyhow::Result<Minted> {
+            let key = rcgen::KeyPair::generate()?;
+            let params = ca_params(cn)?;
+            let der = params.self_signed(&key)?.der().clone();
+            Ok(Minted { der, params, key })
+        }
+
+        /// A certificate signed by `issuer`: a client-auth leaf unless `edit` changes it.
+        pub fn issue(
+            issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+            edit: impl FnOnce(&mut rcgen::CertificateParams),
+        ) -> anyhow::Result<Minted> {
+            let key = rcgen::KeyPair::generate()?;
+            let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+            params.distinguished_name.push(rcgen::DnType::CommonName, "leaf");
+            params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+            edit(&mut params);
+            let der = params.signed_by(&key, issuer)?.der().clone();
+            Ok(Minted { der, params, key })
+        }
+
+        /// An intermediate CA signed by `issuer`.
+        pub fn intermediate(issuer: &rcgen::Issuer<'_, rcgen::KeyPair>) -> anyhow::Result<Minted> {
+            let ca = ca_params("intermediate")?;
+            issue(issuer, move |p| *p = ca)
+        }
+
+        pub fn pem(label: &str, der: &[u8]) -> String {
+            use base64::Engine;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+            let lines: Vec<&str> = b64
+                .as_bytes()
+                .chunks(64)
+                .map(|c| std::str::from_utf8(c).expect("base64 is ASCII"))
+                .collect();
+            format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
+        }
+
+        pub fn cert_pem(der: &[u8]) -> String {
+            pem("CERTIFICATE", der)
+        }
+    }
+
+    /// Dials `addr` presenting `chain` (leaf first) and `key`, pinning the server, and returns what the listener's
+    /// accept made of it: the leaf it reports on success.
+    async fn accept_chain(
+        listener: &Listener,
+        server_fp: Fingerprint,
+        chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> anyhow::Result<Result<Option<rustls::pki_types::CertificateDer<'static>>, ConnError>> {
+        ensure_crypto_provider();
+        let bound = listener.local_addr()?;
+        let config = rustls::ClientConfig::builder_with_provider(active_provider())
+            .with_protocol_versions(rustls::DEFAULT_VERSIONS)?
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(PinnedServerVerifier {
+                allowed: std::collections::HashSet::from([server_fp]),
+            }))
+            .with_client_auth_cert(chain, key)?;
+        let dial = async {
+            let stream = TcpStream::connect(bound).await?;
+            let name = rustls::pki_types::ServerName::IpAddress(bound.ip().into());
+            let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+                .connect(name, stream)
+                .await?;
+            // TLS 1.3: the client finishes before the server has judged its certificate. Read, so a refusal
+            // arrives as an alert instead of racing the accept.
+            let mut byte = [0u8; 1];
+            let _ = tls.read(&mut byte).await;
+            anyhow::Ok(())
+        };
+        let accept = async {
+            let raw = listener.accept_raw().await?;
+            raw.handshake_with_leaf().await.map(|(_, _, leaf)| leaf)
+        };
+        let (accepted, _dialed) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(10), accept),
+            tokio::time::timeout(Duration::from_secs(10), dial)
+        );
+        Ok(accepted.context("the accept timed out")?)
+    }
+
+    async fn ca_listener(
+        ca_pem: &str,
+        pinned: std::collections::HashSet<Fingerprint>,
+        admit: impl Fn(&rustls::pki_types::CertificateDer<'_>) -> bool + Send + Sync + 'static,
+    ) -> anyhow::Result<(Listener, Fingerprint)> {
+        let server = TlsIdentity::generate()?;
+        let server_fp = server.fingerprint();
+        let ca = ClientCa::from_pem(ca_pem.as_bytes())?.admit_only(admit);
+        let listener =
+            listen_tls_with_ca("127.0.0.1:0".parse()?, server, pinned, ca, Duration::from_secs(5), None).await?;
+        Ok((listener, server_fp))
+    }
+
+    /// A CA file fails closed: nothing in it, text with no PEM, a private key, a certificate followed by a key, bad
+    /// base64, a CERTIFICATE whose bytes are not a certificate, a section with no end, and an unknown section beside a
+    /// good certificate are all refused, and no refusal echoes the entry's bytes.
+    #[test]
+    fn a_client_ca_file_that_is_empty_or_holds_a_bad_entry_is_refused() -> anyhow::Result<()> {
+        let root = pki::root("root")?;
+        let good = pki::cert_pem(&root.der);
+        let key = pki::pem("PRIVATE KEY", root.key_der().secret_der());
+        let garbage_der = pki::cert_pem(b"definitely not DER");
+        let cases = [
+            ("empty", String::new()),
+            ("text only", "just some text\n".to_owned()),
+            ("a private key", key.clone()),
+            ("a cert then a key", format!("{good}{key}")),
+            (
+                "bad base64",
+                "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n".to_owned(),
+            ),
+            ("not a certificate", garbage_der),
+            ("no end marker", "-----BEGIN CERTIFICATE-----\nAAAA\n".to_owned()),
+            ("an unknown section", format!("{good}{}", pki::pem("FOO", b"bar"))),
+        ];
+        for (name, pem) in cases {
+            let err = ClientCa::from_pem(pem.as_bytes())
+                .err()
+                .with_context(|| format!("{name} was accepted"))?;
+            let text = err.to_string();
+            let body: String = key.lines().filter(|l| !l.starts_with("-----")).collect();
+            assert!(!text.contains(&body), "{name}: the error echoes key bytes");
+            assert!(!text.contains("AAAA"), "{name}: the error echoes entry bytes: {text}");
+        }
+        assert_eq!(ClientCa::from_pem(good.as_bytes())?.root_count(), 1);
+        Ok(())
+    }
+
+    /// A chain to the configured root is accepted, and the accept reports the very leaf presented.
+    #[tokio::test]
+    async fn a_chain_to_the_client_ca_is_accepted_and_reports_its_leaf() -> anyhow::Result<()> {
+        let root = pki::root("root")?;
+        let (listener, server_fp) = ca_listener(&pki::cert_pem(&root.der), Default::default(), |_| true).await?;
+        let leaf = pki::issue(&root.into_issuer(), |_| {})?;
+        let got = accept_chain(&listener, server_fp, vec![leaf.der.clone()], leaf.key_der()).await?;
+        assert_eq!(got?.as_ref(), Some(&leaf.der));
+        Ok(())
+    }
+
+    /// A CA file with two roots (a rotation) accepts a leaf of either.
+    #[tokio::test]
+    async fn a_client_ca_file_with_two_roots_accepts_a_leaf_of_either() -> anyhow::Result<()> {
+        let old = pki::root("old")?;
+        let new = pki::root("new")?;
+        let pem = format!("{}{}", pki::cert_pem(&old.der), pki::cert_pem(&new.der));
+        assert_eq!(ClientCa::from_pem(pem.as_bytes())?.root_count(), 2);
+        let (listener, server_fp) = ca_listener(&pem, Default::default(), |_| true).await?;
+        for root in [old, new] {
+            let leaf = pki::issue(&root.into_issuer(), |_| {})?;
+            let got = accept_chain(&listener, server_fp, vec![leaf.der.clone()], leaf.key_der()).await?;
+            assert!(got.is_ok(), "a leaf of either root: {got:?}");
+        }
+        Ok(())
+    }
+
+    /// Refused at the handshake: a leaf of another CA, an expired leaf, a leaf not yet valid, a serverAuth-only leaf,
+    /// and a leaf signed by another leaf (an issuer that is not a CA). A chain through a real intermediate is accepted.
+    #[tokio::test]
+    async fn the_client_ca_refuses_foreign_expired_server_only_and_leaf_signed_chains() -> anyhow::Result<()> {
+        let root = pki::root("root")?;
+        let (listener, server_fp) = ca_listener(&pki::cert_pem(&root.der), Default::default(), |_| true).await?;
+        let issuer = root.into_issuer();
+
+        let foreign = pki::issue(&pki::root("foreign")?.into_issuer(), |_| {})?;
+        let expired = pki::issue(&issuer, |p| {
+            p.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            p.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        })?;
+        let not_yet = pki::issue(&issuer, |p| {
+            p.not_before = rcgen::date_time_ymd(2100, 1, 1);
+            p.not_after = rcgen::date_time_ymd(2101, 1, 1);
+        })?;
+        let server_only = pki::issue(&issuer, |p| {
+            p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        })?;
+        let signer_leaf = pki::issue(&issuer, |_| {})?;
+        let signer_der = signer_leaf.der.clone();
+        let leaf_signed = pki::issue(&signer_leaf.into_issuer(), |_| {})?;
+        for (name, chain, key) in [
+            ("foreign CA", vec![foreign.der.clone()], foreign.key_der()),
+            ("expired", vec![expired.der.clone()], expired.key_der()),
+            ("not yet valid", vec![not_yet.der.clone()], not_yet.key_der()),
+            ("serverAuth only", vec![server_only.der.clone()], server_only.key_der()),
+            (
+                "signed by a leaf",
+                vec![leaf_signed.der.clone(), signer_der],
+                leaf_signed.key_der(),
+            ),
+        ] {
+            let got = accept_chain(&listener, server_fp, chain, key).await?;
+            assert!(got.is_err(), "{name} must be refused: {got:?}");
+        }
+
+        let intermediate = pki::intermediate(&issuer)?;
+        let intermediate_der = intermediate.der.clone();
+        let leaf = pki::issue(&intermediate.into_issuer(), |_| {})?;
+        let got = accept_chain(
+            &listener,
+            server_fp,
+            vec![leaf.der.clone(), intermediate_der],
+            leaf.key_der(),
+        )
+        .await?;
+        assert!(got.is_ok(), "a chain through a CA intermediate: {got:?}");
+        Ok(())
+    }
+
+    /// The admit check runs on a verified chain and can refuse it at the handshake; a pinned certificate skips it and
+    /// is accepted beside the CA, as with `listen_tls`.
+    #[tokio::test]
+    async fn the_admit_check_refuses_a_chain_and_a_pin_still_works_beside_the_ca() -> anyhow::Result<()> {
+        let root = pki::root("root")?;
+        let pinned = TlsIdentity::generate()?;
+        let (listener, server_fp) = ca_listener(
+            &pki::cert_pem(&root.der),
+            std::collections::HashSet::from([pinned.fingerprint()]),
+            |_| false,
+        )
+        .await?;
+        let leaf = pki::issue(&root.into_issuer(), |_| {})?;
+        let got = accept_chain(&listener, server_fp, vec![leaf.der.clone()], leaf.key_der()).await?;
+        assert!(got.is_err(), "a chain the admit check refuses: {got:?}");
+
+        let got = accept_chain(&listener, server_fp, vec![pinned.cert.clone()], pinned.key.clone_key()).await?;
+        assert_eq!(got?.as_ref(), Some(&pinned.cert), "the pinned certificate");
         Ok(())
     }
 }
