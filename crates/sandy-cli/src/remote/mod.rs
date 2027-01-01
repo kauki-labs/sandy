@@ -5,11 +5,15 @@
 //! anything". [`client::RemoteClient`] is the HTTP client every broker route is built on.
 
 pub mod client;
+mod dispatch;
 pub mod identity;
+mod jobs;
+pub mod stream;
 
 use std::{ffi::OsString, path::PathBuf};
 
-pub use client::{RemoteClient, Reply, dispatch};
+pub use client::{RemoteClient, Reply};
+pub use dispatch::dispatch;
 pub use identity::{IdentityError, IdentitySource, Limits};
 use sandy_conn::Fingerprint;
 

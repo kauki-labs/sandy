@@ -202,7 +202,10 @@ const SUBMIT: [&str; 5] = [
 /// `status` and `daemon status` print what the local path prints, from `GET /v1/jobs/{id}`.
 #[test]
 fn status_reads_the_job_record() -> Result<()> {
-    let rig = make_rig(Script::default())?;
+    let rig = make_rig(Script {
+        polls: usize::MAX,
+        ..Script::default()
+    })?;
     for args in [vec!["status", "job-1"], vec!["daemon", "status", "job-1"]] {
         let out = rig.run(&args)?;
         assert_eq!(out.status.code(), Some(0), "{args:?}: {}", text(&out.stderr));
