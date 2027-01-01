@@ -491,7 +491,9 @@ impl TlsIdentity {
             Err(_) => return Err(ConnError::Tls("identity holds more than one private key".to_owned())),
         };
         let mut certs = certs.into_iter();
-        let cert = certs.next().expect("a non-empty chain has a leaf");
+        let cert = certs
+            .next()
+            .ok_or_else(|| ConnError::Tls("identity chain holds no certificate".to_owned()))?;
         let identity = TlsIdentity {
             cert,
             intermediates: certs.collect(),
