@@ -15,7 +15,7 @@ use sandy_conn::Fingerprint;
 
 /// The remote-mode flags. Each also reads an environment variable when its flag is absent (`--identity-cmd` does
 /// not: a command line is not something to leave in the environment).
-#[derive(Debug, Clone, Default, clap::Args)]
+#[derive(Clone, Default, clap::Args)]
 pub struct RemoteFlags {
     /// Reach the hosted broker at this `https://host[:port]` URL over mutual TLS, instead of the local socket
     /// (env `SANDY_BROKER_URL`). Needs `--broker-fingerprint` and one of `--identity-cmd`/`--identity-dir`.
@@ -31,6 +31,16 @@ pub struct RemoteFlags {
     /// would but run without one; the key stays in memory.
     #[arg(long, value_name = "CMD", global = true)]
     pub identity_cmd: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteFlags {
+    /// Never the command line: an argument may carry a credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteFlags")
+            .field("broker", &self.broker)
+            .field("identity_cmd", &self.identity_cmd.as_ref().map(|_| ".."))
+            .finish_non_exhaustive()
+    }
 }
 
 impl RemoteFlags {
@@ -51,7 +61,9 @@ impl RemoteFlags {
         self
     }
 
-    fn any(&self) -> bool {
+    /// Whether any remote flag is set.
+    #[must_use]
+    pub fn any(&self) -> bool {
         self.broker.is_some()
             || self.broker_fingerprint.is_some()
             || self.identity_dir.is_some()
@@ -92,10 +104,14 @@ pub struct BrokerUrl {
 }
 
 impl BrokerUrl {
-    /// `host:port` as a Host header and a dial target name it.
+    /// `host:port` as a Host header names it: an IPv6 literal keeps its brackets.
     #[must_use]
     pub fn authority(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 
     /// Parse and check `raw`. The refusals do not echo the URL: it may carry a password in its userinfo.

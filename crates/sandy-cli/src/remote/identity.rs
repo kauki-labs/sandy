@@ -2,7 +2,8 @@
 //!
 //! The command path is for short-lived operator certificates (an OIDC login, then a PKI issue call, both living in
 //! the command, not here). Its key is held in memory only. Every error names a failure class, never certificate or key
-//! bytes, and the buffers that held them are wiped on drop.
+//! bytes. The command's stdout buffer and the key file buffer are wiped on drop. Copies inside serde_json's scratch
+//! space, rustls' PEM decoding and `clone_key` are not (the same caveat as `sandy-broker-client`).
 
 use std::{
     io::Read as _,
@@ -18,7 +19,7 @@ use tokio::io::AsyncReadExt as _;
 use zeroize::{Zeroize, Zeroizing};
 
 /// How long an identity command may run.
-pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 /// The most an identity command or identity file may hold: a chain and a key are a few KiB.
 pub const DEFAULT_MAX_BYTES: usize = 64 * 1024;
 
@@ -87,7 +88,7 @@ pub enum IdentityError {
     #[error("the identity not_after is not an RFC 3339 time")]
     BadNotAfter,
     /// `not_after` is not in the future.
-    #[error("the identity has expired")]
+    #[error("the identity has expired (the certificate's notAfter or the reported not_after is in the past)")]
     Expired,
     /// The certificate chain or key was refused.
     #[error("the identity was refused: {0}")]
@@ -126,7 +127,7 @@ impl Drop for Issued {
 pub async fn load(source: &IdentitySource, limits: Limits, now: OffsetDateTime) -> Result<TlsIdentity, IdentityError> {
     match source {
         IdentitySource::Command(line) => from_command(line, limits, now).await,
-        IdentitySource::Dir(dir) => from_dir(dir, limits.max_bytes),
+        IdentitySource::Dir(dir) => from_dir(dir, limits.max_bytes, now),
     }
 }
 
@@ -141,9 +142,14 @@ async fn from_command(line: &str, limits: Limits, now: OffsetDateTime) -> Result
         .stdout(std::process::Stdio::piped())
         // The command's own prompts (a device-code URL, say) reach the user's terminal.
         .stderr(std::process::Stdio::inherit())
+        // Its own process group, so the whole tree can be ended, not only the direct child.
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| IdentityError::Spawn(e.kind()))?;
+    let group = child
+        .id()
+        .and_then(|pid| rustix::process::Pid::from_raw(pid.cast_signed()));
     let mut stdout = child
         .stdout
         .take()
@@ -151,32 +157,55 @@ async fn from_command(line: &str, limits: Limits, now: OffsetDateTime) -> Result
     let deadline = tokio::time::Instant::now() + limits.timeout;
     // Capacity up front: a growing buffer would leave unwiped copies of the key behind.
     let mut out = Zeroizing::new(Vec::with_capacity(limits.max_bytes + 1));
-    // One byte over the limit tells "exactly the limit" from "more".
-    let read = tokio::time::timeout_at(
-        deadline,
-        (&mut stdout).take(limits.max_bytes as u64 + 1).read_to_end(&mut out),
-    )
-    .await;
-    let outcome = match read {
-        Err(_) => Err(IdentityError::TimedOut(limits.timeout)),
-        Ok(Err(e)) => Err(IdentityError::Read(e.kind())),
-        Ok(Ok(_)) if out.len() > limits.max_bytes => Err(IdentityError::Oversize(limits.max_bytes)),
-        Ok(Ok(_)) => match tokio::time::timeout_at(deadline, child.wait()).await {
+    let outcome = {
+        // One byte over the limit tells "exactly the limit" from "more".
+        let mut limited = (&mut stdout).take(limits.max_bytes as u64 + 1);
+        let mut read = std::pin::pin!(limited.read_to_end(&mut out));
+        let mut wait = std::pin::pin!(child.wait());
+        let mut status = None;
+        let mut read_done = None;
+        let run = async {
+            // A background process that inherited stdout keeps the pipe open after the command exits, so the
+            // read is not waited on once the command is gone: what it already wrote is in the pipe.
+            while status.is_none() || read_done.is_none() {
+                tokio::select! {
+                    r = &mut read, if read_done.is_none() => {
+                        read_done = Some(r);
+                        // Over the cap: the command is blocked writing, so do not wait for it to exit.
+                        if matches!(read_done, Some(Ok(n)) if n > limits.max_bytes) { break; }
+                    }
+                    w = &mut wait, if status.is_none() => {
+                        status = Some(w);
+                        if read_done.is_none() {
+                            read_done = tokio::time::timeout(Duration::from_millis(500), &mut read).await.ok();
+                            if read_done.is_none() { break; }
+                        }
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout_at(deadline, run).await {
             Err(_) => Err(IdentityError::TimedOut(limits.timeout)),
-            Ok(Err(e)) => Err(IdentityError::Read(e.kind())),
-            Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(Ok(status)) => Err(IdentityError::Failed(
-                status
-                    .code()
-                    .map_or_else(|| "killed by a signal".to_owned(), |c| format!("exit status {c}")),
-            )),
-        },
+            Ok(()) => match (read_done, status) {
+                (Some(Err(e)), _) | (_, Some(Err(e))) => Err(IdentityError::Read(e.kind())),
+                (_, Some(Ok(status))) if !status.success() => Err(IdentityError::Failed(
+                    status
+                        .code()
+                        .map_or_else(|| "killed by a signal".to_owned(), |c| format!("exit status {c}")),
+                )),
+                _ => Ok(()),
+            },
+        }
     };
-    if outcome.is_err() {
-        // A command still running (timeout, oversize) must not outlive the error.
-        let _ = child.kill().await;
+    // Nothing the command started outlives the load, on success or failure.
+    if let Some(pid) = group {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
+    let _ = child.kill().await;
     outcome?;
+    if out.len() > limits.max_bytes {
+        return Err(IdentityError::Oversize(limits.max_bytes));
+    }
     parse_issued(&out, now)
 }
 
@@ -187,14 +216,29 @@ fn parse_issued(out: &[u8], now: OffsetDateTime) -> Result<TlsIdentity, Identity
     if not_after <= now {
         return Err(IdentityError::Expired);
     }
-    TlsIdentity::from_pem(issued.cert.as_bytes(), issued.key.as_bytes())
-        .map_err(|e| IdentityError::Material(e.to_string()))
+    let identity = TlsIdentity::from_pem(issued.cert.as_bytes(), issued.key.as_bytes())
+        .map_err(|e| IdentityError::Material(e.to_string()))?;
+    check_not_expired(&identity, now)?;
+    Ok(identity)
 }
 
-fn from_dir(dir: &Path, max_bytes: usize) -> Result<TlsIdentity, IdentityError> {
+/// The certificate's own notAfter, whatever the command reported.
+fn check_not_expired(identity: &TlsIdentity, now: OffsetDateTime) -> Result<(), IdentityError> {
+    let not_after = identity
+        .not_after_unix()
+        .map_err(|e| IdentityError::Material(e.to_string()))?;
+    if not_after <= now.unix_timestamp() {
+        return Err(IdentityError::Expired);
+    }
+    Ok(())
+}
+
+fn from_dir(dir: &Path, max_bytes: usize, now: OffsetDateTime) -> Result<TlsIdentity, IdentityError> {
     let cert = read_file(&dir.join("cert.pem"), max_bytes, false)?;
     let key = read_file(&dir.join("key.pem"), max_bytes, true)?;
-    TlsIdentity::from_pem(&cert, &key).map_err(|e| IdentityError::Material(e.to_string()))
+    let identity = TlsIdentity::from_pem(&cert, &key).map_err(|e| IdentityError::Material(e.to_string()))?;
+    check_not_expired(&identity, now)?;
+    Ok(identity)
 }
 
 /// Read `path` without following a symlink. `private` also requires a regular file owned by this user that no group

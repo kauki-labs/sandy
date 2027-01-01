@@ -503,6 +503,16 @@ impl TlsIdentity {
         Ok(identity)
     }
 
+    /// The leaf certificate's notAfter, as Unix seconds.
+    ///
+    /// # Errors
+    /// [`ConnError::Tls`] if the leaf does not parse as an X.509 certificate.
+    pub fn not_after_unix(&self) -> Result<i64, ConnError> {
+        let (_, cert) = x509_parser::parse_x509_certificate(self.cert.as_ref())
+            .map_err(|_| ConnError::Tls("identity leaf does not parse as a certificate".to_owned()))?;
+        Ok(cert.validity().not_after.timestamp())
+    }
+
     /// The certificates to present: the leaf, then any intermediates.
     fn chain(&self) -> Vec<rustls::pki_types::CertificateDer<'static>> {
         std::iter::once(self.cert.clone())

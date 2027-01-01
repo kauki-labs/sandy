@@ -100,7 +100,7 @@ impl RemoteClient {
 
     async fn exchange(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Reply, RemoteError> {
         let url = &self.config.url;
-        let target = format!("{}:{}", url.host, url.port);
+        let target = url.authority();
         let mut last = None;
         let addrs = tokio::net::lookup_host((url.host.as_str(), url.port))
             .await
@@ -112,7 +112,12 @@ impl RemoteClient {
                     conn = Some(c);
                     break;
                 }
-                Err(e) => last = Some(e),
+                Err(e) => {
+                    // A pin mismatch on one address must not be masked by a refused connection on the next.
+                    if !matches!(last, Some(sandy_conn::ConnError::Tls(_))) {
+                        last = Some(e);
+                    }
+                }
             }
         }
         let conn = match (conn, last) {
@@ -187,7 +192,8 @@ impl RemoteClient {
 
 /// A job id or error code as the broker issues them: short, ASCII letters, digits, `-`, `_` and `.`.
 fn is_token(s: &str) -> bool {
-    !s.is_empty()
+    // An alphanumeric first byte keeps `.` and `..` out of the path.
+    s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))

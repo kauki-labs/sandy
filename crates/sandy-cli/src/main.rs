@@ -546,12 +546,25 @@ enum GithubOp {
 
 fn main() {
     let cli = Cli::parse();
-    let flags = cli.remote.with_env(|name| std::env::var_os(name));
-    let transport = match Transport::resolve(&flags, std::env::var_os("SANDY_SOCK").as_deref()) {
-        Ok(transport) => transport,
-        Err(e) => {
-            eprintln!("sandy: {e}");
+    // Commands that never use the control socket ignore the remote environment; an explicit remote flag on one is
+    // refused rather than silently dropped.
+    let transport = if matches!(
+        cli.command,
+        Command::Doctor | Command::Cred { .. } | Command::Mesh { .. }
+    ) {
+        if cli.remote.any() {
+            eprintln!("sandy: this command does not use a broker; drop --broker and the other remote flags");
             std::process::exit(ProcessExit::InvalidPlan.code());
+        }
+        Transport::Local
+    } else {
+        let flags = cli.remote.with_env(|name| std::env::var_os(name));
+        match Transport::resolve(&flags, std::env::var_os("SANDY_SOCK").as_deref()) {
+            Ok(transport) => transport,
+            Err(e) => {
+                eprintln!("sandy: {e}");
+                std::process::exit(ProcessExit::InvalidPlan.code());
+            }
         }
     };
     std::process::exit(dispatch(cli.command, cli.output, transport));
@@ -1657,13 +1670,6 @@ fn dispatch_doctor(output: OutputFormat) -> i32 {
 
 /// Dispatch one parsed command and return the process exit band (INV-11).
 fn dispatch(command: Command, output: OutputFormat, transport: Transport) -> i32 {
-    // These never use the control socket, so remote flags would be silently ignored: refuse them.
-    if matches!(transport, Transport::Remote(_))
-        && matches!(command, Command::Doctor | Command::Cred { .. } | Command::Mesh { .. })
-    {
-        eprintln!("sandy: this command does not use a broker; drop --broker and the other remote flags");
-        return ProcessExit::InvalidPlan.code();
-    }
     match command {
         Command::Doctor => dispatch_doctor(output),
         Command::Cred { provider } => dispatch_cred(provider, output),
