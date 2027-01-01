@@ -580,9 +580,13 @@ impl BrokerMemoryTokenSource {
         let task_broker = broker.clone();
         let task_holder = Arc::clone(&token_holder);
         let task_lease = Arc::clone(&lease_id);
+        let initial_expires_at = lease.expires_at;
+        let base_req = req;
 
         let task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(refresh_interval);
+            let mut current_expires_at = initial_expires_at;
+            let mut last_seen_id = task_lease.read().unwrap().clone();
             loop {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
@@ -598,18 +602,74 @@ impl BrokerMemoryTokenSource {
                         let Some(id) = cur_id else {
                             break;
                         };
-                        match task_broker.revalidate(&id).await {
-                            Ok(sandy_broker_client::Revalidation::Active { .. }) => {}
-                            Ok(sandy_broker_client::Revalidation::Denied(_))
-                            | Ok(sandy_broker_client::Revalidation::NotFound)
-                            | Ok(sandy_broker_client::Revalidation::Gone)
-                            | Err(sandy_broker_client::BrokerError::Status { status: 403 | 404 | 410 }) => {
-                                tracing::warn!(lease_id = %id, "memory lease denied/revoked; clearing in-memory token immediately");
-                                *task_holder.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                                break;
+                        if last_seen_id.as_ref() != Some(&id) {
+                            last_seen_id = Some(id.clone());
+                            let fallback_ttl = base_req.ttl_secs.unwrap_or(3600);
+                            current_expires_at = std::time::SystemTime::now() + std::time::Duration::from_secs(fallback_ttl);
+                        }
+
+                        let ttl_quarter = base_req
+                            .ttl_secs
+                            .map(|s| std::time::Duration::from_millis(s.saturating_mul(250)))
+                            .unwrap_or(std::time::Duration::ZERO);
+                        let mut renew_lead = refresh_interval.saturating_mul(2).max(ttl_quarter);
+                        if let Some(ttl) = base_req.ttl_secs {
+                            let max_lead = std::time::Duration::from_millis(ttl.saturating_mul(750));
+                            renew_lead = renew_lead.min(max_lead);
+                        }
+
+                        let now = std::time::SystemTime::now();
+                        if now + renew_lead >= current_expires_at {
+                            let mut supersede_req = base_req.clone();
+                            supersede_req.supersedes = Some(id.clone());
+                            match task_broker.mint(&supersede_req).await {
+                                Ok(new_lease) => {
+                                    if let Some(new_token) = new_lease.token {
+                                        current_expires_at = new_lease.expires_at;
+                                        last_seen_id = Some(new_lease.lease_id.clone());
+                                        *task_holder.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_token);
+                                        *task_lease.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(new_lease.lease_id);
+                                    } else {
+                                        tracing::warn!("superseded lease missing token; clearing token fail-closed");
+                                        *task_holder.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                                        break;
+                                    }
+                                }
+                                Err(sandy_broker_client::BrokerError::Status { status: 403 | 404 | 410 }) => {
+                                    tracing::warn!(lease_id = %id, "memory lease supersede denied/revoked; clearing in-memory token immediately");
+                                    *task_holder.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                                    break;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "memory lease supersede transient error");
+                                    if std::time::SystemTime::now() >= current_expires_at {
+                                        tracing::warn!(lease_id = %id, "memory lease expired after transient supersede error; clearing token fail-closed");
+                                        *task_holder.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                                        break;
+                                    }
+                                }
                             }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "memory lease revalidation transient error");
+                        } else {
+                            match task_broker.revalidate(&id).await {
+                                Ok(sandy_broker_client::Revalidation::Active { expires_at }) => {
+                                    current_expires_at = expires_at;
+                                }
+                                Ok(sandy_broker_client::Revalidation::Denied(_))
+                                | Ok(sandy_broker_client::Revalidation::NotFound)
+                                | Ok(sandy_broker_client::Revalidation::Gone)
+                                | Err(sandy_broker_client::BrokerError::Status { status: 403 | 404 | 410 }) => {
+                                    tracing::warn!(lease_id = %id, "memory lease denied/revoked; clearing in-memory token immediately");
+                                    *task_holder.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                                    break;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "memory lease revalidation transient error");
+                                    if std::time::SystemTime::now() >= current_expires_at {
+                                        tracing::warn!(lease_id = %id, "memory lease expired after transient revalidation error; clearing token fail-closed");
+                                        *task_holder.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -836,6 +896,7 @@ mod memory_proxy_tests {
         mint_calls: Arc<RwLock<Vec<sandy_broker_client::LeaseRequest>>>,
         release_calls: Arc<RwLock<Vec<String>>>,
         revalidate_result: Arc<RwLock<Result<sandy_broker_client::Revalidation, u16>>>,
+        lease_expiries: Arc<RwLock<HashMap<String, std::time::SystemTime>>>,
     }
 
     impl MockMemoryBroker {
@@ -846,6 +907,7 @@ mod memory_proxy_tests {
                 revalidate_result: Arc::new(RwLock::new(Ok(sandy_broker_client::Revalidation::Active {
                     expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
                 }))),
+                lease_expiries: Arc::new(RwLock::new(HashMap::new())),
             }
         }
     }
@@ -857,10 +919,21 @@ mod memory_proxy_tests {
         ) -> impl std::future::Future<Output = Result<sandy_broker_client::Lease, sandy_broker_client::BrokerError>> + Send
         {
             self.mint_calls.write().unwrap().push(req.clone());
+            let (lease_id, token_val) = if req.supersedes.as_deref() == Some("lease-mem-1") {
+                ("lease-mem-2".to_owned(), "jwt-token-v2".to_owned())
+            } else {
+                ("lease-mem-1".to_owned(), "jwt-token-v1".to_owned())
+            };
+            let ttl = req.ttl_secs.unwrap_or(3600);
+            let expires_at = std::time::SystemTime::now() + std::time::Duration::from_secs(ttl);
+            self.lease_expiries
+                .write()
+                .unwrap()
+                .insert(lease_id.clone(), expires_at);
             let lease = sandy_broker_client::Lease {
-                lease_id: "lease-mem-1".to_owned(),
-                token: Some(zeroize::Zeroizing::new("jwt-token-v1".to_owned())),
-                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                lease_id,
+                token: Some(zeroize::Zeroizing::new(token_val)),
+                expires_at,
                 route: None,
             };
             async move { Ok(lease) }
@@ -868,14 +941,21 @@ mod memory_proxy_tests {
 
         fn revalidate(
             &self,
-            _lease_id: &str,
+            lease_id: &str,
         ) -> impl std::future::Future<
             Output = Result<sandy_broker_client::Revalidation, sandy_broker_client::BrokerError>,
         > + Send {
             let res = *self.revalidate_result.read().unwrap();
+            let stored_exp = self.lease_expiries.read().unwrap().get(lease_id).copied();
             async move {
                 match res {
-                    Ok(rev) => Ok(rev),
+                    Ok(rev) => {
+                        let expires_at = stored_exp.unwrap_or(match rev {
+                            sandy_broker_client::Revalidation::Active { expires_at } => expires_at,
+                            other => return Ok(other),
+                        });
+                        Ok(sandy_broker_client::Revalidation::Active { expires_at })
+                    }
                     Err(status) => Err(sandy_broker_client::BrokerError::Status { status }),
                 }
             }
@@ -1111,6 +1191,117 @@ mod memory_proxy_tests {
         }
 
         assert_eq!(*broker.release_calls.read().unwrap(), vec!["lease-mem-1".to_owned()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_proxy_guard_should_auto_supersede_across_tick_without_disk_files() -> anyhow::Result<()> {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let upstream_addr = upstream.local_addr()?;
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = upstream.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = conn.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let auth_line = req_text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("NONE");
+                let body = format!("GOT:{auth_line}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = conn.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::Builder::new()
+            .prefix("sandy-mem-proxy-auto-supersede-")
+            .tempdir()?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let sock_path = dir.path().join("memory.sock");
+
+        let broker = MockMemoryBroker::new();
+        let broker_source = BrokerMemoryTokenSource::mint_and_start_with_interval(
+            broker.clone(),
+            "memory-sandbox.apps.int.kauki.xyz",
+            &[sandy_executor_proto::MemoryBankMount {
+                bank: "org-shared".into(),
+                mode: "ro".into(),
+            }],
+            "org-shared:ro",
+            Some("run-123".into()),
+            None,
+            Some(2),
+            tokio::time::Duration::from_millis(150),
+        )
+        .await?;
+
+        assert_eq!(broker.mint_calls.read().unwrap().len(), 1);
+
+        let guard = MemoryProxyGuard::start_insecure_with_token_source_for_test(
+            &Handle::current(),
+            sock_path.clone(),
+            None,
+            &format!("http://{upstream_addr}"),
+            broker_source.token_source(),
+        )?;
+
+        let send_once = |sock: PathBuf| async move {
+            let mut client = tokio::net::UnixStream::connect(&sock).await?;
+            client
+                .write_all(
+                    b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:5005\r\nAuthorization: Bearer guest-spoofed\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await?;
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await?;
+            Ok::<_, anyhow::Error>(String::from_utf8_lossy(&resp).into_owned())
+        };
+
+        let resp1 = send_once(guard.socket_path().to_path_buf()).await?;
+        assert!(resp1.contains("200 OK"), "unexpected response 1: {resp1}");
+        assert!(resp1.contains("Bearer jwt-token-v1"), "missing v1 token: {resp1}");
+        assert!(!resp1.contains("guest-spoofed"), "guest auth leaked: {resp1}");
+
+        // Wait across automatic supersede tick (NO manual .supersede() call!)
+        let mut superseded = false;
+        for _ in 0..30 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            if broker.mint_calls.read().unwrap().len() >= 2 {
+                superseded = true;
+                break;
+            }
+        }
+        assert!(superseded, "expected automatic supersede to trigger");
+        assert_eq!(
+            broker.mint_calls.read().unwrap()[1].supersedes.as_deref(),
+            Some("lease-mem-1")
+        );
+
+        let resp2 = send_once(guard.socket_path().to_path_buf()).await?;
+        assert!(resp2.contains("200 OK"), "unexpected response 2: {resp2}");
+        assert!(
+            resp2.contains("Bearer jwt-token-v2"),
+            "missing superseded token: {resp2}"
+        );
+
+        let dir_entries: Vec<_> = std::fs::read_dir(dir.path())?
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec!["memory.sock"]);
+
+        broker_source.shutdown().await?;
+        assert_eq!(*broker.release_calls.read().unwrap(), vec!["lease-mem-2".to_owned()]);
+
+        drop(guard);
+        let _ = server_task.await;
         Ok(())
     }
 }

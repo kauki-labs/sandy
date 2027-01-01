@@ -996,6 +996,30 @@ async fn adversarial_forbidden_injection_headers_rejected() -> anyhow::Result<()
             "upstream_url": "https://api.anthropic.com",
             "delivery_mode": "direct",
             "injection": {
+                "header_name": "Proxy-Connection"
+            }
+        }),
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
+                "header_name": "Proxy-Custom"
+            }
+        }),
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
+                "header_name": "Authorization",
+                "extra_headers": {
+                    "Proxy-Connection": "keep-alive"
+                }
+            }
+        }),
+        json!({
+            "upstream_url": "https://api.anthropic.com",
+            "delivery_mode": "direct",
+            "injection": {
                 "header_name": "Authorization",
                 "extra_headers": {
                     "Host": "evil.example"

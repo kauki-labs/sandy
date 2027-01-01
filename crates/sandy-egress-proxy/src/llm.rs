@@ -941,7 +941,32 @@ impl LlmProxy {
             None => return Self::error_response(StatusCode::NOT_FOUND, "no matching LLM route"),
         };
 
-        // Prepare forwarded headers: strip guest auth and host headers.
+        let broker_route_and_token = match &route.secret {
+            RouteSecret::Broker => {
+                let creds = self.credentials.as_ref();
+                let Some(res) = creds.and_then(|c| c.route_and_token(&route.prefix)) else {
+                    return Self::error_response(StatusCode::SERVICE_UNAVAILABLE, "credential unavailable");
+                };
+                Some(res)
+            }
+            RouteSecret::Static(_) => None,
+        };
+
+        let mut custom_strip: Vec<&str> = Vec::new();
+        if let Some((
+            Some(sandy_broker_client::RouteSpec {
+                injection: Some(inj), ..
+            }),
+            _,
+        )) = &broker_route_and_token
+        {
+            custom_strip.push(&inj.header_name);
+            for key in inj.extra_headers.keys() {
+                custom_strip.push(key.as_str());
+            }
+        }
+
+        // Prepare forwarded headers: strip guest auth, host, and injected route headers.
         let mut headers = HeaderMap::new();
         for (name, value) in req.headers() {
             let name_str = name.as_str();
@@ -950,10 +975,11 @@ impl LlmProxy {
                 || name_str.eq_ignore_ascii_case("x-goog-api-key")
                 || name_str.eq_ignore_ascii_case("proxy-authorization")
                 || name_str.eq_ignore_ascii_case("host")
+                || custom_strip.iter().any(|h| name_str.eq_ignore_ascii_case(h))
             {
                 continue;
             }
-            headers.insert(name.clone(), value.clone());
+            headers.append(name.clone(), value.clone());
         }
 
         let (target_url, secret_to_inject) = match &route.secret {
@@ -966,11 +992,9 @@ impl LlmProxy {
                 (target_url, Some((Arc::clone(secret), &route.auth_header)))
             }
             RouteSecret::Broker => {
-                let creds = self.credentials.as_ref();
-                let route_and_tok = creds.and_then(|c| c.route_and_token(&route.prefix));
-                match route_and_tok {
-                    None => return Self::error_response(StatusCode::SERVICE_UNAVAILABLE, "credential unavailable"),
-                    Some((Some(route_spec), token_opt)) => {
+                let (route_spec_opt, token_opt) = broker_route_and_token.expect("already resolved");
+                match route_spec_opt {
+                    Some(route_spec) => {
                         let mut target_url = match Url::parse(&route_spec.upstream_url) {
                             Ok(u) => u,
                             Err(_) => {
@@ -1018,6 +1042,7 @@ impl LlmProxy {
                                         );
                                     }
                                 };
+                                headers.remove(&header_name);
                                 headers.insert(header_name, val);
 
                                 for (k, v) in &inj.extra_headers {
@@ -1039,13 +1064,14 @@ impl LlmProxy {
                                             );
                                         }
                                     };
+                                    headers.remove(&extra_name);
                                     headers.insert(extra_name, extra_val);
                                 }
                             }
                             (target_url, None)
                         }
                     }
-                    Some((None, token_opt)) => {
+                    None => {
                         let Some(token) = token_opt else {
                             return Self::error_response(StatusCode::SERVICE_UNAVAILABLE, "credential unavailable");
                         };
@@ -1077,6 +1103,7 @@ impl LlmProxy {
                             );
                         }
                     };
+                    headers.remove(HeaderName::from_static("x-api-key"));
                     headers.insert(HeaderName::from_static("x-api-key"), val);
                 }
                 LlmAuthHeader::AuthorizationBearer | LlmAuthHeader::AnthropicOAuthBearer => {
@@ -1094,6 +1121,7 @@ impl LlmProxy {
                             );
                         }
                     };
+                    headers.remove(hyper::header::AUTHORIZATION);
                     headers.insert(hyper::header::AUTHORIZATION, val);
                     if *auth_header == LlmAuthHeader::AnthropicOAuthBearer {
                         ensure_anthropic_oauth_beta(&mut headers);
@@ -1113,6 +1141,7 @@ impl LlmProxy {
                             );
                         }
                     };
+                    headers.remove(HeaderName::from_static("x-goog-api-key"));
                     headers.insert(HeaderName::from_static("x-goog-api-key"), val);
                 }
             }
@@ -1496,6 +1525,263 @@ mod route_loader_tests {
         std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o600))?;
         assert!(load_claude_oauth_route_from_settings(Some(&empty), None, Some(&rr), &[]).is_err());
         assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[]).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn llm_proxy_should_preserve_multi_value_guest_headers() -> anyhow::Result<()> {
+        let captured = Arc::new(std::sync::Mutex::new(HeaderMap::new()));
+        let captured_clone = Arc::clone(&captured);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let captured = Arc::clone(&captured_clone);
+                let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    *captured.lock().unwrap() = req.headers().clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(Response::new(http_body_util::Full::new(bytes::Bytes::from(
+                            "ok",
+                        ))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            }
+        });
+
+        let dir = tempfile::tempdir()?;
+        let secret_file = dir.path().join("secret");
+        std::fs::write(&secret_file, "static-key\n")?;
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600))?;
+
+        let route = LlmRoute::SecretFile(LlmRouteConfig {
+            prefix: "/test".into(),
+            upstream: format!("http://127.0.0.1:{port}"),
+            auth_header: LlmAuthHeader::XApiKey,
+            secret_file,
+        });
+
+        let proxy = Arc::new(LlmProxy::with_credentials(&[route], None, true)?);
+        let sock = dir.path().join("proxy.sock");
+        let unix_listener = tokio::net::UnixListener::bind(&sock)?;
+
+        let proxy_task = {
+            let proxy = Arc::clone(&proxy);
+            tokio::spawn(async move {
+                if let Ok((stream, _)) = unix_listener.accept().await {
+                    let service = hyper::service::service_fn(move |req| {
+                        let proxy = Arc::clone(&proxy);
+                        async move { Ok::<_, std::convert::Infallible>(proxy.handle_request(req).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                }
+            })
+        };
+
+        let mut client = tokio::net::UnixStream::connect(&sock).await?;
+        tokio::io::AsyncWriteExt::write_all(
+            &mut client,
+            b"POST /test/v1/chat HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+X-Custom-Multi: val1\r\n\
+X-Custom-Multi: val2\r\n\
+Accept: text/html\r\n\
+Accept: application/json\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n",
+        )
+        .await?;
+
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut resp).await?;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200"), "response was: {resp_str}");
+
+        let _ = proxy_task.await;
+
+        let hdrs = captured.lock().unwrap();
+        let multi_vals: Vec<_> = hdrs
+            .get_all("x-custom-multi")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(multi_vals, vec!["val1", "val2"]);
+
+        let accept_vals: Vec<_> = hdrs.get_all("accept").iter().map(|v| v.to_str().unwrap()).collect();
+        assert_eq!(accept_vals, vec!["text/html", "application/json"]);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn llm_proxy_should_strip_and_replace_colliding_injection_and_extra_headers() -> anyhow::Result<()> {
+        use sandy_broker_client::{DeliveryMode, InjectionSpec, Lease, LeaseRequest, Revalidation, RouteSpec};
+
+        use crate::credential::{
+            Clock, CredentialRoute, CredentialScope, CredentialSource, CredentialsConfig, LeaseBroker,
+        };
+
+        struct TestClock;
+        impl Clock for TestClock {
+            fn wall(&self) -> std::time::SystemTime {
+                std::time::SystemTime::now()
+            }
+
+            fn mono(&self) -> std::time::Duration {
+                std::time::Duration::from_secs(100)
+            }
+        }
+
+        struct TestBroker {
+            route_spec: RouteSpec,
+        }
+        impl LeaseBroker for TestBroker {
+            fn mint(
+                &self,
+                _: &LeaseRequest,
+            ) -> impl std::future::Future<Output = Result<Lease, sandy_broker_client::BrokerError>> + Send {
+                let lease = Lease {
+                    lease_id: "lease-test".into(),
+                    token: Some(zeroize::Zeroizing::new("broker-auth-token".into())),
+                    expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                    route: Some(self.route_spec.clone()),
+                };
+                async move { Ok(lease) }
+            }
+
+            async fn revalidate(&self, _: &str) -> Result<Revalidation, sandy_broker_client::BrokerError> {
+                Ok(Revalidation::Active {
+                    expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                })
+            }
+
+            async fn release(&self, _: &str) -> Result<(), sandy_broker_client::BrokerError> {
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(HeaderMap::new()));
+        let captured_clone = Arc::clone(&captured);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let captured = Arc::clone(&captured_clone);
+                let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    *captured.lock().unwrap() = req.headers().clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(Response::new(http_body_util::Full::new(bytes::Bytes::from(
+                            "ok",
+                        ))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            }
+        });
+
+        let route_spec = RouteSpec {
+            upstream_url: format!("http://127.0.0.1:{port}"),
+            delivery_mode: DeliveryMode::Direct,
+            injection: Some(InjectionSpec {
+                header_name: "X-Custom-Auth".into(),
+                scheme: Some("Bearer".into()),
+                extra_headers: std::collections::BTreeMap::from([("x-tenant-id".into(), "tenant-injected".into())]),
+            }),
+        };
+
+        let broker = Arc::new(TestBroker { route_spec });
+        let clock = Arc::new(TestClock);
+        let config = CredentialsConfig {
+            broker_url: "https://broker.invalid".into(),
+            ca_path: "/nonexistent".into(),
+            client_cert_path: "/nonexistent".into(),
+            client_key_path: "/nonexistent".into(),
+            run_id: "run-1".into(),
+            profile: None,
+            max_run_secs: None,
+            routes: vec![CredentialRoute {
+                prefix: "/custom".into(),
+                source: "kv".into(),
+                target: "custom-target".into(),
+                scope: CredentialScope::default(),
+            }],
+        };
+        let source = CredentialSource::fetch(broker, clock, &config).await?;
+
+        let route = LlmRoute::Source(LlmSourceRoute {
+            prefix: "/custom".into(),
+            upstream: "http://127.0.0.1:1".into(),
+            auth_header: LlmAuthHeader::AuthorizationBearer,
+            source: RouteSource::Broker,
+        });
+
+        let proxy = Arc::new(LlmProxy::with_credentials(&[route], Some(source.credentials()), true)?);
+        let dir = tempfile::tempdir()?;
+        let sock = dir.path().join("proxy.sock");
+        let unix_listener = tokio::net::UnixListener::bind(&sock)?;
+
+        let proxy_task = {
+            let proxy = Arc::clone(&proxy);
+            tokio::spawn(async move {
+                if let Ok((stream, _)) = unix_listener.accept().await {
+                    let service = hyper::service::service_fn(move |req| {
+                        let proxy = Arc::clone(&proxy);
+                        async move { Ok::<_, std::convert::Infallible>(proxy.handle_request(req).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                }
+            })
+        };
+
+        let mut client = tokio::net::UnixStream::connect(&sock).await?;
+        tokio::io::AsyncWriteExt::write_all(
+            &mut client,
+            b"POST /custom/v1/action HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+X-Custom-Auth: spoofed-auth-1\r\n\
+X-Custom-Auth: spoofed-auth-2\r\n\
+X-Tenant-Id: spoofed-tenant-1\r\n\
+X-Tenant-Id: spoofed-tenant-2\r\n\
+Authorization: Bearer guest-bearer\r\n\
+x-api-key: guest-api-key\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n",
+        )
+        .await?;
+
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut resp).await?;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200"), "response was: {resp_str}");
+
+        let _ = proxy_task.await;
+
+        let hdrs = captured.lock().unwrap();
+        let auth_vals: Vec<_> = hdrs
+            .get_all("x-custom-auth")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(auth_vals, vec!["Bearer broker-auth-token"]);
+
+        let tenant_vals: Vec<_> = hdrs
+            .get_all("x-tenant-id")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(tenant_vals, vec!["tenant-injected"]);
+
+        assert!(!hdrs.contains_key("authorization"), "authorization must be stripped");
+        assert!(!hdrs.contains_key("x-api-key"), "x-api-key must be stripped");
+
         Ok(())
     }
 }

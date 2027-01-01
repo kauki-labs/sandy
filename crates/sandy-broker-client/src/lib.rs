@@ -553,7 +553,7 @@ fn validate_header_name(name: &str) -> Result<(), BrokerError> {
         return Err(BrokerError::Malformed("invalid HTTP header name"));
     }
     let lower = name.to_ascii_lowercase();
-    if FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+    if lower.starts_with("proxy-") || FORBIDDEN_HEADERS.contains(&lower.as_str()) {
         return Err(BrokerError::Malformed("forbidden header in injection spec (INV-2)"));
     }
     Ok(())

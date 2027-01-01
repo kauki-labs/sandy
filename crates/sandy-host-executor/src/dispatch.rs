@@ -1730,6 +1730,36 @@ pub fn handle_dispatch(
                 },
                 _ => None,
             };
+            struct BrokerMemorySourceGuard<'a> {
+                source: Option<crate::memory_proxy::BrokerMemoryTokenSource>,
+                rt: &'a tokio::runtime::Handle,
+            }
+
+            impl<'a> BrokerMemorySourceGuard<'a> {
+                fn new(source: crate::memory_proxy::BrokerMemoryTokenSource, rt: &'a tokio::runtime::Handle) -> Self {
+                    Self {
+                        source: Some(source),
+                        rt,
+                    }
+                }
+
+                fn as_ref(&self) -> Option<&crate::memory_proxy::BrokerMemoryTokenSource> {
+                    self.source.as_ref()
+                }
+
+                fn shutdown(&mut self) {
+                    if let Some(source) = self.source.take() {
+                        let _ = self.rt.block_on(source.shutdown());
+                    }
+                }
+            }
+
+            impl<'a> Drop for BrokerMemorySourceGuard<'a> {
+                fn drop(&mut self) {
+                    self.shutdown();
+                }
+            }
+
             let mut broker_memory_source = if let ResolvedMemoryPlan::Broker(ref plan) = memory_plan {
                 let client_config = sandy_broker_client::ClientConfig {
                     url: plan.broker_cfg.url.clone(),
@@ -1754,7 +1784,7 @@ pub fn handle_dispatch(
                         .await
                     })
                     .map_err(|e| DispatchError::MemoryProxy(format!("mint broker memory token: {e}")))?;
-                Some(source)
+                Some(BrokerMemorySourceGuard::new(source, &data_link_rt))
             } else {
                 None
             };
@@ -1778,7 +1808,7 @@ pub fn handle_dispatch(
                 };
                 let token_source: crate::memory_proxy::MemoryTokenSource =
                     if let Some(ref source) = broker_memory_source {
-                        source.token_source()
+                        source.as_ref().expect("broker memory source present").token_source()
                     } else {
                         let cfg = memory_proxy_cfg.as_ref().expect("checked memory_proxy_cfg.is_some()");
                         let token_path = memory_bracket
@@ -1887,8 +1917,8 @@ pub fn handle_dispatch(
             // — held in scope here, across the call, not dropped before it.
             let run = backend.run(&spec);
             drop(memory_proxy_guard);
-            if let Some(source) = broker_memory_source.take() {
-                let _ = data_link_rt.block_on(source.shutdown());
+            if let Some(mut source) = broker_memory_source.take() {
+                source.shutdown();
             }
             if let Some(bracket) = &memory_bracket {
                 let _ = bracket.revoke();
