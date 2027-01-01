@@ -405,11 +405,64 @@ model on #607 and pulled forward remote callers with mTLS. The mesh already has 
   names the path and the `chmod`; the runbook has an upgrade note. The fingerprint does not change.
 - `sandy-mcp` keeps the bearer path on loopback. A remote caller uses its own mTLS HTTP client.
 
-**Set aside.** A CA bundle with subject-to-client mapping (a second trust model, chain and revocation rules to get right,
+**Set aside.** A CA bundle with subject-to-client mapping (superseded for remote operators by decision 11; a second trust model, chain and revocation rules to get right,
 and a name-matching rule that is easy to make substring-shaped). Accepting both bearer and mTLS on one broker (two
 credentials per client, and a mixed listener that makes "no bearer over plaintext on a non-loopback bind" harder to
 state). Reading the client id from the certificate's subject. Hot reload, CRL and OCSP (a restart-based revocation is
 the smaller step; reload is its own change).
+
+## 11. Remote operators over mutual TLS: the apps PKI and an exact operator SAN (#995)
+
+**Context.** The `sandy` CLI reaches `sandyd` only through the local control socket. Remote mode (epic #949, Block 12)
+lets the CLI call a hosted broker's `/v1/*` routes over mTLS. The callers are operators whose certificates come from the
+internal apps PKI, the same CA that signs the runners' certificates. A valid chain to that CA proves who issued the
+certificate, not that its holder may submit jobs: a runner's certificate chains to it too. Decision 10 set aside a CA
+bundle with subject-to-client mapping; for remote operators that reasoning is replaced here. Pinned self-signed
+certificates (decision 10) stay valid and keep their rules.
+
+**Decision.**
+
+- **The broker can trust a CA.** A configurable CA file (PEM) is the trust anchor for client certificates. It may hold
+  two roots, so a CA rotation runs both until the old one's leaves have expired. With no CA file the broker behaves as
+  in decision 10. The CA file and the pins can be set together: a certificate is accepted by a pin (decision 10) or by
+  chain plus SAN (below), and a client record says which.
+- **The chain proves the issuer only.** The certificate must chain to a configured root, be within its validity window
+  and be usable for TLS client auth. The chain alone grants nothing.
+- **Exactly one URI SAN with the operator prefix.** The leaf must carry exactly one URI SAN that starts with
+  `spiffe://kauki.xyz/operator/`. Zero such SANs, or two or more, refuse the certificate. Other SAN types and URI SANs
+  with other prefixes are ignored for matching and never widen it (a certificate that also carries a runner URI SAN
+  next to an operator one has one operator SAN and maps as that operator, so the issuer must not issue such a mix).
+- **The whole URI maps by exact equality to a client record.** The clients file lists the URI on the record (`uri`
+  next to `certs`). The record carries the same `roots`, `max_isolation_class`, environment limits and profiles as any
+  client, so path checks (decision 4), the isolation check, job ownership (decision 3) and the receipt's
+  `broker:<client_id>` apply unchanged. No prefix, suffix, substring, glob, case folding or subject read decides the
+  mapping. An operator URI with no record is refused, so a valid apps-PKI certificate is not enough.
+- **`notAfter` bounds requests and streams.** The leaf's `notAfter` is the credential's deadline. Each request re-checks
+  it, and an admitted attach stream is cut at it with `exit` `fault:credential expired`, as decision 10 does for a pin's
+  `not_after` (#904). The same clock rule holds: a clock that cannot be read refuses the certificate.
+- **Revocation is short TTL.** Operator certificates are short-lived (issued per session by the identity command).
+  Revoking an operator is removing the record and restarting, or waiting for expiry. No CRL, OCSP or hot reload.
+- **Client side.** The CLI obtains its certificate from an identity command that lives in infra. Sandy holds no OIDC or
+  secret-store code and never prints or logs key bytes. The broker's own certificate stays pinned by fingerprint for now.
+- **Startup validation, fail-closed.** A URI on a record must start with the operator prefix and appear on one record
+  only. A CA file that is unreadable, empty or holds no certificate is refused. A record with a URI and no CA file is
+  refused, so an operator is never left believing a chain is checked.
+
+**Adversarial review.**
+
+| Attack                                                  | Why it fails                                                                                                                                                               |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A runner certificate from the same CA submits jobs      | Its URI SAN is a runner URI, not under the operator prefix: no operator SAN, refused. A valid chain alone grants nothing.                                                  |
+| A certificate from a foreign CA with an operator URI    | It does not chain to a configured root: the handshake fails.                                                                                                               |
+| An expired operator certificate                         | The handshake fails, or (window opened before expiry) each request and each admitted stream re-checks `notAfter` and ends `unauthenticated` or `fault:credential expired`. |
+| A SAN that contains or extends an operator URI          | The URI must start with the prefix and then equal a record's URI as a whole. `.../operator/alice-evil` and `x.../operator/alice` do not equal `.../operator/alice`.        |
+| A certificate with no URI SAN (subject only or DNS SAN) | No operator SAN: refused. The subject is never read.                                                                                                                       |
+| Two operator URI SANs on one certificate                | Exactly one is required: refused, so no ambiguity picks a record.                                                                                                          |
+| A stolen operator key                                   | Bounded by the short TTL; removing the record and restarting ends it at once. Nothing binds a key to an address (decision 10 residual).                                    |
+
+**Set aside.** Matching by prefix or glob (a second name rule to get wrong). CRL, OCSP and hot reload (the short TTL is
+the smaller step). Moving OIDC or secret-store code into sandy (it lives in the identity command in infra). Replacing
+the pinned broker certificate with a CA-signed one (a later change).
 
 ## Consequences
 
@@ -420,7 +473,7 @@ the smaller step; reload is its own change).
   code gets a fixed message.
 - A broker restart keeps job ownership, so the owner can still cancel. It loses retained output (decision 8).
 - The owner table is rewritten whole on each submit and each environment create, and never pruned. Pruning waits for #596.
-- A caller on another machine reaches the broker only in mTLS mode (decision 10).
+- A caller on another machine reaches the broker only in mTLS mode (decisions 10 and 11).
 - sandyd cannot tell two HTTP clients apart. The broker is the only per-client boundary.
 
 ## Acceptance
