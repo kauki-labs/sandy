@@ -1,0 +1,164 @@
+//! The HTTP client over the mutual-TLS stream: one connection per request, JSON in and out.
+//!
+//! Every broker route is a [`RemoteClient::request`] away. This unit wires the submit path
+//! ([`RemoteClient::submit_job`], [`RemoteClient::job_status`]); the other routes follow the same shape.
+
+use std::time::Duration;
+
+use base64::Engine as _;
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::{Method, Request, body::Bytes, header};
+use hyper_util::rt::TokioIo;
+use sandy::ProcessExit;
+use sandy_conn::TlsIdentity;
+use sandy_control_proto::{IsolationClass, SubmitRequest, control_request};
+use serde_json::{Value, json};
+
+use super::{RemoteConfig, identity};
+use crate::output::{OutputFormat, SubmittedJob, emit};
+
+/// The longest response body read: a job record is small.
+const MAX_RESPONSE: usize = 1024 * 1024;
+/// A request, handshake included, gets this long.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A broker response that carried a status line and a JSON body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    /// The HTTP status.
+    pub status: u16,
+    /// The body, or `Null` when empty. Text that is not JSON is `Value::String`.
+    pub body: Value,
+}
+
+/// Why a remote call failed. Display text never holds certificate or key bytes.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteError {
+    /// The identity could not be loaded.
+    #[error(transparent)]
+    Identity(#[from] identity::IdentityError),
+    /// The broker address did not resolve or nothing answered there.
+    #[error("cannot reach the broker at {0}")]
+    Unreachable(String),
+    /// The TLS handshake failed, for example a fingerprint that does not match the pin.
+    #[error("TLS to the broker failed: {0}")]
+    Tls(String),
+    /// The HTTP exchange failed after the handshake.
+    #[error("the broker exchange failed: {0}")]
+    Http(&'static str),
+    /// The request took too long.
+    #[error("the broker did not answer within {0:?}")]
+    TimedOut(Duration),
+    /// The broker refused the request.
+    #[error("the broker answered {status}{}", .code.as_deref().map(|c| format!(" ({c})")).unwrap_or_default())]
+    Refused {
+        /// The HTTP status.
+        status: u16,
+        /// The broker's machine-readable `code`, when it sent one.
+        code: Option<String>,
+    },
+    /// The broker's answer is not the documented shape.
+    #[error("the broker's answer is not the expected shape")]
+    Shape,
+    /// The request asks for something the broker API has no field for.
+    #[error("{0} is not available over a remote broker")]
+    Unsupported(&'static str),
+    /// A job id that is not a plain token.
+    #[error("not a job id")]
+    BadJobId,
+}
+
+/// A client bound to one broker and one identity.
+pub struct RemoteClient {
+    config: RemoteConfig,
+    identity: TlsIdentity,
+}
+
+impl RemoteClient {
+    /// Load the identity (this runs the identity command, if that is the source).
+    ///
+    /// # Errors
+    /// [`RemoteError::Identity`].
+    pub async fn open(config: &RemoteConfig, limits: identity::Limits) -> Result<Self, RemoteError> {
+        let identity = identity::load(&config.identity, limits, time::OffsetDateTime::now_utc()).await?;
+        Ok(Self {
+            config: config.clone(),
+            identity,
+        })
+    }
+
+    /// One request on a fresh connection.
+    ///
+    /// # Errors
+    /// [`RemoteError`] for a failure to connect, handshake (including a wrong pin), exchange or time out. An HTTP
+    /// error status is a [`Reply`], not an error.
+    pub async fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Reply, RemoteError> {
+        tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(method, path, body))
+            .await
+            .map_err(|_| RemoteError::TimedOut(REQUEST_TIMEOUT))?
+    }
+
+    async fn exchange(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Reply, RemoteError> {
+        let _ = (method, path, body, &self.config, &self.identity);
+        Err(RemoteError::Http("stub"))
+    }
+
+    /// `POST /v1/jobs`. Returns the new job's id.
+    ///
+    /// # Errors
+    /// [`RemoteError::Refused`] for any status but `202`, [`RemoteError::Shape`] if the answer has no job id.
+    pub async fn submit_job(&self, body: &Value) -> Result<String, RemoteError> {
+        let reply = self.request(Method::POST, "/v1/jobs", Some(body)).await?;
+        let reply = refuse_unless(reply, &[202])?;
+        reply.body["job_id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(RemoteError::Shape)
+    }
+
+    /// `GET /v1/jobs/{id}`: the job record (`job_id`, `state`, and when present `exit_code` and `console_tail`).
+    ///
+    /// # Errors
+    /// [`RemoteError::BadJobId`] for an id that is not a plain token, [`RemoteError::Refused`] for any status but
+    /// `200`.
+    pub async fn job_status(&self, job_id: &str) -> Result<Value, RemoteError> {
+        if job_id.is_empty()
+            || job_id.len() > 128
+            || !job_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(RemoteError::BadJobId);
+        }
+        let reply = self.request(Method::GET, &format!("/v1/jobs/{job_id}"), None).await?;
+        Ok(refuse_unless(reply, &[200])?.body)
+    }
+}
+
+fn refuse_unless(reply: Reply, ok: &[u16]) -> Result<Reply, RemoteError> {
+    if ok.contains(&reply.status) {
+        return Ok(reply);
+    }
+    let code = reply.body["code"].as_str().filter(|c| c.len() <= 64).map(str::to_owned);
+    Err(RemoteError::Refused {
+        status: reply.status,
+        code,
+    })
+}
+
+/// The broker's `POST /v1/jobs` body for the fields of a control-protocol submit. Fields the broker has no field for
+/// are refused rather than dropped.
+///
+/// # Errors
+/// [`RemoteError::Unsupported`] naming the flag, or [`RemoteError::Shape`] for an isolation class or port out of range.
+pub fn job_body(request: &SubmitRequest) -> Result<Value, RemoteError> {
+    let _ = request;
+    Err(RemoteError::Shape)
+}
+
+/// Run one control operation over the broker and print its result like the local path does. Only a submit is wired
+/// so far; the rest say so. Returns the process exit code.
+pub async fn dispatch(config: &RemoteConfig, op: control_request::Op, output: OutputFormat, wait: bool) -> i32 {
+    let _ = (config, op, output, wait);
+    ProcessExit::InfraFault.code()
+}

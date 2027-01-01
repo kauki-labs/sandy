@@ -2465,6 +2465,9 @@ dependencies = [
  "clap",
  "futures-util",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "insta",
  "octocrab",
  "rstest",
@@ -2485,11 +2488,14 @@ dependencies = [
  "sandy-test-support",
  "serde",
  "serde_json",
+ "shlex",
  "tempfile",
  "thiserror 2.0.26",
+ "time",
  "tiny_http",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

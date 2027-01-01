@@ -62,6 +62,10 @@ sandy-guest-template.workspace = true
 # The attach data plane's (#327) wire protocol: `sandy_fabric_local::link`'s
 # LinkFrame, the same framing the real sandbox agent's own link already uses.
 hex.workspace = true
+# Remote mode (--broker): an HTTP/1 client over the mutual-TLS stream, the same hyper the broker serves with.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 sandy-fabric-local.workspace = true
 sandy-fsutil.workspace = true
 # The CLI runs real VMs, so it pulls the VM backend impls in (impl-local stays on
@@ -70,8 +74,15 @@ sandy-backend = { workspace = true, features = ["impl-vm"] }
 sandy-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Splits `--identity-cmd` into an argv without a shell (already in the lock via cc).
+shlex = "2"
 tempfile.workspace = true
 thiserror.workspace = true
+# Parses the identity command's `not_after` (RFC 3339); already in the lock via rcgen.
+time = { version = "0.3", default-features = false, features = [
+  "parsing",
+  "std",
+] }
 tiny_http.workspace = true
 # `net` on top of the workspace default (macros, rt-multi-thread): the daemon
 # subcommands (#205, B4) connect over a Unix socket. `io-util` for the
@@ -91,14 +102,19 @@ tokio = { workspace = true, features = [
   "signal",
   "rt",
   "macros",
+  "process",
 ] }
 uuid.workspace = true
+# Wipes the identity command's output (the client key) on drop.
+zeroize.workspace = true
 # Raw terminal mode for `sandy daemon attach` (#327): local stdin must be
 # unbuffered/unechoed while attached, restored on every exit path.
 rustix = { workspace = true, features = ["termios"] }
 
 [dev-dependencies]
 anyhow.workspace = true
+# Formats RFC 3339 times in the identity tests.
+time = { version = "0.3", features = ["formatting"] }
 base64.workspace = true
 futures-util.workspace = true
 insta.workspace = true
