@@ -827,6 +827,17 @@ fn absolutize_host_path(path: &std::path::Path) -> std::io::Result<std::path::Pa
     std::path::absolute(path)
 }
 
+/// The host path of a submit input/output/secret. Local: made absolute against this process's working directory.
+/// Remote: the path names a file on the broker host, so it is checked as given and never joined to this host's cwd.
+fn submit_host_path(path: &std::path::Path, remote: bool) -> Result<std::path::PathBuf, String> {
+    if remote {
+        sandy_cli::plan::require_broker_path(path).map_err(|e| e.to_string())?;
+        Ok(path.to_owned())
+    } else {
+        absolutize_host_path(path).map_err(|e| e.to_string())
+    }
+}
+
 /// A malformed or unreadable path refuses the whole submit outright, naming
 /// it, never silently dropping it and falling back to a direct-mint submit
 /// the caller didn't ask for.
@@ -1195,10 +1206,16 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
         ..
     } = &op
     {
+        let remote = matches!(transport, Transport::Remote(_));
+        let parse_input = if remote {
+            sandy_cli::plan::parse_input_unresolved
+        } else {
+            sandy_cli::plan::parse_input
+        };
         let parsed_inputs = match inputs
             .iter()
             .enumerate()
-            .map(|(i, raw)| sandy_cli::plan::parse_input(raw, i))
+            .map(|(i, raw)| parse_input(raw, i))
             .collect::<Result<Vec<_>, _>>()
             .and_then(|parsed| {
                 sandy_cli::plan::reject_duplicate_input_names(&parsed)?;
@@ -1234,7 +1251,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
         };
         let mut inputs = Vec::with_capacity(parsed_inputs.len());
         for i in parsed_inputs {
-            let host = match absolutize_host_path(&i.host) {
+            let host = match submit_host_path(&i.host, remote) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("sandy: --input {:?}: {e}", i.host);
@@ -1250,7 +1267,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
         }
         let mut outputs = Vec::with_capacity(parsed_outputs.len());
         for o in parsed_outputs {
-            let dest = match absolutize_host_path(&o.dest) {
+            let dest = match submit_host_path(&o.dest, remote) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("sandy: --out {:?}: {e}", o.dest);
@@ -1268,7 +1285,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
             let sandy::SecretSource::File(path) = s.source else {
                 unreachable!("parse_secret only ever produces a File source")
             };
-            let path = match absolutize_host_path(&path) {
+            let path = match submit_host_path(&path, remote) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("sandy: --secret {}: {e}", s.name);

@@ -253,12 +253,27 @@ pub fn job_body(request: &SubmitRequest) -> Result<Value, RemoteError> {
     Ok(body)
 }
 
+/// The process exit band of a failed remote call.
+///
+/// INV-11: band 3 is the only retryable band. A 4xx refusal repeats unchanged (bad request, authentication, a
+/// forbidden profile), so it is band 2; 408 and 429 ask for a retry, and 5xx and transport failures are band 3.
+fn exit_band(e: &RemoteError) -> ProcessExit {
+    match e {
+        RemoteError::Refused { status: 400..=499, .. }
+            if !matches!(e, RemoteError::Refused { status: 408 | 429, .. }) =>
+        {
+            ProcessExit::InvalidPlan
+        }
+        _ => ProcessExit::InfraFault,
+    }
+}
+
 /// Run one control operation over the broker and print its result like the local path does. Only a submit is wired
 /// so far; the rest say so. Returns the process exit code.
 pub async fn dispatch(config: &RemoteConfig, op: control_request::Op, output: OutputFormat, wait: bool) -> i32 {
-    let fail = |e: &dyn std::fmt::Display| {
+    let fail = |e: &RemoteError| {
         eprintln!("sandy: {e}");
-        ProcessExit::InfraFault.code()
+        exit_band(e).code()
     };
     let control_request::Op::Submit(request) = op else {
         eprintln!("sandy: this command is not available over --broker yet; only `daemon submit` is");
@@ -276,11 +291,30 @@ pub async fn dispatch(config: &RemoteConfig, op: control_request::Op, output: Ou
         }
         Err(e) => return fail(&e),
     };
-    let client = match RemoteClient::open(config, identity::Limits::default()).await {
-        Ok(client) => client,
-        Err(e) => return fail(&e),
+    // An interrupt ends the process, so the work runs under a select: dropping it ends the identity command's group.
+    let work = async {
+        let client = RemoteClient::open(config, identity::Limits::default()).await?;
+        client.submit_job(&body).await
     };
-    match client.submit_job(&body).await {
+    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("sandy: could not install the interrupt handlers: {e}");
+            return ProcessExit::InfraFault.code();
+        }
+    };
+    let submitted = tokio::select! {
+        r = work => r,
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("sandy: interrupted");
+            return 130;
+        }
+        _ = term.recv() => {
+            eprintln!("sandy: terminated");
+            return 143;
+        }
+    };
+    match submitted {
         Ok(job_id) => {
             let shown = SubmittedJob {
                 job_id,
@@ -289,5 +323,34 @@ pub async fn dispatch(config: &RemoteConfig, op: control_request::Op, output: Ou
             emit(&shown, output).map_or_else(|code| code, |()| ProcessExit::Succeeded.code())
         }
         Err(e) => fail(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(status: u16) -> RemoteError {
+        RemoteError::Refused { status, code: None }
+    }
+
+    /// INV-11: band 3 is the only retryable band, so a refusal that repeating cannot change is not band 3.
+    #[test]
+    fn a_permanent_refusal_is_not_retryable() {
+        for status in [400, 401, 403, 404, 409, 422] {
+            assert_eq!(exit_band(&refused(status)), ProcessExit::InvalidPlan, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_transient_failure_is_an_infra_fault() {
+        for status in [408, 429, 500, 502, 503] {
+            assert_eq!(exit_band(&refused(status)), ProcessExit::InfraFault, "{status}");
+        }
+        assert_eq!(
+            exit_band(&RemoteError::Unreachable("h:1".to_owned())),
+            ProcessExit::InfraFault
+        );
+        assert_eq!(exit_band(&RemoteError::Http("eof")), ProcessExit::InfraFault);
     }
 }

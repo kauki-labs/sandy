@@ -522,3 +522,38 @@ fn broker_free_commands_ignore_the_remote_environment() -> Result<()> {
     );
     Ok(())
 }
+
+/// A permanent broker refusal (here 403 for a profile) is a caller error, band 2, not a retryable infrastructure
+/// fault; an unreachable broker stays band 3.
+#[test]
+fn a_permanent_broker_refusal_is_band_two_and_an_unreachable_broker_band_three() -> Result<()> {
+    let ca = Ca::root("apps-ca")?;
+    let broker = start(&ca, Mode::Forbidden)?;
+    let (dir, _) = identity_dir(&ca)?;
+    let home = tempfile::tempdir()?;
+    let out = sandy(home.path())
+        .args(remote_args(&broker, dir.path()))
+        .args(SUBMIT)
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("403"), "{}", text(&out.stderr));
+    let mut args = remote_args(&broker, dir.path());
+    args[1] = "https://127.0.0.1:1".to_owned();
+    let out = sandy(home.path()).args(args).args(SUBMIT).output()?;
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    Ok(())
+}
+
+/// A non-UTF-8 `SANDY_BROKER_URL` is a configuration error, not a silent fall back to the local socket.
+#[test]
+fn a_non_utf8_broker_url_in_the_environment_is_refused_not_ignored() -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let home = tempfile::tempdir()?;
+    let out = sandy(home.path())
+        .env("SANDY_BROKER_URL", std::ffi::OsStr::from_bytes(b"https://h\xff"))
+        .args(SUBMIT)
+        .output()?;
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("broker"), "{}", text(&out.stderr));
+    Ok(())
+}

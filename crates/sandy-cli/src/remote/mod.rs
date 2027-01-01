@@ -50,10 +50,11 @@ impl RemoteFlags {
     pub fn with_env(mut self, env: impl Fn(&str) -> Option<OsString>) -> Self {
         let get = |name: &str| env(name).filter(|v| !v.is_empty());
         if self.broker.is_none() {
-            self.broker = get("SANDY_BROKER_URL").and_then(|v| v.into_string().ok());
+            // Lossy, not dropped: bytes that are not UTF-8 fail the URL parse, they must not fall back to local.
+            self.broker = get("SANDY_BROKER_URL").map(|v| v.to_string_lossy().into_owned());
         }
         if self.broker_fingerprint.is_none() {
-            self.broker_fingerprint = get("SANDY_BROKER_FINGERPRINT").and_then(|v| v.into_string().ok());
+            self.broker_fingerprint = get("SANDY_BROKER_FINGERPRINT").map(|v| v.to_string_lossy().into_owned());
         }
         if self.identity_dir.is_none() {
             self.identity_dir = get("SANDY_IDENTITY_DIR").map(PathBuf::from);
@@ -215,32 +216,33 @@ mod tests {
     }
 
     #[test]
-    fn a_url_keeps_its_host_and_defaults_the_port() {
+    fn a_url_keeps_its_host_and_defaults_the_port() -> anyhow::Result<()> {
         assert_eq!(
-            BrokerUrl::parse("https://broker.example").unwrap(),
+            BrokerUrl::parse("https://broker.example")?,
             BrokerUrl {
                 host: "broker.example".to_owned(),
                 port: 443
             }
         );
         assert_eq!(
-            BrokerUrl::parse("https://broker.example:8443/").unwrap(),
+            BrokerUrl::parse("https://broker.example:8443/")?,
             BrokerUrl {
                 host: "broker.example".to_owned(),
                 port: 8443
             }
         );
         assert_eq!(
-            BrokerUrl::parse("https://[::1]:9").unwrap(),
+            BrokerUrl::parse("https://[::1]:9")?,
             BrokerUrl {
                 host: "::1".to_owned(),
                 port: 9
             }
         );
+        Ok(())
     }
 
     #[test]
-    fn a_url_that_is_not_plain_https_is_refused() {
+    fn a_url_that_is_not_plain_https_is_refused() -> anyhow::Result<()> {
         for bad in [
             "http://h",
             "h:443",
@@ -257,62 +259,65 @@ mod tests {
         ] {
             assert!(matches!(BrokerUrl::parse(bad), Err(ConfigError::BadUrl(_))), "{bad}");
         }
+        Ok(())
     }
 
     #[test]
-    fn the_authority_keeps_brackets_on_an_ipv6_host() {
-        assert_eq!(BrokerUrl::parse("https://[::1]:9").unwrap().authority(), "[::1]:9");
-        assert_eq!(
-            BrokerUrl::parse("https://h.example").unwrap().authority(),
-            "h.example:443"
-        );
+    fn the_authority_keeps_brackets_on_an_ipv6_host() -> anyhow::Result<()> {
+        assert_eq!(BrokerUrl::parse("https://[::1]:9")?.authority(), "[::1]:9");
+        assert_eq!(BrokerUrl::parse("https://h.example")?.authority(), "h.example:443");
+        Ok(())
     }
 
     #[test]
-    fn no_flag_and_no_variable_is_the_local_transport() {
+    fn no_flag_and_no_variable_is_the_local_transport() -> anyhow::Result<()> {
         assert!(matches!(
             Transport::resolve(&RemoteFlags::default(), Some("/run/sandyd.sock".as_ref())),
             Ok(Transport::Local)
         ));
+        Ok(())
     }
 
     #[test]
-    fn a_complete_remote_configuration_is_remote_and_needs_no_local_socket() {
-        let t = Transport::resolve(&flags("https://h:1"), None).unwrap();
+    fn a_complete_remote_configuration_is_remote_and_needs_no_local_socket() -> anyhow::Result<()> {
+        let t = Transport::resolve(&flags("https://h:1"), None)?;
         assert!(matches!(t, Transport::Remote(_)));
         // An empty $SANDY_SOCK is unset.
         assert!(Transport::resolve(&flags("https://h:1"), Some("".as_ref())).is_ok());
+        Ok(())
     }
 
     #[test]
-    fn remote_flags_and_a_local_socket_are_ambiguous() {
+    fn remote_flags_and_a_local_socket_are_ambiguous() -> anyhow::Result<()> {
         assert_eq!(
-            Transport::resolve(&flags("https://h:1"), Some("/s".as_ref())).unwrap_err(),
-            ConfigError::BothTransports
+            Transport::resolve(&flags("https://h:1"), Some("/s".as_ref())).err(),
+            Some(ConfigError::BothTransports)
         );
+        Ok(())
     }
 
     #[test]
-    fn the_pin_and_exactly_one_identity_source_are_required() {
+    fn the_pin_and_exactly_one_identity_source_are_required() -> anyhow::Result<()> {
         let mut f = flags("https://h");
         f.broker_fingerprint = None;
-        assert_eq!(Transport::resolve(&f, None).unwrap_err(), ConfigError::NoFingerprint);
+        assert_eq!(Transport::resolve(&f, None).err(), Some(ConfigError::NoFingerprint));
         let mut f = flags("https://h");
         f.broker_fingerprint = Some("zz".repeat(32));
-        assert_eq!(Transport::resolve(&f, None).unwrap_err(), ConfigError::BadFingerprint);
+        assert_eq!(Transport::resolve(&f, None).err(), Some(ConfigError::BadFingerprint));
         let mut f = flags("https://h");
         f.identity_dir = None;
-        assert_eq!(Transport::resolve(&f, None).unwrap_err(), ConfigError::IdentitySource);
+        assert_eq!(Transport::resolve(&f, None).err(), Some(ConfigError::IdentitySource));
         let mut f = flags("https://h");
         f.identity_cmd = Some("issue".to_owned());
-        assert_eq!(Transport::resolve(&f, None).unwrap_err(), ConfigError::IdentitySource);
+        assert_eq!(Transport::resolve(&f, None).err(), Some(ConfigError::IdentitySource));
         let mut f = flags("https://h");
         f.broker = None;
-        assert_eq!(Transport::resolve(&f, None).unwrap_err(), ConfigError::NoBroker);
+        assert_eq!(Transport::resolve(&f, None).err(), Some(ConfigError::NoBroker));
+        Ok(())
     }
 
     #[test]
-    fn the_environment_fills_only_what_the_command_line_left_out() {
+    fn the_environment_fills_only_what_the_command_line_left_out() -> anyhow::Result<()> {
         let env = |name: &str| match name {
             "SANDY_BROKER_URL" => Some(OsString::from("https://from-env")),
             "SANDY_BROKER_FINGERPRINT" => Some(OsString::from("")),
@@ -328,5 +333,17 @@ mod tests {
         assert_eq!(merged.broker_fingerprint, None, "an empty variable is unset");
         assert_eq!(merged.identity_dir, Some(PathBuf::from("/env-id")));
         assert_eq!(merged.identity_cmd, None, "no variable carries the command");
+        Ok(())
+    }
+
+    /// Lossy, not dropped: a value that is not text must fail the URL check, never read as "no remote".
+    #[cfg(unix)]
+    #[test]
+    fn a_broker_url_that_is_not_text_is_kept_so_it_is_refused() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let env = |name: &str| (name == "SANDY_BROKER_URL").then(|| OsString::from_vec(vec![0x68, 0xff, 0xfe]));
+        let flags = RemoteFlags::default().with_env(env);
+        assert!(flags.any());
+        assert!(matches!(Transport::resolve(&flags, None), Err(ConfigError::BadUrl(_))));
     }
 }

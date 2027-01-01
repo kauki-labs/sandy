@@ -375,3 +375,71 @@ async fn an_expired_certificate_is_refused_even_when_the_json_says_otherwise() -
     assert!(matches!(err, IdentityError::Expired), "{err}");
     Ok(())
 }
+
+/// After a timeout, a background child of the command is killed too, not only the direct child.
+#[tokio::test]
+async fn a_timeout_kills_the_commands_descendants() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pidfile = dir.path().join("pid");
+    let cmd = script(
+        dir.path(),
+        "slow",
+        &format!("sleep 40 &\necho $! > '{}'\nwait", pidfile.display()),
+    )?;
+    let err = run(
+        cmd,
+        Limits {
+            timeout: Duration::from_millis(600),
+            max_bytes: 2048,
+        },
+    )
+    .await
+    .err()
+    .context("times out")?;
+    assert!(matches!(err, IdentityError::TimedOut(_)), "{err}");
+    let pid = std::fs::read_to_string(&pidfile)?.trim().to_owned();
+    let mut gone = false;
+    for _ in 0..50 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        if !alive.success() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the descendant {pid} outlived the timeout");
+    Ok(())
+}
+
+/// Dropping the load (an interrupt ends the future) still ends the command's whole group.
+#[tokio::test]
+async fn dropping_the_load_kills_the_commands_group() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pidfile = dir.path().join("pid");
+    let cmd = script(
+        dir.path(),
+        "slow",
+        &format!("sleep 40 &\necho $! > '{}'\nwait", pidfile.display()),
+    )?;
+    let source = IdentitySource::Command(cmd);
+    let load_fut = load(&source, Limits::default(), now());
+    let _ = tokio::time::timeout(Duration::from_millis(600), load_fut).await;
+    let pid = std::fs::read_to_string(&pidfile)?.trim().to_owned();
+    let mut gone = false;
+    for _ in 0..50 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        if !alive.success() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the descendant {pid} outlived the dropped load");
+    Ok(())
+}

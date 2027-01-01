@@ -28,6 +28,16 @@ use sandy::{EgressRule, Input, Output, PlanError, SecretRef, SecretSource};
 /// (manifest-parity #496) reuses this validation from the `sandy` bin crate,
 /// which only sees this library crate's `pub` surface, not `pub(crate)`.
 pub fn parse_input(raw: &str, index: usize) -> Result<Input, PlanError> {
+    parse_input_with(raw, index, resolve_input_host)
+}
+
+/// [`parse_input`] for remote mode: the host path names a file on the broker host, so it is kept exactly as typed
+/// (no symlink resolution against the CLI host's filesystem).
+pub fn parse_input_unresolved(raw: &str, index: usize) -> Result<Input, PlanError> {
+    parse_input_with(raw, index, |host| PathBuf::from(host))
+}
+
+fn parse_input_with(raw: &str, index: usize, host_path: fn(&str) -> PathBuf) -> Result<Input, PlanError> {
     let invalid = || PlanError::Invalid(format!("--input `{raw}` must be HOST:NAME or HOST:/guest/path"));
     let (host, spec) = raw.rsplit_once(':').ok_or_else(invalid)?;
     if host.is_empty() || spec.is_empty() {
@@ -41,7 +51,7 @@ pub fn parse_input(raw: &str, index: usize) -> Result<Input, PlanError> {
         })?;
         return Ok(Input {
             root: None,
-            host: resolve_input_host(host),
+            host: host_path(host),
             name: format!("in{index}"),
             guest_path: Some(PathBuf::from(spec)),
         });
@@ -51,10 +61,27 @@ pub fn parse_input(raw: &str, index: usize) -> Result<Input, PlanError> {
     }
     Ok(Input {
         root: None,
-        host: resolve_input_host(host),
+        host: host_path(host),
         name: spec.to_string(),
         guest_path: None,
     })
+}
+
+/// A path that names a file on the broker host must be absolute and hold no `..` (broker-api decision 4); it is
+/// never joined to the CLI's working directory.
+///
+/// # Errors
+/// [`PlanError::Invalid`] naming the path.
+pub fn require_broker_path(path: &std::path::Path) -> Result<(), PlanError> {
+    use std::path::Component;
+    if path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir)) {
+        Ok(())
+    } else {
+        Err(PlanError::Invalid(format!(
+            "{}: a broker path must be absolute with no `..` component",
+            path.display()
+        )))
+    }
 }
 
 /// The host path of an input as the stage opens it. The stage refuses a symlink there (#618): it cannot tell a link the
@@ -227,7 +254,41 @@ pub fn egress_policy(allow: &[String]) -> Result<Option<sandy_control_proto::Egr
 mod tests {
     use sandy::{PlanError, SecretSource};
 
-    use super::{egress_policy, parse_allow, parse_env, parse_input, parse_output, parse_secret};
+    use super::{
+        egress_policy, parse_allow, parse_env, parse_input, parse_input_unresolved, parse_output, parse_secret,
+        require_broker_path,
+    };
+
+    /// Remote mode: the path names a file on the broker host, so a link of the same name on the CLI host is not
+    /// followed.
+    #[test]
+    fn a_remote_input_path_is_not_resolved_on_the_cli_host() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"x")?;
+        let link = dir.path().join("result");
+        std::os::unix::fs::symlink(&real, &link)?;
+
+        let input = parse_input_unresolved(&format!("{}:data", link.display()), 0)?;
+
+        assert_eq!(input.host, link);
+        Ok(())
+    }
+
+    #[test]
+    fn a_broker_path_is_absolute_without_dot_dot() -> anyhow::Result<()> {
+        require_broker_path(std::path::Path::new("/srv/jobs/data"))?;
+        for bad in ["data", "./data", "/srv/../etc/passwd", "../x"] {
+            assert!(
+                matches!(
+                    require_broker_path(std::path::Path::new(bad)),
+                    Err(PlanError::Invalid(_))
+                ),
+                "{bad}"
+            );
+        }
+        Ok(())
+    }
 
     /// #618: the stage refuses an input that is a symlink, so `--input` resolves a link the user typed (a nix
     /// `result`, say) itself, once, before the path reaches the stage.

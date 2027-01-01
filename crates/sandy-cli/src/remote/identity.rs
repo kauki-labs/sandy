@@ -131,6 +131,17 @@ pub async fn load(source: &IdentitySource, limits: Limits, now: OffsetDateTime) 
     }
 }
 
+/// Kills a process group on drop: nothing the identity command started outlives the load.
+struct GroupKill(Option<rustix::process::Pid>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 async fn from_command(line: &str, limits: Limits, now: OffsetDateTime) -> Result<TlsIdentity, IdentityError> {
     // No shell: the line is split into an argv and run directly, so a metacharacter is just a character.
     let argv = shlex::split(line)
@@ -150,6 +161,8 @@ async fn from_command(line: &str, limits: Limits, now: OffsetDateTime) -> Result
     let group = child
         .id()
         .and_then(|pid| rustix::process::Pid::from_raw(pid.cast_signed()));
+    // Dropped on every exit, including a cancelled future, so nothing the command started outlives the load.
+    let _group_kill = GroupKill(group);
     let mut stdout = child
         .stdout
         .take()
@@ -197,10 +210,6 @@ async fn from_command(line: &str, limits: Limits, now: OffsetDateTime) -> Result
             },
         }
     };
-    // Nothing the command started outlives the load, on success or failure.
-    if let Some(pid) = group {
-        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-    }
     let _ = child.kill().await;
     outcome?;
     if out.len() > limits.max_bytes {
