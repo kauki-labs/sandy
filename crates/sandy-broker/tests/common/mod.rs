@@ -46,6 +46,181 @@ pub struct Mtls {
     pub broker: Fingerprint,
     /// One generated identity per client id.
     pub identities: Vec<(String, TlsIdentity)>,
+    /// The client CA side, when [`Opts::pki`] is set.
+    pub pki: Option<Pki>,
+}
+
+/// The operator URIs the [`Opts::pki`] fixture has records for.
+pub const ALICE: &str = "spiffe://kauki.xyz/operator/alice";
+pub const BOB: &str = "spiffe://kauki.xyz/operator/bob";
+
+/// The two roots of the fixture's client CA file (decision 11: a rotation runs two).
+pub struct Pki {
+    pub ca1: rcgen::Issuer<'static, rcgen::KeyPair>,
+    pub ca2: rcgen::Issuer<'static, rcgen::KeyPair>,
+    pub ca_file: std::path::PathBuf,
+}
+
+/// Throwaway certificates for the client-CA tests (decision 11). Keys stay in memory; only public roots are written to
+/// the test's temp dir.
+pub mod pki {
+    use anyhow::Result;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    pub struct Minted {
+        pub der: CertificateDer<'static>,
+        params: rcgen::CertificateParams,
+        key: rcgen::KeyPair,
+    }
+
+    impl Minted {
+        pub fn key_der(&self) -> PrivateKeyDer<'static> {
+            PrivateKeyDer::Pkcs8(self.key.serialize_der().into())
+        }
+
+        pub fn into_issuer(self) -> rcgen::Issuer<'static, rcgen::KeyPair> {
+            rcgen::Issuer::new(self.params, self.key)
+        }
+    }
+
+    /// A self-signed CA root.
+    pub fn root(cn: &str) -> Result<Minted> {
+        let key = rcgen::KeyPair::generate()?;
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+        params.distinguished_name.push(rcgen::DnType::CommonName, cn);
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let der = params.self_signed(&key)?.der().clone();
+        Ok(Minted { der, params, key })
+    }
+
+    fn leaf_params(sans: Vec<rcgen::SanType>) -> Result<rcgen::CertificateParams> {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
+        params.distinguished_name.push(rcgen::DnType::CommonName, "leaf");
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        params.subject_alt_names = sans;
+        Ok(params)
+    }
+
+    pub fn uri(s: &str) -> Result<rcgen::SanType> {
+        Ok(rcgen::SanType::URI(s.try_into()?))
+    }
+
+    /// A client-auth leaf signed by `issuer` carrying `sans`; `edit` adjusts it before signing.
+    pub fn issue(
+        issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+        sans: Vec<rcgen::SanType>,
+        edit: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> Result<Minted> {
+        let key = rcgen::KeyPair::generate()?;
+        let mut params = leaf_params(sans)?;
+        edit(&mut params);
+        let der = params.signed_by(&key, issuer)?.der().clone();
+        Ok(Minted { der, params, key })
+    }
+
+    /// A client-auth leaf whose one SAN is the URI `s`.
+    pub fn operator(issuer: &rcgen::Issuer<'_, rcgen::KeyPair>, s: &str) -> Result<Minted> {
+        issue(issuer, vec![uri(s)?], |_| {})
+    }
+
+    /// A self-signed client-auth certificate carrying `sans`, for pinning.
+    pub fn self_signed(sans: Vec<rcgen::SanType>) -> Result<Minted> {
+        let key = rcgen::KeyPair::generate()?;
+        let params = leaf_params(sans)?;
+        let der = params.self_signed(&key)?.der().clone();
+        Ok(Minted { der, params, key })
+    }
+
+    pub fn cert_pem(der: &[u8]) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let lines: Vec<String> = b64
+            .as_bytes()
+            .chunks(64)
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            lines.join("\n")
+        )
+    }
+
+    pub fn fingerprint(der: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(der))
+    }
+}
+
+/// Pins the broker's certificate by fingerprint, for a client that presents a CA-issued chain.
+#[derive(Debug)]
+struct PinBroker(String, Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for PinBroker {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if pki::fingerprint(end_entity) == self.0 {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("not the broker".to_owned()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.1.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.1.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.1.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Open a TLS connection to `addr` presenting `chain` (leaf first) and `key`, pinning `broker`.
+pub async fn connect_chain(
+    addr: std::net::SocketAddr,
+    broker: Fingerprint,
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<Box<dyn Conn>> {
+    // The broker's start installed the process provider.
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .context("a crypto provider is installed")?;
+    let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinBroker(broker.to_hex(), provider)))
+        .with_client_auth_cert(chain, key)?;
+    let stream = tokio::net::TcpStream::connect(addr).await?;
+    let name = rustls::pki_types::ServerName::IpAddress(addr.ip().into());
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(name, stream)
+        .await
+        .context("TLS handshake")?;
+    Ok(Box::new(tls))
 }
 
 impl Mtls {
@@ -76,6 +251,25 @@ impl Mtls {
     ) -> Result<(u16, Value)> {
         let mut conn = self.connect(self.identity(client)).await?;
         http_over(&mut conn, method, path, body.as_ref(), bearer, true).await
+    }
+
+    /// Open a TLS connection presenting `leaf` (and `intermediates` after it), pinning the broker.
+    pub async fn connect_leaf(&self, leaf: &pki::Minted, intermediates: &[&pki::Minted]) -> Result<Box<dyn Conn>> {
+        let mut chain = vec![leaf.der.clone()];
+        chain.extend(intermediates.iter().map(|m| m.der.clone()));
+        connect_chain(self.addr, self.broker, chain, leaf.key_der()).await
+    }
+
+    /// One request presenting `leaf`, on its own connection.
+    pub async fn call_leaf(
+        &self,
+        leaf: &pki::Minted,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Value)> {
+        let mut conn = self.connect_leaf(leaf, &[]).await?;
+        http_over(&mut conn, method, path, body.as_ref(), None, true).await
     }
 }
 
@@ -194,6 +388,9 @@ pub struct Opts {
     pub mtls: bool,
     /// With `mtls`: the `not_after` (unix seconds) of client `c`'s pin.
     pub mtls_not_after_c: Option<u64>,
+    /// With `mtls`: also a client CA file of two roots and operator records [`ALICE`] (trusted, `root_a`) and [`BOB`]
+    /// (untrusted), beside the pinned clients (decision 11).
+    pub pki: bool,
 }
 
 impl Default for Opts {
@@ -213,6 +410,7 @@ impl Default for Opts {
             remote_acp_vm_host: false,
             mtls: false,
             mtls_not_after_c: None,
+            pki: false,
         }
     }
 }
@@ -221,6 +419,7 @@ pub fn client(id: &str, token: &str, max: IsolationClass, roots: Vec<std::path::
     Client {
         certs: Vec::new(),
         id: id.to_owned(),
+        uri: None,
         token_sha256: hex::encode(Sha256::digest(token.as_bytes())),
         max_isolation_class: max,
         max_environments: 4,
@@ -433,10 +632,34 @@ async fn build(
             identities.push((client.id.clone(), identity));
         }
     }
+    let pki = if opts.mtls && opts.pki {
+        let (ca1, ca2) = (pki::root("apps-ca-1")?, pki::root("apps-ca-2")?);
+        let ca_file = dir.path().join("client-ca.pem");
+        std::fs::write(
+            &ca_file,
+            format!("{}{}", pki::cert_pem(&ca1.der), pki::cert_pem(&ca2.der)),
+        )?;
+        let operator = |uri: &str, max, roots| Client {
+            id: String::new(),
+            uri: Some(uri.to_owned()),
+            token_sha256: String::new(),
+            ..client("unused", "unused", max, roots)
+        };
+        clients.push(operator(ALICE, IsolationClass::Trusted, vec![root_a.clone()]));
+        clients.push(operator(BOB, IsolationClass::Untrusted, vec![]));
+        Some(Pki {
+            ca1: ca1.into_issuer(),
+            ca2: ca2.into_issuer(),
+            ca_file,
+        })
+    } else {
+        None
+    };
     let broker = serve_with_tuning(
         BrokerConfig {
             tls: opts.mtls.then(|| TlsConfig {
                 identity_dir: dir.path().join("broker-tls"),
+                client_ca: pki.as_ref().map(|p| p.ca_file.clone()),
             }),
             control_socket: socket,
             rpc_deadline: std::time::Duration::from_secs(30),
@@ -461,6 +684,7 @@ async fn build(
             addr: std::net::SocketAddr::from(([127, 0, 0, 1], broker.addr.port())),
             broker: Fingerprint::from_hex(fingerprint)?,
             identities,
+            pki,
         }),
         _ => None,
     };

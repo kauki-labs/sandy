@@ -93,6 +93,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
   "ring",
 ] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# The broker reads an operator leaf's URI SANs, EKU and notAfter (broker-api.md decision 11). Already locked via rcgen.
+x509-parser = "0.18"
 
 # sandyd's job state store (#212, B1): vendored SQLite, no system dependency,
 # synchronous API wrapped in spawn_blocking (docs/decisions/sandyd.md §4).

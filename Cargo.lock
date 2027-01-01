@@ -2413,6 +2413,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rcgen",
  "reqwest",
  "rustls",
  "sandy-conn",
@@ -2433,6 +2434,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "x509-parser",
 ]
 
 [[package]]
@@ -2495,6 +2497,7 @@ name = "sandy-conn"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "fs2",
  "rcgen",
  "rustix",

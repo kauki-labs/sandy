@@ -48,6 +48,7 @@ tokio-vsock.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+base64.workspace = true
 sandy-control-proto.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = [

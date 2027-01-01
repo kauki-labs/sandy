@@ -1,5 +1,6 @@
-//! Authentication against the clients file: a bearer token over loopback, or a pinned certificate over mutual TLS
-//! (`docs/decisions/broker-api.md` decisions 2 and 10).
+//! Authentication against the clients file: a bearer token over loopback, a pinned certificate over mutual TLS, or an
+//! operator certificate from the client CA mapped by its SPIFFE URI (`docs/decisions/broker-api.md` decisions 2, 10
+//! and 11).
 
 use std::collections::{HashMap, HashSet};
 
@@ -72,6 +73,12 @@ impl Pins {
             .collect()
     }
 
+    /// Whether `fingerprint` is pinned to any client, its pin expired or not: such a certificate takes the pin path
+    /// only (decision 11).
+    pub(crate) fn contains(&self, fingerprint: &Fingerprint) -> bool {
+        self.0.contains_key(fingerprint)
+    }
+
     /// The client `fingerprint` is pinned to, unless its pin is past `not_after` at `now`. Checked on every request,
     /// so a request made after the deadline is refused, a new request on an existing connection included. An attach
     /// stream re-checks it on a timer (`attach::PIN_CHECK`). The fingerprint is a hash of a public
@@ -89,6 +96,79 @@ impl Pins {
             return None;
         }
         clients.get(pin.client)
+    }
+}
+
+/// The URI prefix an operator SAN must start with (decision 11). Other roles sharing the CA (runners) carry other
+/// prefixes.
+pub(crate) const OPERATOR_PREFIX: &str = "spiffe://kauki.xyz/operator/";
+
+/// Operator records by their whole URI (decision 11). Built from the clients whose `uri` is set.
+#[derive(Debug, Default)]
+pub(crate) struct Operators(HashMap<String, usize>);
+
+impl Operators {
+    pub(crate) fn build(clients: &[Client]) -> Self {
+        Self(
+            clients
+                .iter()
+                .enumerate()
+                .filter_map(|(index, c)| Some((c.uri.clone()?, index)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The client a chain-verified leaf (DER) maps to, and the leaf's `notAfter` in unix seconds. `None` refuses it.
+    ///
+    /// Decision 11: the leaf must list the client-auth EKU (webpki passes a leaf with no EKU extension at all), carry
+    /// exactly one URI SAN starting with [`OPERATOR_PREFIX`], and that whole URI must equal a record's `uri` byte for
+    /// byte. Other SAN types and URIs with another prefix are ignored. No case folding, normalisation or prefix match.
+    pub(crate) fn leaf(&self, der: &[u8]) -> Option<(usize, u64)> {
+        let cert = parse_whole(der)?;
+        if !cert.extended_key_usage().ok()??.value.client_auth {
+            return None;
+        }
+        let san = cert.subject_alternative_name().ok()??;
+        let mut operator = operator_uris(&san.value.general_names);
+        let uri = operator.next()?;
+        if operator.next().is_some() {
+            return None;
+        }
+        let client = *self.0.get(uri)?;
+        let not_after = u64::try_from(cert.validity().not_after.timestamp()).ok()?;
+        Some((client, not_after))
+    }
+}
+
+/// The certificate in `der`, refused when anything follows it.
+fn parse_whole(der: &[u8]) -> Option<x509_parser::certificate::X509Certificate<'_>> {
+    match x509_parser::parse_x509_certificate(der) {
+        Ok(([], cert)) => Some(cert),
+        _ => None,
+    }
+}
+
+fn operator_uris<'a>(names: &'a [x509_parser::extensions::GeneralName<'a>]) -> impl Iterator<Item = &'a str> {
+    names.iter().filter_map(|name| match name {
+        x509_parser::extensions::GeneralName::URI(uri) if uri.starts_with(OPERATOR_PREFIX) => Some(*uri),
+        _ => None,
+    })
+}
+
+/// Whether a leaf carries at least one operator URI SAN. A leaf or SAN extension that does not parse counts as
+/// carrying one, so the caller refuses it (decision 11: a pinned certificate with an operator URI is refused).
+pub(crate) fn carries_operator_uri(der: &[u8]) -> bool {
+    let Some(cert) = parse_whole(der) else {
+        return true;
+    };
+    match cert.subject_alternative_name() {
+        Ok(None) => false,
+        Ok(Some(san)) => operator_uris(&san.value.general_names).next().is_some(),
+        Err(_) => true,
     }
 }
 
@@ -121,6 +201,14 @@ pub(crate) fn resolve<'a>(
     match peer {
         Peer::Bearer => authenticate(clients, authorization),
         Peer::Cert(fingerprint) => pins.client(clients, &fingerprint, now),
+        // Decision 11: the leaf's notAfter bounds every request; an unreadable clock refuses, as for a pin.
+        Peer::Operator { client, not_after } => {
+            if now? > not_after {
+                return None;
+            }
+            clients.get(client)
+        }
+        Peer::Refused => None,
     }
 }
 
@@ -149,6 +237,7 @@ mod tests {
     fn client(id: &str, token: &str, pin: u8, not_after: Option<u64>) -> Client {
         Client {
             id: id.to_owned(),
+            uri: None,
             token_sha256: token_hash(token),
             certs: vec![CertPin {
                 sha256: hex::encode([pin; 32]),
@@ -291,5 +380,137 @@ mod tests {
             Pins::build(&[client_pinned_to("t", &"+0".repeat(32))]).is_err(),
             "a plus sign is not a digit"
         );
+    }
+
+    const ALICE: &str = "spiffe://kauki.xyz/operator/alice";
+    const BOB: &str = "spiffe://kauki.xyz/operator/bob";
+
+    fn operator_client(uri: &str) -> Client {
+        Client {
+            uri: Some(uri.to_owned()),
+            certs: Vec::new(),
+            token_sha256: String::new(),
+            ..client(uri, "t", 0, None)
+        }
+    }
+
+    /// A self-signed leaf: the chain is checked at the handshake, so the mapping reads only the leaf.
+    fn leaf(sans: Vec<rcgen::SanType>, edit: impl FnOnce(&mut rcgen::CertificateParams)) -> Vec<u8> {
+        let key = rcgen::KeyPair::generate().expect("a key");
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        params.subject_alt_names = sans;
+        params.not_after = rcgen::date_time_ymd(2100, 1, 1);
+        edit(&mut params);
+        params.self_signed(&key).expect("a certificate").der().to_vec()
+    }
+
+    fn uri(s: &str) -> rcgen::SanType {
+        rcgen::SanType::URI(s.try_into().expect("IA5"))
+    }
+
+    /// Decision 11's mapping, at the unit: exactly one operator URI SAN, equal byte for byte to a record, with the
+    /// client-auth EKU listed. Other SAN types and other-prefix URIs are ignored; anything else refuses.
+    #[test]
+    fn only_one_operator_uri_equal_to_a_record_maps_to_a_client() {
+        let clients = [
+            client("pinned", "t", 1, None),
+            operator_client(ALICE),
+            operator_client(BOB),
+        ];
+        let operators = Operators::build(&clients);
+        let map = |der: &[u8]| operators.leaf(der).map(|(i, _)| clients[i].id.as_str());
+        let dns = |s: &str| rcgen::SanType::DnsName(s.try_into().expect("IA5"));
+        let email = |s: &str| rcgen::SanType::Rfc822Name(s.try_into().expect("IA5"));
+
+        assert_eq!(map(&leaf(vec![uri(ALICE)], |_| {})), Some(ALICE));
+        assert_eq!(map(&leaf(vec![uri(BOB)], |_| {})), Some(BOB));
+        assert_eq!(
+            map(&leaf(
+                vec![uri("spiffe://kauki.xyz/runner/x"), dns("a.example"), uri(ALICE)],
+                |_| {}
+            )),
+            Some(ALICE),
+            "other SAN types and other prefixes are ignored"
+        );
+        assert_eq!(
+            operators.leaf(&leaf(vec![uri(ALICE)], |_| {})).map(|(_, t)| t),
+            Some(4_102_444_800),
+            "notAfter is the leaf's, in unix seconds"
+        );
+
+        let refused = [
+            ("no SAN", leaf(vec![], |_| {})),
+            ("a runner URI", leaf(vec![uri("spiffe://kauki.xyz/runner/x")], |_| {})),
+            ("two operator URIs", leaf(vec![uri(ALICE), uri(BOB)], |_| {})),
+            ("one operator URI twice", leaf(vec![uri(ALICE), uri(ALICE)], |_| {})),
+            ("extends", leaf(vec![uri(&format!("{ALICE}-evil"))], |_| {})),
+            ("a child", leaf(vec![uri(&format!("{ALICE}/x"))], |_| {})),
+            ("embeds", leaf(vec![uri(&format!("x{ALICE}"))], |_| {})),
+            ("case", leaf(vec![uri("spiffe://kauki.xyz/operator/ALICE")], |_| {})),
+            ("trailing slash", leaf(vec![uri(&format!("{ALICE}/"))], |_| {})),
+            (
+                "userinfo",
+                leaf(vec![uri("spiffe://a@kauki.xyz/operator/alice")], |_| {}),
+            ),
+            ("port", leaf(vec![uri("spiffe://kauki.xyz:1/operator/alice")], |_| {})),
+            (
+                "percent",
+                leaf(vec![uri("spiffe://kauki.xyz/operator/%61lice")], |_| {}),
+            ),
+            ("DNS SAN", leaf(vec![dns(ALICE)], |_| {})),
+            ("email SAN", leaf(vec![email(ALICE)], |_| {})),
+            (
+                "no record",
+                leaf(vec![uri("spiffe://kauki.xyz/operator/carol")], |_| {}),
+            ),
+            ("no EKU", leaf(vec![uri(ALICE)], |p| p.extended_key_usages = vec![])),
+            (
+                "serverAuth only",
+                leaf(vec![uri(ALICE)], |p| {
+                    p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+                }),
+            ),
+            ("not a certificate", b"garbage".to_vec()),
+        ];
+        for (name, der) in &refused {
+            assert_eq!(map(der), None, "{name}");
+        }
+        let mut trailing = leaf(vec![uri(ALICE)], |_| {});
+        trailing.push(0);
+        assert_eq!(map(&trailing), None, "bytes after the certificate");
+    }
+
+    /// A pinned leaf counts as carrying an operator URI when any URI SAN has the prefix, or when it does not parse.
+    #[test]
+    fn a_leaf_carries_an_operator_uri_when_any_san_has_the_prefix() {
+        assert!(carries_operator_uri(&leaf(vec![uri(ALICE)], |_| {})));
+        assert!(carries_operator_uri(&leaf(
+            vec![uri("spiffe://kauki.xyz/runner/x"), uri(BOB)],
+            |_| {}
+        )));
+        assert!(carries_operator_uri(b"garbage"), "an unparsable leaf fails closed");
+        assert!(!carries_operator_uri(&leaf(vec![], |_| {})));
+        assert!(!carries_operator_uri(&leaf(
+            vec![uri("spiffe://kauki.xyz/runner/x")],
+            |_| {}
+        )));
+    }
+
+    /// An operator connection is refused past its leaf's notAfter and on an unreadable clock, and valid up to and
+    /// including notAfter. The header is not read.
+    #[test]
+    fn an_operator_peer_ends_at_not_after_and_on_an_unreadable_clock() {
+        let clients = [operator_client(ALICE)];
+        let pins = Pins::build(&clients).expect("no pins");
+        let peer = Peer::Operator {
+            client: 0,
+            not_after: 100,
+        };
+        let id = |now| resolve(&clients, &pins, peer, Some("Bearer t"), now).map(|c| c.id.as_str());
+        assert_eq!(id(Some(100)), Some(ALICE));
+        assert_eq!(id(Some(101)), None);
+        assert_eq!(id(None), None);
+        assert!(resolve(&clients, &pins, Peer::Refused, Some("Bearer t"), Some(0)).is_none());
     }
 }
