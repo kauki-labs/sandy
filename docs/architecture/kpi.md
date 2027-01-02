@@ -194,6 +194,35 @@ cargo nextest run -p sandy-cli --features live -E 'not binary(~remote_host)'
 
 or run them deliberately with those two variables set.
 
+### Proxy credential chain (#1011)
+
+`live_proxy_credential` runs the chain end to end against a hosted broker: operator certificate, `sandy --broker`,
+broker, executor, guest behind the egress proxy. Its module docs (`crates/sandy-cli/src/bin/live_proxy_credential/`)
+list every variable and what each scenario proves. It needs `SANDY_LIVE=1` and never runs in the default nextest run.
+The identity command runs once (one browser login); every job shares that certificate and one guest image.
+
+```sh
+cargo build -p sandy-cli --bin sandy --bin live_proxy_credential
+SANDY_LIVE=1 target/debug/live_proxy_credential --quick   # refusal and bypass, under a minute warm
+SANDY_LIVE=1 target/debug/live_proxy_credential           # all six
+```
+
+- `revocation` needs `SANDY_LIVE_REVOKE_CMD`, `SANDY_LIVE_RESTORE_CMD` (they remove and restore a dedicated test
+  operator's broker record and restart the broker) and that operator's certificate in `SANDY_LIVE_REVOKE_IDENTITY_DIR`.
+  It runs last and alone; the restart drops every open broker connection.
+  Its CLI call may exit band 2 or 3 (a handshake refusal is band 3); it passes only when the refusal is identified as
+  the broker rejecting the client certificate.
+- `stolen-cert` generates `sibling-issuer` in memory from a scratch CA; `expired` needs a fixture from the trusted
+  PKI (an operator certificate kept past its hour), else it is skipped. `other-operator`, `runner` and
+  `two-uris` cannot be issued by the operator PKI role, so `SANDY_LIVE_PKI_PROBE_CMD` asks the role to issue each
+  (case names as arguments, one `<case>=<http status>` line each on stdout) and requires `400` or `403`; without it
+  they are skipped. A fixture in `SANDY_LIVE_STOLEN_DIR/<case>/{cert,key}.pem` overrides either. The window bound is
+  `notAfter` minus the issue time, at most 3600 s.
+- `guest-hunt` reports each memory hit as pid, process, mapping, token family, length and sha256, never the value.
+  `SANDY_LIVE_KNOWN_CREDENTIAL_SHA256` (sha256 hex of credentials minted for the run) classes a hit as
+  `minted-credential` instead of `unknown-token-shaped`; either fails.
+- Exit `0` only when every selected scenario passed; `4` when nothing failed but a scenario was skipped.
+
 ## Planned: egress proxy
 
 The parity gate for the NIC-less guest with a vsock host proxy

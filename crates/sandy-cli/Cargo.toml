@@ -105,15 +105,18 @@ tokio = { workspace = true, features = [
   "process",
 ] }
 uuid.workspace = true
+# `live_proxy_credential` reads a certificate's SANs, issuer and validity to check stolen-cert fixtures.
+x509-parser.workspace = true
 # Wipes the identity command's output (the client key) on drop.
 zeroize.workspace = true
+# `live_proxy_credential` generates the `sibling-issuer` stolen-cert case from a scratch CA in memory.
+rcgen.workspace = true
 # Raw terminal mode for `sandy daemon attach` (#327): local stdin must be
 # unbuffered/unechoed while attached, restored on every exit path.
 rustix = { workspace = true, features = ["termios"] }
 
 [dev-dependencies]
 anyhow.workspace = true
-rcgen.workspace = true
 # Formats RFC 3339 times in the identity tests.
 time = { version = "0.3", features = ["formatting"] }
 base64.workspace = true
