@@ -873,14 +873,31 @@ mod tests {
             "OPENROUTER_BASE_URL",
             "http://127.0.0.1:3129/openrouter/api/v1".to_string()
         )));
-        assert!(vars.contains(&("ANTHROPIC_API_KEY", LLM_PROXY_PLACEHOLDER_KEY.to_string())));
-
-        let existing = llm_proxy_env(addr, |k| k == "ANTHROPIC_API_KEY");
+        assert!(vars.contains(&("ANTHROPIC_AUTH_TOKEN", LLM_PROXY_PLACEHOLDER_KEY.to_string())));
         assert!(
-            !existing.iter().any(|(k, _)| *k == "ANTHROPIC_API_KEY"),
-            "existing key must not be overwritten"
+            !vars.iter().any(|(k, _)| *k == "ANTHROPIC_API_KEY"),
+            "ANTHROPIC_API_KEY placeholder breaks headless Claude Code approval checks; use ANTHROPIC_AUTH_TOKEN"
         );
-        assert!(existing.iter().any(|(k, _)| *k == "OPENAI_API_KEY"));
+        assert!(vars.contains(&("OPENAI_API_KEY", LLM_PROXY_PLACEHOLDER_KEY.to_string())));
+        assert!(vars.contains(&("GEMINI_API_KEY", LLM_PROXY_PLACEHOLDER_KEY.to_string())));
+        assert!(vars.contains(&("OPENROUTER_API_KEY", LLM_PROXY_PLACEHOLDER_KEY.to_string())));
+
+        let existing_api_key = llm_proxy_env(addr, |k| k == "ANTHROPIC_API_KEY");
+        assert!(
+            !existing_api_key
+                .iter()
+                .any(|(k, _)| *k == "ANTHROPIC_API_KEY" || *k == "ANTHROPIC_AUTH_TOKEN"),
+            "explicit ANTHROPIC_API_KEY must not be overwritten or paired with ANTHROPIC_AUTH_TOKEN"
+        );
+        assert!(existing_api_key.iter().any(|(k, _)| *k == "OPENAI_API_KEY"));
+
+        let existing_auth_token = llm_proxy_env(addr, |k| k == "ANTHROPIC_AUTH_TOKEN");
+        assert!(
+            !existing_auth_token
+                .iter()
+                .any(|(k, _)| *k == "ANTHROPIC_API_KEY" || *k == "ANTHROPIC_AUTH_TOKEN"),
+            "explicit ANTHROPIC_AUTH_TOKEN must not be overwritten"
+        );
     }
 
     #[tokio::test]
