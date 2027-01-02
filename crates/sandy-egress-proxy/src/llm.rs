@@ -585,6 +585,24 @@ impl From<LlmRouteConfig> for LlmRoute {
     }
 }
 
+impl From<LlmSourceRoute> for LlmRoute {
+    fn from(route: LlmSourceRoute) -> Self {
+        Self::Source(route)
+    }
+}
+
+impl Serialize for LlmRoute {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::SecretFile(config) => config.serialize(serializer),
+            Self::Source(source) => source.serialize(serializer),
+        }
+    }
+}
+
 // Unknown fields are ignored, as `LlmRouteConfig` always has (INV-7).
 #[derive(Deserialize)]
 struct RawLlmRoute {

@@ -33,7 +33,6 @@ use sandy_api::{
     share::{GuestShareTransport, ShareSpec},
 };
 use sandy_conn::dial::UnixDialer;
-use sandy_egress_proxy::LlmRouteConfig;
 use uuid::Uuid;
 
 use crate::{
@@ -289,7 +288,7 @@ pub struct VfkitBackend {
     /// first one's live socket.
     service_used: AtomicBool,
     /// Host-side transparent LLM proxy routes forwarded to `sandy-egress-proxy` (INV-1, INV-5).
-    llm_routes: Vec<LlmRouteConfig>,
+    llm_routes: Vec<sandy_egress_proxy::LlmRoute>,
     /// A `delivery = proxy` run's credentials, leased by `sandy-egress-proxy` (INV-1, INV-4).
     proxy_credentials: Option<ProxyCredentials>,
     /// When set, the guest job runs behind `sandy-agent acp-bridge` on [`ACP_VSOCK_PORT`] and the
@@ -370,8 +369,11 @@ impl VfkitBackend {
     /// Requires `RunSpec::egress` to be `Some` (even an empty allow-list); otherwise [`run`](VirtualizationBackend::run)
     /// refuses fail-closed rather than silently dropping the routes.
     #[must_use]
-    pub fn with_llm_routes(mut self, routes: Vec<LlmRouteConfig>) -> Self {
-        self.llm_routes = routes;
+    pub fn with_llm_routes(
+        mut self,
+        routes: impl IntoIterator<Item = impl Into<sandy_egress_proxy::LlmRoute>>,
+    ) -> Self {
+        self.llm_routes = routes.into_iter().map(Into::into).collect();
         self
     }
 
@@ -963,6 +965,7 @@ mod tests {
     use anyhow::Context;
     use sandy::{Grants, Hypervisor, SecretRef, SecretSource, StoreBacking, parse_topology};
     use sandy_api::agent::AgentReport;
+    use sandy_egress_proxy::LlmRouteConfig;
 
     use super::*;
 
@@ -1379,7 +1382,8 @@ mod tests {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         assert_eq!(launch.credentials.as_ref(), Some(&credentials));
         assert_eq!(launch.llm_socket(), Some(llm.as_path()));
-        assert_eq!(launch.forge_targets(), credentials.repos.as_slice());
+        let expected_repos = credentials.forge.as_ref().map_or(&[][..], |f| f.repos.as_slice());
+        assert_eq!(launch.forge_targets(), expected_repos);
         let plain = VfkitBackend::new("vfkit").egress_launch(&allow, dir.path().join("eg.sock"), &program, || {
             Err(BackendError::Spawn("no LLM socket for a plain launch".to_owned()))
         });
