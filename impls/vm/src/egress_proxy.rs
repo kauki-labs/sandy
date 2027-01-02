@@ -94,7 +94,7 @@ pub(crate) struct EgressLaunch<'a> {
     /// How long the proxy has to print `READY`.
     pub(crate) ready_deadline: Duration,
     /// Host-side transparent LLM proxy routes (INV-1, INV-5).
-    pub(crate) llm_routes: Vec<sandy_egress_proxy::LlmRouteConfig>,
+    pub(crate) llm_routes: Vec<sandy_egress_proxy::LlmRoute>,
     /// Socket for LLM proxy under Unix listen mode.
     pub(crate) llm_socket: Option<PathBuf>,
     /// A `delivery = proxy` run's credentials: the proxy leases them before `READY` (INV-1, INV-4).
@@ -104,6 +104,29 @@ pub(crate) struct EgressLaunch<'a> {
     pub(crate) root_store_env: Vec<(&'static str, OsString)>,
     /// How long a stopped credentialed proxy has to release its leases after SIGTERM before SIGKILL.
     pub(crate) stop_grace: Duration,
+}
+
+/// What the forge route needs: broker target, repository targets, and narrowed permissions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeProxyTarget {
+    /// The broker target the forge lease is minted for.
+    pub target: String,
+    /// `<owner>/<repo>` of each repository the forge route serves; one owner.
+    pub repos: Vec<String>,
+    /// GitHub App permissions the lease is narrowed to; sent as given, never left out (the proxy's write gate is
+    /// `contents = write`, and a lease with no narrowing could be broader than the gate).
+    pub permissions: BTreeMap<String, String>,
+}
+
+/// A credential-broker route configuration for an LLM endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BrokerCredentialRoute {
+    /// Route path prefix (e.g. `"/anthropic"`).
+    pub prefix: String,
+    /// Credential source type expected by the broker (e.g. `"kv"`, `"kv-pool"`, `"openrouter"`).
+    pub source: String,
+    /// Target identifier passed to the broker (e.g. `"api.anthropic.com"`, `"llm.apps.int.kauki.xyz"`).
+    pub target: String,
 }
 
 /// A `delivery = proxy` run's credentials as the proxy's stdin envelope names them: paths and names, never a value
@@ -122,29 +145,48 @@ pub struct ProxyCredentials {
     pub run_id: String,
     /// The identity profile, forwarded to the broker for audit only.
     pub profile: Option<String>,
-    /// The broker target the forge lease is minted for.
-    pub target: String,
-    /// `<owner>/<repo>` of each repository the forge route serves; one owner.
-    pub repos: Vec<String>,
-    /// GitHub App permissions the lease is narrowed to; sent as given, never left out (the proxy's write gate is
-    /// `contents = write`, and a lease with no narrowing could be broader than the gate).
-    pub permissions: BTreeMap<String, String>,
+    /// Optional GitHub forge route target and narrowing.
+    pub forge: Option<ForgeProxyTarget>,
+    /// Sourced LLM routes whose credentials come from the broker.
+    pub llm_routes: Vec<BrokerCredentialRoute>,
     /// Longest the proxy holds the lease, in seconds; `None` for a run that may be attached (unlimited while
     /// attached), where the proxy's parent-death exit guards an orphan instead.
     pub max_run_secs: Option<u64>,
 }
 
 impl ProxyCredentials {
-    /// Leases the proxy fetches before `READY`, one broker call each: the forge lease.
-    const LEASES: u32 = 1;
+    /// Number of leases the proxy fetches before `READY`: 1 for forge (if present) + 1 per broker LLM route.
+    #[must_use]
+    pub fn lease_count(&self) -> u32 {
+        self.forge.is_some() as u32 + self.llm_routes.len() as u32
+    }
 
-    /// The `credentials` and `forge` objects of the proxy's stdin envelope.
-    fn envelope(&self) -> (serde_json::Value, serde_json::Value) {
-        let repositories: Vec<&str> = self
-            .repos
-            .iter()
-            .map(|repo| repo.rsplit_once('/').map_or(repo.as_str(), |(_, name)| name))
-            .collect();
+    /// The `credentials` and optional `forge` objects of the proxy's stdin envelope.
+    #[must_use]
+    pub fn envelope(&self) -> (serde_json::Value, Option<serde_json::Value>) {
+        let mut routes = Vec::new();
+        let mut forge_json = None;
+        if let Some(forge) = &self.forge {
+            let repositories: Vec<&str> = forge
+                .repos
+                .iter()
+                .map(|repo| repo.rsplit_once('/').map_or(repo.as_str(), |(_, name)| name))
+                .collect();
+            routes.push(serde_json::json!({
+                "prefix": FORGE_PREFIX,
+                "source": "github",
+                "target": forge.target,
+                "scope": {"repositories": repositories, "permissions": forge.permissions},
+            }));
+            forge_json = Some(serde_json::json!({ "targets": forge.repos }));
+        }
+        for llm_route in &self.llm_routes {
+            routes.push(serde_json::json!({
+                "prefix": llm_route.prefix,
+                "source": llm_route.source,
+                "target": llm_route.target,
+            }));
+        }
         let mut credentials = serde_json::json!({
             "broker_url": self.broker_url,
             "ca_path": self.ca_path,
@@ -152,17 +194,12 @@ impl ProxyCredentials {
             "client_key_path": self.client_key_path,
             "run_id": self.run_id,
             "profile": self.profile,
-            "routes": [{
-                "prefix": FORGE_PREFIX,
-                "source": "github",
-                "target": self.target,
-                "scope": {"repositories": repositories, "permissions": self.permissions},
-            }],
+            "routes": routes,
         });
         if let (Some(secs), Some(object)) = (self.max_run_secs, credentials.as_object_mut()) {
             object.insert("max_run_secs".to_owned(), secs.into());
         }
-        (credentials, serde_json::json!({ "targets": self.repos }))
+        (credentials, forge_json)
     }
 }
 
@@ -201,7 +238,7 @@ impl<'a> EgressLaunch<'a> {
             .into_iter()
             .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
             .collect();
-        self.stop_grace = STOP_GRACE_PER_LEASE * ProxyCredentials::LEASES + STOP_GRACE_MARGIN;
+        self.stop_grace = STOP_GRACE_PER_LEASE * credentials.lease_count() + STOP_GRACE_MARGIN;
         self.credentials = Some(credentials);
         self
     }
@@ -209,7 +246,7 @@ impl<'a> EgressLaunch<'a> {
     /// The whole wait for `READY`: [`Self::ready_deadline`], plus one broker call per lease the proxy fetches first.
     fn ready_wait(&self) -> Duration {
         match &self.credentials {
-            Some(_) => self.ready_deadline + BROKER_CALL_DEADLINE * ProxyCredentials::LEASES,
+            Some(creds) => self.ready_deadline + BROKER_CALL_DEADLINE * creds.lease_count(),
             None => self.ready_deadline,
         }
     }
@@ -221,12 +258,18 @@ impl<'a> EgressLaunch<'a> {
 
     /// The `<owner>/<repo>` targets the guest relay rewrites to the forge route.
     pub(crate) fn forge_targets(&self) -> &[String] {
-        self.credentials.as_ref().map_or(&[], |c| c.repos.as_slice())
+        self.credentials
+            .as_ref()
+            .and_then(|c| c.forge.as_ref())
+            .map_or(&[], |f| f.repos.as_slice())
     }
 
     /// Configure host-side LLM routes for the proxy.
-    pub(crate) fn with_llm_routes(mut self, routes: Vec<sandy_egress_proxy::LlmRouteConfig>) -> Self {
-        self.llm_routes = routes;
+    pub(crate) fn with_llm_routes(
+        mut self,
+        routes: impl IntoIterator<Item = impl Into<sandy_egress_proxy::LlmRoute>>,
+    ) -> Self {
+        self.llm_routes = routes.into_iter().map(Into::into).collect();
         self
     }
 
@@ -349,13 +392,21 @@ impl ProxyHandle {
                 "llm_routes": launch.llm_routes,
             })),
             Some(credentials) => {
-                let (credentials, forge) = credentials.envelope();
-                Ok(serde_json::json!({
-                    "allow": launch.policy,
-                    "llm_routes": launch.llm_routes,
-                    "credentials": credentials,
-                    "forge": forge,
-                }))
+                let (credentials_val, forge_val) = credentials.envelope();
+                let mut map = serde_json::Map::new();
+                map.insert(
+                    "allow".to_owned(),
+                    serde_json::to_value(launch.policy).map_err(|e| BackendError::Spawn(e.to_string()))?,
+                );
+                map.insert(
+                    "llm_routes".to_owned(),
+                    serde_json::to_value(&launch.llm_routes).map_err(|e| BackendError::Spawn(e.to_string()))?,
+                );
+                map.insert("credentials".to_owned(), credentials_val);
+                if let Some(forge) = forge_val {
+                    map.insert("forge".to_owned(), forge);
+                }
+                Ok(serde_json::Value::Object(map))
             }
         };
         let policy = envelope
@@ -849,12 +900,15 @@ pub(crate) mod tests {
             client_key_path: write("key.pem", KEY_CANARY)?,
             run_id: "job-1".to_owned(),
             profile: Some("dev".to_owned()),
-            target: "github-main".to_owned(),
-            repos: vec!["acme/widget".to_owned(), "acme/gadget".to_owned()],
-            permissions: [("contents", "read"), ("metadata", "read")]
-                .into_iter()
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
+            forge: Some(ForgeProxyTarget {
+                target: "github-main".to_owned(),
+                repos: vec!["acme/widget".to_owned(), "acme/gadget".to_owned()],
+                permissions: [("contents", "read"), ("metadata", "read")]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+            }),
+            llm_routes: Vec::new(),
             max_run_secs: None,
         })
     }
@@ -1479,6 +1533,101 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(status, Some(3));
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_credentials_should_emit_broker_llm_routes_and_omit_forge_when_none() -> anyhow::Result<()> {
+        let creds = ProxyCredentials {
+            broker_url: "https://broker.example:8443".to_owned(),
+            ca_path: PathBuf::from("/ca.pem"),
+            client_cert_path: PathBuf::from("/cert.pem"),
+            client_key_path: PathBuf::from("/key.pem"),
+            run_id: "run-42".to_owned(),
+            profile: Some("claude".to_owned()),
+            forge: None,
+            llm_routes: vec![
+                BrokerCredentialRoute {
+                    prefix: "/anthropic".to_owned(),
+                    source: "kv-pool".to_owned(),
+                    target: "api.anthropic.com".to_owned(),
+                },
+                BrokerCredentialRoute {
+                    prefix: "/openai".to_owned(),
+                    source: "kv".to_owned(),
+                    target: "llm.apps.int.kauki.xyz".to_owned(),
+                },
+            ],
+            max_run_secs: Some(3600),
+        };
+
+        assert_eq!(creds.lease_count(), 2);
+
+        let (credentials_val, forge_val) = creds.envelope();
+        assert!(
+            forge_val.is_none(),
+            "forge must be None when no forge target is configured"
+        );
+
+        let routes = credentials_val["routes"].as_array().expect("routes must be an array");
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0]["prefix"], "/anthropic");
+        assert_eq!(routes[0]["source"], "kv-pool");
+        assert_eq!(routes[0]["target"], "api.anthropic.com");
+        assert_eq!(routes[1]["prefix"], "/openai");
+        assert_eq!(routes[1]["source"], "kv");
+        assert_eq!(routes[1]["target"], "llm.apps.int.kauki.xyz");
+        assert_eq!(credentials_val["max_run_secs"], 3600);
+
+        let allow = policy();
+        let bin = PathBuf::from("/bin/true");
+        let launch = launch(&allow, bin, PROXY_STARTS).with_credentials(creds);
+        assert_eq!(launch.forge_targets(), &[] as &[String]);
+        assert_eq!(launch.ready_wait(), PROXY_STARTS + BROKER_CALL_DEADLINE * 2);
+        assert_eq!(launch.stop_grace, STOP_GRACE_PER_LEASE * 2 + STOP_GRACE_MARGIN);
+
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_credentials_should_combine_forge_and_llm_routes_and_scale_lease_count() -> anyhow::Result<()> {
+        let creds = ProxyCredentials {
+            broker_url: "https://broker.example:8443".to_owned(),
+            ca_path: PathBuf::from("/ca.pem"),
+            client_cert_path: PathBuf::from("/cert.pem"),
+            client_key_path: PathBuf::from("/key.pem"),
+            run_id: "run-99".to_owned(),
+            profile: Some("dev".to_owned()),
+            forge: Some(ForgeProxyTarget {
+                target: "github-main".to_owned(),
+                repos: vec!["org/repo".to_owned()],
+                permissions: [("contents".to_owned(), "write".to_owned())].into(),
+            }),
+            llm_routes: vec![BrokerCredentialRoute {
+                prefix: "/anthropic".to_owned(),
+                source: "kv-pool".to_owned(),
+                target: "api.anthropic.com".to_owned(),
+            }],
+            max_run_secs: None,
+        };
+
+        assert_eq!(creds.lease_count(), 2);
+
+        let (credentials_val, forge_val) = creds.envelope();
+        let forge = forge_val.expect("forge must be present when forge target is configured");
+        assert_eq!(forge["targets"], serde_json::json!(["org/repo"]));
+
+        let routes = credentials_val["routes"].as_array().expect("routes array");
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0]["prefix"], "/forge");
+        assert_eq!(routes[1]["prefix"], "/anthropic");
+
+        let allow = policy();
+        let bin = PathBuf::from("/bin/true");
+        let launch = launch(&allow, bin, PROXY_STARTS).with_credentials(creds);
+        assert_eq!(launch.forge_targets(), &["org/repo".to_owned()]);
+        assert_eq!(launch.ready_wait(), PROXY_STARTS + BROKER_CALL_DEADLINE * 2);
+
         Ok(())
     }
 }

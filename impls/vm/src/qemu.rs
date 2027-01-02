@@ -40,7 +40,6 @@ use sandy_api::{
     agent::{ACP_VSOCK_PORT, AgentLaunch},
     share::{GuestShareTransport, ShareSpec},
 };
-use sandy_egress_proxy::LlmRouteConfig;
 use uuid::Uuid;
 
 use crate::{
@@ -276,7 +275,7 @@ pub struct QemuBackend {
     /// Set by an agent-mode backend's one run: its cap and channel serve one job.
     agent_used: AtomicBool,
     /// Host-side transparent LLM proxy routes forwarded to `sandy-egress-proxy` (INV-1, INV-5).
-    llm_routes: Vec<LlmRouteConfig>,
+    llm_routes: Vec<sandy_egress_proxy::LlmRoute>,
     /// A `delivery = proxy` run's credentials, leased by `sandy-egress-proxy` (INV-1, INV-4).
     proxy_credentials: Option<ProxyCredentials>,
     /// When set, the guest job runs behind `sandy-agent acp-bridge` on [`ACP_VSOCK_PORT`] and the
@@ -351,8 +350,11 @@ impl QemuBackend {
     /// Requires `RunSpec::egress` to be `Some` (even an empty allow-list); otherwise [`run`](VirtualizationBackend::run)
     /// refuses fail-closed rather than silently dropping the routes.
     #[must_use]
-    pub fn with_llm_routes(mut self, routes: Vec<LlmRouteConfig>) -> Self {
-        self.llm_routes = routes;
+    pub fn with_llm_routes(
+        mut self,
+        routes: impl IntoIterator<Item = impl Into<sandy_egress_proxy::LlmRoute>>,
+    ) -> Self {
+        self.llm_routes = routes.into_iter().map(Into::into).collect();
         self
     }
 
@@ -1314,6 +1316,7 @@ fn kvm_available() -> bool {
 mod tests {
     use anyhow::Context;
     use sandy::{Grants, Hypervisor, Input, SECRET_MOUNT_TAG, SecretRef, SecretSource, parse_topology};
+    use sandy_egress_proxy::LlmRouteConfig;
 
     use super::*;
 
@@ -2599,7 +2602,8 @@ exec sleep 30"#,
         let backend = QemuBackend::new().with_proxy_credentials(credentials.clone());
         let launch = backend.egress_launch(&allow, 77, &program);
         assert_eq!(launch.credentials.as_ref(), Some(&credentials));
-        assert_eq!(launch.forge_targets(), credentials.repos.as_slice());
+        let expected_repos = credentials.forge.as_ref().map_or(&[][..], |f| f.repos.as_slice());
+        assert_eq!(launch.forge_targets(), expected_repos);
         let plain = QemuBackend::new().egress_launch(&allow, 77, &program);
         assert!(plain.credentials.is_none(), "INV-7: no credentials, none launched");
         Ok(())

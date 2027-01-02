@@ -135,6 +135,9 @@ pub struct AgentProfile {
     /// Pre-realised `Topology` JSON objects embedded by the deployer keyed by guest system.
     #[serde(default)]
     pub resolved_topologies: BTreeMap<String, serde_json::Value>,
+    /// Declarative credential-broker targets (e.g. `api.anthropic.com`, `llm.apps.int.kauki.xyz`).
+    #[serde(default)]
+    pub broker_targets: Vec<String>,
 }
 
 /// Harness command and protocol metadata.
@@ -244,6 +247,35 @@ fn parse_host_port(entry: &str) -> Result<(&str, u16), ProfileError> {
         .filter(|p| *p >= 1)
         .ok_or_else(|| ProfileError::Parse(format!("invalid egress port in {entry:?}")))?;
     Ok((host, port))
+}
+
+fn validate_broker_target(profile_name: &str, target: &str) -> Result<(), ProfileError> {
+    if target.is_empty() {
+        return Err(ProfileError::Parse(format!(
+            "profile {profile_name:?}: brokerTargets entry must not be empty"
+        )));
+    }
+    if target.contains("://") || target.contains('/') || target.contains(':') || target.contains("..") {
+        return Err(ProfileError::Parse(format!(
+            "profile {profile_name:?}: brokerTargets entry {target:?} must be a bare hostname without scheme, port, \
+             or path"
+        )));
+    }
+    if target.starts_with('.') || target.ends_with('.') || target.starts_with('-') || target.ends_with('-') {
+        return Err(ProfileError::Parse(format!(
+            "profile {profile_name:?}: brokerTargets entry {target:?} must not start or end with '.' or '-'"
+        )));
+    }
+    if !target
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return Err(ProfileError::Parse(format!(
+            "profile {profile_name:?}: brokerTargets entry {target:?} contains invalid characters (expected lowercase \
+             [a-z0-9.-])"
+        )));
+    }
+    Ok(())
 }
 
 fn is_valid_profile_name(name: &str) -> bool {
@@ -464,13 +496,22 @@ impl AgentProfileCatalog {
     /// Returns [`ProfileError::Parse`] or [`ProfileError::UnsupportedSchemaVersion`].
     pub fn from_json(raw: &str) -> Result<Self, ProfileError> {
         let catalog: Self = serde_json::from_str(raw).map_err(|e| ProfileError::Parse(e.to_string()))?;
-        if catalog.schema_version != SUPPORTED_SCHEMA_VERSION {
+        catalog.validate()?;
+        Ok(catalog)
+    }
+
+    /// Validate the structural invariants of the catalog and its profiles.
+    ///
+    /// # Errors
+    /// Returns [`ProfileError::Parse`] or [`ProfileError::UnsupportedSchemaVersion`].
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        if self.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(ProfileError::UnsupportedSchemaVersion {
-                found: catalog.schema_version,
+                found: self.schema_version,
                 expected: SUPPORTED_SCHEMA_VERSION,
             });
         }
-        for (key, profile) in &catalog.profiles {
+        for (key, profile) in &self.profiles {
             if key != &profile.name {
                 return Err(ProfileError::Parse(format!(
                     "profile map key {key:?} does not match profile.name {:?}",
@@ -507,8 +548,17 @@ impl AgentProfileCatalog {
             for entry in &profile.runtime.egress {
                 let _ = parse_host_port(entry)?;
             }
+            let mut seen_broker_targets = std::collections::BTreeSet::new();
+            for target in &profile.broker_targets {
+                validate_broker_target(key, target)?;
+                if !seen_broker_targets.insert(target.as_str()) {
+                    return Err(ProfileError::Parse(format!(
+                        "profile {key:?}: duplicate brokerTargets entry {target:?}"
+                    )));
+                }
+            }
         }
-        Ok(catalog)
+        Ok(())
     }
 
     fn format_available(&self) -> String {
@@ -1001,6 +1051,124 @@ mod agent_profile_catalog_tests {
             parse_profile_ref("profile:?harness=bad%ZZ"),
             Err(ProfileError::InvalidSelector { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_should_deserialize_broker_targets_and_default_to_empty() -> anyhow::Result<()> {
+        let catalog = AgentProfileCatalog::from_json(SAMPLE_CATALOG)?;
+        let alpha = catalog.select(&ProfileSelector::ByName("alpha".to_owned()))?;
+        assert!(alpha.broker_targets.is_empty());
+
+        let with_targets_raw = r#"{
+          "schemaVersion": 1,
+          "profiles": {
+            "custom": {
+              "name": "custom",
+              "description": "custom profile with broker targets",
+              "harness": { "kind": "test", "command": ["run"], "acp": false },
+              "models": { "default": "m1", "supported": ["m1"] },
+              "runtime": {
+                "mem": 1024,
+                "vcpu": 1,
+                "egress": ["api.anthropic.com:443"],
+                "auth": { "kind": "none" }
+              },
+              "brokerTargets": ["api.anthropic.com", "llm.apps.int.kauki.xyz"]
+            }
+          }
+        }"#;
+        let catalog = AgentProfileCatalog::from_json(with_targets_raw)?;
+        let custom = catalog.select(&ProfileSelector::ByName("custom".to_owned()))?;
+        assert_eq!(
+            custom.broker_targets,
+            vec!["api.anthropic.com".to_owned(), "llm.apps.int.kauki.xyz".to_owned()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_should_reject_invalid_or_duplicate_broker_targets() -> anyhow::Result<()> {
+        let make_catalog = |targets: &[&str]| -> String {
+            let targets_json = serde_json::to_string(targets).unwrap();
+            format!(
+                r#"{{
+                  "schemaVersion": 1,
+                  "profiles": {{
+                    "bad": {{
+                      "name": "bad",
+                      "description": "bad targets",
+                      "harness": {{ "kind": "test", "command": ["run"], "acp": false }},
+                      "models": {{ "default": "m1", "supported": ["m1"] }},
+                      "runtime": {{
+                        "mem": 1024,
+                        "vcpu": 1,
+                        "egress": [],
+                        "auth": {{ "kind": "none" }}
+                      }},
+                      "brokerTargets": {targets_json}
+                    }}
+                  }}
+                }}"#
+            )
+        };
+
+        // Duplicates
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&["api.anthropic.com", "api.anthropic.com"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("duplicate brokerTargets")
+        ));
+
+        // Scheme
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&["https://api.anthropic.com"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("bare hostname")
+        ));
+
+        // Port
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&["api.anthropic.com:443"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("bare hostname")
+        ));
+
+        // Slash / path
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&["api.anthropic.com/v1"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("bare hostname")
+        ));
+
+        // Consecutive dots
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&["api..anthropic.com"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("bare hostname")
+        ));
+
+        // Leading / trailing dot or hyphen
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&[".api.anthropic.com"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("must not start or end")
+        ));
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&["api.anthropic.com-"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("must not start or end")
+        ));
+
+        // Empty target
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&[""])),
+            Err(ProfileError::Parse(msg)) if msg.contains("must not be empty")
+        ));
+
+        // Whitespace / invalid chars / uppercase
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&["api anthropic com"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("invalid characters")
+        ));
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&["API.ANTHROPIC.COM"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("invalid characters")
+        ));
+
         Ok(())
     }
 }

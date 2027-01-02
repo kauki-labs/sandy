@@ -43,7 +43,7 @@ pub use console::{
     Markers, PipeTransport, Protocol, ProtocolStep, PtyTransport, ReadEvent, TimeoutPolicy, Transport, parse_exit,
     run_console,
 };
-pub use egress_proxy::ProxyCredentials;
+pub use egress_proxy::{BrokerCredentialRoute, ForgeProxyTarget, ProxyCredentials};
 pub use memory::{MEMORY_VSOCK_PORT, MemoryRelayGuard};
 #[cfg(target_os = "linux")]
 pub use orphans::Procfs;
