@@ -33,14 +33,16 @@
 //! | `SANDY_BROKER_FINGERPRINT`                         | SHA-256 pin of the broker certificate, 64 hex characters         |
 //! | `SANDY_IDENTITY_DIR` xor `SANDY_LIVE_IDENTITY_CMD` | client identity: a directory, or a command printing it (`--identity-dir` / `--identity-cmd`) |
 //! | `SANDY_LIVE_PROFILE`                               | the `delivery = proxy` profile, e.g. `forge-rw`                  |
-//! | `SANDY_LIVE_REPO`                                  | `owner/name`, at most 64 characters, a target of that profile    |
+//! | `SANDY_LIVE_REPO`                                  | `owner/name`, at most 36 characters, a target of that profile    |
 //! | `SANDY_LIVE_FLAKE`                                 | guest image, a flake reference as the executor resolves it (`--flake`) |
 //! | `SANDY_LIVE_FLAKE_ATTR`, `SANDY_LIVE_FLAKE_KIND`   | optional `--attr` and `--kind` for that flake                    |
 //! | `SANDY_LIVE_LLM_PROVIDER`                          | `anthropic` or `openrouter`: the route the broker has a key for  |
-//! | `SANDY_LIVE_LLM_MODEL`                             | model id (at most 40 characters) for the 1-token request         |
+//! | `SANDY_LIVE_LLM_MODEL`                             | model id (at most 24 characters) for the 1-token request         |
 //! | `SANDY_LIVE_ISOLATION_CLASS`                       | optional, `trusted` or `untrusted` (default `untrusted`)         |
 //! | `SANDY_LIVE_TIMEOUT_SECS`                          | optional job budget, 30 to 300 (default 300), see below          |
 //! | `SANDY_LIVE_SANDY_BIN`                             | optional path of the `sandy` binary (default: beside this one)   |
+//!
+//! The guest needs `curl` 7.82 or newer (`--json`), `git`, and coreutils with `find` and `grep`.
 //!
 //! The budget stops at 300 s because the host executor clamps a job's timeout to that (`STAGE1_TIMEOUT_SECS`). The
 //! flake is resolved first under a separate 600 s deadline, so the CLI waits budget + 600 s (resolve) + 300 s (boot,
@@ -147,8 +149,8 @@ const DEFAULT_TIMEOUT_SECS: u32 = 300;
 const WAIT_SLACK_SECS: u64 = 600 + 300;
 
 /// Longest `owner/name` and model id: the guest command must fit one console line even with both at their maximum.
-const MAX_REPO_LEN: usize = 64;
-const MAX_MODEL_LEN: usize = 40;
+const MAX_REPO_LEN: usize = 36;
+const MAX_MODEL_LEN: usize = 24;
 
 fn all_of(value: &str, extra: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && value.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
@@ -358,7 +360,7 @@ const TOKEN_PATTERN: &str = concat!(
 );
 
 /// Environment variable names that look like they hold a secret (`grep -E`), whatever the value.
-const SECRET_NAME_PATTERN: &str = "^[A-Za-z0-9_]*(TOKEN|SECRET|PASSWORD|API_?KEY|PRIVATE_KEY)[A-Za-z0-9_]*=.";
+const SECRET_NAME_PATTERN: &str = "^[^=]*(TOKEN|SECRET|PASSWORD|API_?KEY|PRIVATE_KEY)[^=]*=.";
 
 /// Directories the guest's filesystem scan walks: config, homes, run state, temp and var, with any share under them.
 const SCAN_DIRS: &str = "/etc /root /home /run /tmp /var /opt /srv";
@@ -366,34 +368,34 @@ const SCAN_DIRS: &str = "/etc /root /home /run /tmp /var /opt /srv";
 /// The head of the guest script. `r` prints one report line; `z` reports a scan (`found` when `$2` is not empty, with
 /// the names in `$3` capped at three, stripped to safe characters and cleared of token-shaped text; else `incomplete`
 /// when `$4` is not empty, else `clean`).
-const HEAD: &str = r####"P='@P@';N='@N@'
-r(){ printf '%s|%s\n' LIVE "$1";}
-h(){ grep .|grep -Ev "$P"|head -n3|tr -cd 'A-Za-z0-9_./:\n-'|tr '\n' ,|sed 's/,$//';}
-z(){ x=clean;[ -n "$4" ]&&x=incomplete;[ -n "$2" ]&&x=found;r "$1|result=$x|hits=$([ $x = found ]&&printf '%s\n' "$3"|h)";}
+const HEAD: &str = r####"P="@P@"
+r(){ echo LIVE"|$1";}
+n=/dev/null
+h(){ grep -Ev "$P"|head -3|tr -cd "A-Za-z0-9_./:\n-"|tr "\n" ,|sed "s/,$//";}
+z(){ x=clean;[ -n "$4" ]&&x=incomplete;[ -n "$2" ]&&x=found;r "$1|result=$x|hits=$([ $x = found ]&&echo "$3"|h)${5:+|unread=$5}";}
 "####;
 
 /// The clone half of `clone-llm`: the tools, whether git's rewrite sends the repository over the forge route, and the
 /// clone itself (`--no-checkout`: the objects are the proof, and no repository text lands in the scanned tree).
 const CLONE: &str = r####"R=@REPO@
-v(){ command -v $1>/dev/null&&echo ok||echo missing;}
+v(){ command -v $1>$n&&echo ok;}
 r "tools|git=$(v git)|curl=$(v curl)"
 d=$(mktemp -d)
-u=$(git ls-remote --get-url https://github.com/$R 2>/dev/null)
+u=$(git ls-remote --get-url https://github.com/$R 2>$n)
 o=direct;[ "$u" = http://127.0.0.1:3129/forge/git/$R ]&&o=forge
-GIT_TERMINAL_PROMPT=0 git clone -q --no-checkout --depth 1 https://github.com/$R $d/x >/dev/null 2>&1
+GIT_TERMINAL_PROMPT=0 git clone -q --no-checkout --depth 1 https://github.com/$R $d/x >$n 2>&1&&git -C $d/x cat-file -e HEAD^{tree} >$n 2>&1
 k=$?
-git -C $d/x cat-file -e 'HEAD^{tree}' >/dev/null 2>&1||k=9
 t=fail;[ $k = 0 ]&&t=ok
 r "clone|result=$t|route=$o|rc=$k"
 "####;
 
 /// The LLM call for the anthropic route: the placeholder key is what a guest may hold; the proxy injects the real one.
-const LLM_ANTHROPIC: &str = r####"x=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -H 'x-api-key: sandy-proxy-placeholder' -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' -d '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$ANTHROPIC_BASE_URL/v1/messages" 2>/dev/null)
+const LLM_ANTHROPIC: &str = r####"x=$(curl -so $n -w %{http_code} -m90 -H "x-api-key: sandy-proxy-placeholder" -H "anthropic-version: 2023-06-01" --json '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$ANTHROPIC_BASE_URL/v1/messages")
 r "llm|http=${x:-000}"
 "####;
 
 /// The LLM call for the openrouter route.
-const LLM_OPENROUTER: &str = r####"x=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -H 'authorization: Bearer sandy-proxy-placeholder' -H 'content-type: application/json' -d '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$OPENROUTER_BASE_URL/chat/completions" 2>/dev/null)
+const LLM_OPENROUTER: &str = r####"x=$(curl -so $n -w %{http_code} -m90 -H "authorization: Bearer sandy-proxy-placeholder" --json '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$OPENROUTER_BASE_URL/chat/completions")
 r "llm|http=${x:-000}"
 "####;
 
@@ -404,25 +406,36 @@ r "llm|http=${x:-000}"
 /// only (sockets, devices and FIFOs are not content), and every read error lands in `$m/e`; only "No such file or
 /// directory" is ignored (a file that vanished mid-scan, or a scan directory the image does not have). A process file
 /// that cannot be read is incomplete when its process directory still exists, ignored when the process is gone.
+///
+/// `scan-proc` also carries `unread=pid:comm:uid:reason,...` (numbers and names, never content, at most 12). Reasons:
+/// `denied` and `other` (not readable: count as incomplete), `kthread` (pid 2 or a child of it) and `zombie` (state Z,
+/// its environment and arguments are empty by definition): listed, covered. The scan's own processes (descendants of
+/// the script's shell) and processes that vanished are not listed. `LIVE|whoami|uid=` says which uid the job runs as.
 const SCAN: &str = r####"m=$d/m;mkdir $m
+r "whoami|uid=$(id -u)"
 s(){ find "$@" -path $m -prune -o -type f -exec grep -IlE "$P" {} + 2>>$m/e;}
-k=$(printf 'gh%s_%s' p 012345678901234567890123456789)
-w=ok;echo $k|grep -Eq "$P"||w=bad
-echo $k>$d/c;[ "$(s $d)" = $d/c ]||w=bad;rm -f $d/c
-[ -s $m/e ]&&w=bad;:>$m/e
+printf gh%s_%s p 012345678901234567890123456789>$d/c
+w=bad;[ "$(s $d)" = $d/c -a ! -s $m/e ]&&w=ok;rm -f $d/c;:>$m/e
 r "scan-tool|result=$w"
-e=$(env|grep -E "$P|$N"|grep -v '=sandy-proxy-placeholder$')
-z scan-env "$e" "$(printf '%s\n' "$e"|grep =|cut -d= -f1)"
-if [ -r @PROC@/1/environ ];then p=$(cd @PROC@;for f in [0-9]*/environ [0-9]*/cmdline;do if tr '\0' '\n' 2>/dev/null <"$f" >$m/t;then grep -Eq "$P" $m/t&&echo "$f";elif [ -e "${f%/*}" ];then :>$m/u;fi;done);z scan-proc "$p" "$p" "$([ -e $m/u ]&&echo x)";else r "scan-proc|result=error|hits=";fi
+e=$(env|grep -E "$P|@N@"|grep -v "=sandy-proxy-placeholder$")
+z scan-env "$e" "$(echo "$e"|grep =|cut -d= -f1)"
+o(){ q=$1;while [ "${q:-0}" -gt 1 ];do [ $q = @SELF@ ]&&return 0;q=$(sed -n "s/^PPid:.//p" $q/status);done;return 1;}
+c(){ o $1&&return;d=$1;set -- $(sed -En "s/^(State|PPid|Uid):.([A-Za-z0-9]*).*/\2/p" $d/status)
+[ -n "$2" ]||[ -d $d ]||return
+t=other;grep -q "ermission denied" $m/x&&t=denied;f=u
+[ "$1" = Z ]&&t=zombie&&f=v
+[ $d = 2 -o "$2" = 2 ]&&t=kthread&&f=v
+echo "$d:$(tr -cd A-Za-z0-9_.- <$d/comm):$3:$t">>$m/$f;}
+p=$(cd @PROC@;for d in [0-9]*;do for i in environ cmdline;do if tr "\0" "\n" 2>$m/x <$d/$i >$m/t;then grep -Eq "$P" $m/t&&echo $d/$i;else c $d;fi;done;done);z scan-proc "$p" "$p" "$([ -s $m/u -o ! -r @PROC@/1/environ ]&&echo x)" "$(cat $m/u $m/v 2>$n|head -12|tr "\n" ,)"
 f=$(s @DIRS@)
-z scan-fs "$f" "$f" "$(grep -v 'No such file' $m/e|head -n1)"
+z scan-fs "$f" "$f" "$(grep -v "No such file" $m/e|head -1)"
 "####;
 
 /// The refusal probe: a CONNECT to a host outside the preset, whose answer curl reports as `http_connect`, and a
 /// control CONNECT to a host inside it, so a proxy that refuses everything cannot pass.
-const REFUSAL: &str = r####"x=$(curl -sS -o /dev/null -w '%{http_code} %{http_connect}' --max-time 30 https://example.com/ 2>/dev/null)
+const REFUSAL: &str = r####"x=$(curl -so $n -w "%{http_code} %{http_connect}" -m30 https://example.com/)
 set -- $x
-a=$(curl -sSI -o /dev/null -w '%{http_connect}' --max-time 30 https://api.github.com/ 2>/dev/null)
+a=$(curl -sIo $n -w %{http_connect} -m30 https://api.github.com/)
 r "refusal|http=${1:-000}|connect=${2:-000}|allowed=${a:-000}"
 "####;
 
@@ -648,7 +661,10 @@ fn evaluate_clone_llm(report: &Report) -> Result<String, String> {
                 report.field(line, "hits").map_or_else(String::new, safe)
             )),
             Some("incomplete") => problems.push(format!(
-                "{line} scan was INCOMPLETE: some of what it covers could not be read, so clean cannot be claimed"
+                "{line} scan was INCOMPLETE: some of what it covers could not be read, so clean cannot be claimed \
+                 (unreadable pid:comm:uid:reason: [{}]; job uid={})",
+                report.field(line, "unread").map_or_else(String::new, safe),
+                report.field("whoami", "uid").map_or_else(|| "?".to_owned(), safe)
             )),
             Some(other) => problems.push(format!("{line} was incomplete (result={})", safe(other))),
             None => problems.push(format!("{line} is missing from the report")),
@@ -928,7 +944,7 @@ mod tests {
         assert!(err.to_string().contains("SANDY_LIVE_LLM_MODEL"), "{err}");
 
         // The largest accepted values, with the characters that quote worst, still fit on one line.
-        let owner = 39;
+        let owner = 19;
         let repo = format!("{}/{}", fill(owner, "a"), fill(MAX_REPO_LEN - owner - 1, "b"));
         assert_eq!(repo.len(), MAX_REPO_LEN);
         for provider in ["anthropic", "openrouter"] {
@@ -1314,7 +1330,12 @@ mod tests {
             .status()
             .expect("grep");
         assert_eq!(status.code(), Some(0));
-        assert!(!TOKEN_PATTERN.contains('\'') && !SECRET_NAME_PATTERN.contains('\''));
+        for pattern in [TOKEN_PATTERN, SECRET_NAME_PATTERN] {
+            assert!(
+                !pattern.contains(['\'', '"', '$', '`']),
+                "{pattern} cannot sit in double quotes"
+            );
+        }
     }
 
     /// Stub `git` and `curl` on a private PATH directory: the script's control flow and report run for real, with no
@@ -1512,13 +1533,13 @@ mod tests {
         let empty = Guest::new("200");
         std::fs::remove_dir_all(empty.proc_dir.path().join("1")).expect("rm");
         let out = empty.run(&[Scenario::CloneLlm], &[]);
-        assert!(out.contains("LIVE|scan-proc|result=error"), "{out}");
-        let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("error");
-        assert!(err.contains("scan-proc") && err.contains("incomplete"), "{err}");
+        assert!(out.contains("LIVE|scan-proc|result=incomplete"), "{out}");
+        let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("incomplete");
+        assert!(err.contains("scan-proc") && err.contains("INCOMPLETE"), "{err}");
     }
 
     #[test]
-    fn an_unreadable_process_file_makes_the_proc_scan_incomplete_and_an_absent_one_does_not() {
+    fn an_unreadable_process_file_makes_the_proc_scan_incomplete() {
         // A directory where `environ` should be: opening works, reading fails, for root as well.
         let guest = Guest::new("200");
         std::fs::create_dir_all(guest.proc_dir.path().join("13/environ")).expect("mkdir");
@@ -1528,11 +1549,11 @@ mod tests {
         let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("incomplete");
         assert!(err.contains("scan-proc") && err.contains("INCOMPLETE"), "{err}");
 
-        // No process has a `cmdline`: the glob stays literal and names no existing process, so it is skipped.
+        // A process directory that exists but has lost a file is unreadable, not vanished.
         let guest = Guest::new("200");
         std::fs::remove_file(guest.proc_dir.path().join("1/cmdline")).expect("rm");
         let out = guest.run(&[Scenario::CloneLlm], &[]);
-        assert!(out.contains("LIVE|scan-proc|result=clean|hits="), "{out}");
+        assert!(out.contains("LIVE|scan-proc|result=incomplete"), "{out}");
     }
 
     #[test]
