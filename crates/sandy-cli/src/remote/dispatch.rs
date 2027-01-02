@@ -3,7 +3,8 @@
 //! Each job verb maps onto one broker route (see the README's route table). Exit bands match the local path
 //! (INV-11): a refusal the caller can only fix is `2`, a broker or transport fault is `3`, and a waited job exits by
 //! its state. An interrupt (SIGINT, SIGTERM) is handled per verb: before a job exists it ends the command, during
-//! `submit --wait` it cancels the job, during `wait` it stops the wait, during `attach` it drops the stream.
+//! `submit --wait` it cancels the job, during `wait` it stops the wait, during `attach` it drops the stream. A second
+//! signal while the submit or cancel request is in flight exits at once (`130`/`143`) instead of waiting it out.
 
 use std::{future::Future, time::Duration};
 
@@ -31,6 +32,10 @@ use crate::{
 struct Signals {
     int: Signal,
     term: Signal,
+    /// A signal taken while a call that must finish was running; [`Signals::next`] hands it out first.
+    held: Option<i32>,
+    /// How many signals have arrived.
+    count: usize,
 }
 
 impl Signals {
@@ -38,14 +43,46 @@ impl Signals {
         Ok(Self {
             int: signal(SignalKind::interrupt())?,
             term: signal(SignalKind::terminate())?,
+            held: None,
+            count: 0,
         })
     }
 
     /// The process exit code of the next signal: `130` for SIGINT, `143` for SIGTERM.
     async fn next(&mut self) -> i32 {
-        tokio::select! {
+        match self.held.take() {
+            Some(code) => code,
+            None => self.recv().await,
+        }
+    }
+
+    async fn recv(&mut self) -> i32 {
+        let code = tokio::select! {
             _ = self.int.recv() => 130,
             _ = self.term.recv() => 143,
+        };
+        self.count += 1;
+        code
+    }
+}
+
+/// Await `work`, which must finish because a job may depend on it. The first signal is held for [`Signals::next`]; a
+/// second one (or any signal after an earlier one was taken) ends the command at once with `note` and its code, so a
+/// stalled request cannot pin the process for the request timeout.
+async fn held<T>(work: impl Future<Output = T>, signals: &mut Signals, note: &str) -> Result<T, i32> {
+    let mut work = std::pin::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return Ok(done),
+            code = signals.recv() => {
+                if signals.count < 2 {
+                    signals.held = Some(code);
+                } else {
+                    let again = if code == 130 { "interrupted again" } else { "terminated again" };
+                    eprintln!("sandy: {again}; {note}");
+                    return Err(code);
+                }
+            }
         }
     }
 }
@@ -139,9 +176,11 @@ async fn submit(
     };
     // A job the broker accepts must not be orphaned by an interrupt: the request is bounded by its own timeout, a
     // signal that lands meanwhile is held, and the wait below sees it and cancels the new job.
-    match client.submit_job(&body).await {
-        Ok(job_id) => follow(&client, &job_id, bound, true, output, signals).await,
-        Err(e) => fail(&e),
+    let note = "the job may already exist on the broker; its job id is not known until the reply";
+    match held(client.submit_job(&body), signals, note).await {
+        Ok(Ok(job_id)) => follow(&client, &job_id, bound, true, output, signals).await,
+        Ok(Err(e)) => fail(&e),
+        Err(code) => code,
     }
 }
 
@@ -221,10 +260,16 @@ async fn follow(
         }
         Ok(()) => {
             eprintln!("sandy: interrupted; cancelling job {job_id}");
-            if let Err(e) = client.cancel_job(job_id).await {
-                eprintln!("sandy: the cancel call failed: {e}");
+            let note = format!("job {job_id} may still be running");
+            match held(client.cancel_job(job_id), signals, &note).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("sandy: the cancel call failed: {e}"),
+                Err(code) => return code,
             }
-            wait_until_terminal(fetch, WAIT_POLL, CANCEL_SETTLE).await
+            match held(wait_until_terminal(fetch, WAIT_POLL, CANCEL_SETTLE), signals, &note).await {
+                Ok(done) => done,
+                Err(code) => return code,
+            }
         }
     };
     match done {
