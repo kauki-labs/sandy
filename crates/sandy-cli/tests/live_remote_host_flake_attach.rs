@@ -183,6 +183,7 @@ async fn submit_flake(
             egress: None,
             acp: false,
             profile: None,
+            llm_targets: Vec::new(),
         }),
     )
     .await

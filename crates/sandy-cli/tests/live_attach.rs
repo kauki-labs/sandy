@@ -198,6 +198,7 @@ async fn submit(
             egress: None,
             acp: false,
             profile: None,
+            llm_targets: Vec::new(),
         }),
     )
     .await
