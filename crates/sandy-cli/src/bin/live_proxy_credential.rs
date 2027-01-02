@@ -436,6 +436,8 @@ struct ScriptParams<'a> {
     dirs: &'a str,
     /// The process table the scan reads (`/proc` in the guest).
     proc_dir: &'a str,
+    /// The PID of the shell running the script (`$$` in the guest): the scan's own processes descend from it.
+    self_pid: &'a str,
 }
 
 /// The guest script: POSIX `sh`, prints `LIVE|...` lines, exits 0. Built once with its settings embedded, because the
@@ -459,6 +461,7 @@ fn build_script(p: &ScriptParams<'_>) -> String {
         .replace("@REPO@", p.repo)
         .replace("@MODEL@", p.model)
         .replace("@PROC@", p.proc_dir)
+        .replace("@SELF@", p.self_pid)
         .replace("@DIRS@", p.dirs)
 }
 
@@ -471,6 +474,7 @@ fn guest_script(config: &Config, scenarios: &[Scenario]) -> String {
         scenarios,
         dirs: SCAN_DIRS,
         proc_dir: "/proc",
+        self_pid: "$$",
     })
 }
 
@@ -517,6 +521,7 @@ const LINE_NAMES: &[&str] = &[
     "scan-env",
     "scan-proc",
     "scan-fs",
+    "whoami",
 ];
 /// Longest accepted field value.
 const MAX_VALUE: usize = 1000;
@@ -1225,6 +1230,9 @@ mod tests {
 
     // ---- the guest script ----
 
+    /// The PID the fake process tables treat as the script's shell.
+    const SELF_PID: &str = "4242";
+
     fn params<'a>(scenarios: &'a [Scenario], dirs: &'a str, proc_dir: &'a str) -> ScriptParams<'a> {
         ScriptParams {
             repo: "kauki-labs/sandy",
@@ -1233,6 +1241,7 @@ mod tests {
             scenarios,
             dirs,
             proc_dir,
+            self_pid: SELF_PID,
         }
     }
 
@@ -1575,6 +1584,139 @@ mod tests {
         );
         let out = guest.run(&[Scenario::CloneLlm], &[]);
         assert!(out.contains("LIVE|scan-fs|result=clean|hits="), "{out}");
+    }
+
+    /// One fake process: `status` gets the `Name`, `State`, `PPid` and `Uid` lines; `unreadable` turns the named files
+    /// into directories, which open fine and fail on read, for root too.
+    fn fake_proc(root: &std::path::Path, pid: &str, state: &str, ppid: &str, uid: &str, unreadable: &[&str]) {
+        let dir = root.join(pid);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("status"),
+            format!("Name:\tw{pid}\nState:\t{state} (x)\nPPid:\t{ppid}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .expect("status");
+        std::fs::write(dir.join("comm"), format!("w{pid}\n")).expect("comm");
+        for file in ["environ", "cmdline"] {
+            if unreadable.contains(&file) {
+                std::fs::create_dir_all(dir.join(file)).expect("mkdir");
+            } else {
+                std::fs::write(dir.join(file), "A=b\0").expect("write");
+            }
+        }
+    }
+
+    fn proc_line(out: &str) -> String {
+        out.lines()
+            .find(|l| l.contains("LIVE|scan-proc|"))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn the_report_carries_the_uid_the_job_runs_as() {
+        let out = Guest::new("200").run(&[Scenario::CloneLlm], &[]);
+        let report = parse_report(&out).expect("parses");
+        let uid = report.field("whoami", "uid").expect("a whoami line");
+        assert!(!uid.is_empty() && uid.chars().all(|c| c.is_ascii_digit()), "{out}");
+    }
+
+    #[test]
+    fn a_kernel_thread_a_zombie_and_the_scans_own_processes_do_not_make_the_scan_incomplete() {
+        let guest = Guest::new("200");
+        let root = guest.proc_dir.path();
+        fake_proc(root, "2", "S", "0", "0", &["environ", "cmdline"]);
+        fake_proc(root, "77", "I", "2", "0", &["environ"]);
+        fake_proc(root, "88", "Z", "1", "1000", &["environ", "cmdline"]);
+        fake_proc(root, "4242", "S", "1", "0", &["environ"]);
+        fake_proc(root, "4300", "S", "4242", "0", &["environ", "cmdline"]);
+        fake_proc(root, "4400", "S", "4300", "0", &["cmdline"]);
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        let line = proc_line(&out);
+        assert!(line.contains("result=clean"), "{out}");
+        for listed in ["2:w2:0:kthread", "77:w77:0:kthread", "88:w88:1000:zombie"] {
+            assert!(line.contains(listed), "{listed} missing: {line}");
+        }
+        assert!(
+            !line.contains("4242") && !line.contains("4300") && !line.contains("4400"),
+            "{line}"
+        );
+        assert!(
+            evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).is_ok(),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_process_of_another_uid_stays_incomplete_and_is_listed() {
+        let guest = Guest::new("200");
+        let root = guest.proc_dir.path();
+        // A process whose parent is not the scan, not a kernel thread, not a zombie: whatever the cause, it stays
+        // incomplete.
+        fake_proc(root, "99", "S", "1", "1000", &["environ"]);
+        // Another process's child of a kernel thread's look-alike name does not borrow the exemption.
+        fake_proc(root, "100", "S", "99", "1000", &["cmdline"]);
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        let line = proc_line(&out);
+        assert!(line.contains("result=incomplete"), "{out}");
+        assert!(
+            line.contains("99:w99:1000:other") && line.contains("100:w100:1000:other"),
+            "{line}"
+        );
+        assert!(!line.contains("A=b"), "{line}");
+        let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("incomplete");
+        assert!(err.contains("scan-proc") && err.contains("99:w99:1000:other"), "{err}");
+    }
+
+    #[test]
+    fn a_permission_denied_process_is_classed_denied_and_stays_incomplete() {
+        let root = Command::new("id").arg("-u").output().expect("id");
+        if String::from_utf8_lossy(&root.stdout).trim() == "0" {
+            eprintln!("skipped: root reads a mode-000 file");
+            return;
+        }
+        let guest = Guest::new("200");
+        fake_proc(guest.proc_dir.path(), "55", "S", "1", "1000", &[]);
+        let f = guest.proc_dir.path().join("55/environ");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        let line = proc_line(&out);
+        assert!(
+            line.contains("result=incomplete") && line.contains("55:w55:1000:denied"),
+            "{out}"
+        );
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).expect("chmod back");
+    }
+
+    #[test]
+    fn a_process_that_is_also_found_leaking_is_found_not_incomplete() {
+        let guest = Guest::new("200");
+        let root = guest.proc_dir.path();
+        fake_proc(root, "99", "S", "1", "1000", &["cmdline"]);
+        std::fs::write(root.join("99/environ"), format!("L={}\0", sentinel())).expect("write");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(proc_line(&out).contains("result=found"), "{out}");
+        assert!(!out.contains(&sentinel()), "{out}");
+    }
+
+    #[test]
+    fn the_failure_line_lists_the_unreadable_processes_and_the_uid_without_a_value() {
+        let text = good_text().replace(
+            "LIVE|scan-proc|result=clean|hits=",
+            "LIVE|scan-proc|result=incomplete|hits=|unread=99:nginx:1000:denied,5:w5:0:other",
+        ) + "LIVE|whoami|uid=0\n";
+        let err = evaluate(Scenario::CloneLlm, &parse_report(&text).expect("parses")).expect_err("incomplete");
+        for needle in [
+            "scan-proc scan was INCOMPLETE",
+            "99:nginx:1000:denied",
+            "5:w5:0:other",
+            "uid=0",
+        ] {
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+        let leaky = text.replace("99:nginx", &format!("99:{}", sentinel()));
+        let err = evaluate(Scenario::CloneLlm, &parse_report(&leaky).expect("parses")).expect_err("incomplete");
+        assert!(!err.contains(&sentinel()) && err.contains("[redacted]"), "{err}");
     }
 
     #[test]
