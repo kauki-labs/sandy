@@ -90,8 +90,6 @@ pub enum MemoryProxyError {
 pub struct MemoryProxyConfig {
     /// Verified `https://` upstream base URL (for example `https://memory-sandbox.apps.int.kauki.xyz`).
     pub upstream_url: String,
-    /// Optional fallback host token file when no per-run `MemoryTokenBracket` is used.
-    pub token_file: Option<PathBuf>,
     /// Whether ACP/memory-enabled jobs automatically pair a host memory proxy.
     pub auto_enable: bool,
 }
@@ -147,25 +145,21 @@ impl MemoryProxyConfig {
         let Some(raw_url) = get(MEMORY_PROXY_UPSTREAM_URL_ENV).filter(|v| !v.trim().is_empty()) else {
             return Ok(None);
         };
-        let upstream_url = validate_upstream_url(&raw_url, false)?;
-        let token_file = get(MEMORY_TOKEN_FILE_ENV)
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from);
-        if token_file.is_some() {
-            let legacy_allowed = get(ALLOW_LEGACY_HOST_SECRETS_ENV).as_deref().is_some_and(|v| {
-                let trimmed = v.trim();
-                trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
-            });
-            if !legacy_allowed {
-                return Err(MemoryProxyError::Config(format!(
-                    "{MEMORY_TOKEN_FILE_ENV} is configured but legacy host secrets are disabled (set \
-                     {ALLOW_LEGACY_HOST_SECRETS_ENV}=1 to allow transitional fallback, INV-8)"
-                )));
-            }
+        if get(MEMORY_TOKEN_FILE_ENV).is_some() {
+            return Err(MemoryProxyError::Config(format!(
+                "deprecated host-file environment variable {MEMORY_TOKEN_FILE_ENV} is set: host-file secrets were \
+                 retired in favor of the unified credential-broker (SANDY_CRED_*) (INV-8)"
+            )));
         }
+        if get(ALLOW_LEGACY_HOST_SECRETS_ENV).is_some() {
+            return Err(MemoryProxyError::Config(format!(
+                "deprecated host-file environment variable {ALLOW_LEGACY_HOST_SECRETS_ENV} is set: host-file secrets \
+                 were retired in favor of the unified credential-broker (SANDY_CRED_*) (INV-8)"
+            )));
+        }
+        let upstream_url = validate_upstream_url(&raw_url, false)?;
         Ok(Some(Self {
             upstream_url,
-            token_file,
             auto_enable,
         }))
     }
@@ -777,32 +771,31 @@ mod memory_proxy_tests {
                 MEMORY_PROXY_UPSTREAM_URL_ENV,
                 "https://memory-sandbox.apps.int.kauki.xyz",
             ),
-            (MEMORY_TOKEN_FILE_ENV, "/run/sandy/memory-token"),
             (ACP_MEMORY_AUTO_ENV, "true"),
-            (ALLOW_LEGACY_HOST_SECRETS_ENV, "1"),
         ]);
         let cfg = MemoryProxyConfig::from_get(|k| env.get(k).map(|v| (*v).to_owned()))?
             .ok_or_else(|| anyhow::anyhow!("expected Some(config)"))?;
         assert_eq!(cfg.upstream_url, "https://memory-sandbox.apps.int.kauki.xyz");
-        assert_eq!(cfg.token_file, Some(PathBuf::from("/run/sandy/memory-token")));
         assert!(cfg.auto_enable);
         Ok(())
     }
 
     #[test]
-    fn legacy_host_secrets_should_be_refused_when_allow_legacy_flag_is_unset() {
-        let env: HashMap<&str, &str> = HashMap::from([
-            (
-                MEMORY_PROXY_UPSTREAM_URL_ENV,
-                "https://memory-sandbox.apps.int.kauki.xyz",
-            ),
-            (MEMORY_TOKEN_FILE_ENV, "/run/sandy/memory-token"),
-        ]);
-        let res = MemoryProxyConfig::from_get(|k| env.get(k).map(|v| (*v).to_owned()));
-        assert!(
-            matches!(res, Err(MemoryProxyError::Config(ref msg)) if msg.contains(ALLOW_LEGACY_HOST_SECRETS_ENV)),
-            "expected refusal of legacy host secrets without flag, got: {res:?}"
-        );
+    fn deprecated_memory_env_vars_should_be_refused() {
+        for deprecated_var in [MEMORY_TOKEN_FILE_ENV, ALLOW_LEGACY_HOST_SECRETS_ENV] {
+            let env: HashMap<&str, &str> = HashMap::from([
+                (
+                    MEMORY_PROXY_UPSTREAM_URL_ENV,
+                    "https://memory-sandbox.apps.int.kauki.xyz",
+                ),
+                (deprecated_var, "some-value"),
+            ]);
+            let res = MemoryProxyConfig::from_get(|k| env.get(k).map(|v| (*v).to_owned()));
+            assert!(
+                matches!(res, Err(MemoryProxyError::Config(ref msg)) if msg.contains(deprecated_var) && msg.contains("retired in favor of the unified credential-broker")),
+                "expected refusal of deprecated {deprecated_var}, got: {res:?}"
+            );
+        }
     }
 
     #[tokio::test]

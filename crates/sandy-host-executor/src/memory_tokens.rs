@@ -5,20 +5,17 @@
 //!   allowlist before minting or booting (fail closed).
 //! - Server-side trust boundary: always stamps `trust_stamp = "untrusted"` on every sandbox token; callers cannot
 //!   request elevated trust tiers.
-//! - Private `0600` token staging inside a `0700` dir, zeroized in memory, never logged (INV-1, INV-7).
-//! - Guaranteed revocation on normal exit, cancellation, timeout, or drop (`MemoryTokenBracket`).
-//! - Startup orphan sweep (`sweep_orphaned_memory_tokens`) revoking tokens recorded by a crashed/SIGKILLed executor
-//!   process.
+//! - Startup orphan sweep (`sweep_orphaned_memory_tokens`) revoking legacy tokens recorded by a crashed/SIGKILLed
+//!   executor process. Direct `:8443` minting via `MemoryTokenBracket` was retired in favor of the unified credential
+//!   broker (INV-8).
 
 use std::{
     collections::HashSet,
-    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use sandy_api::backend::{SecretRef, SecretSource};
 use sandy_executor_proto::{MemoryBankMount, MemorySpec};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -608,209 +605,6 @@ fn remove_orphaned_staging_dir(dir: &Path) -> Result<(), std::io::Error> {
     }
 }
 
-fn ensure_private_ledger_dir(dir: &Path) -> Result<(), MemoryTokenError> {
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| MemoryTokenError::Staging(format!("create ledger dir {}: {e}", dir.display())))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| MemoryTokenError::Staging(format!("chmod ledger dir {}: {e}", dir.display())))?;
-    }
-    sandy_fsutil::validate_private_dir(dir).map_err(MemoryTokenError::Staging)
-}
-
-fn ledger_file_name(pid: u32, token_id: &str) -> String {
-    let safe_id: String = token_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
-    format!("sandy-mem-{pid}-{safe_id}.json")
-}
-
-/// Scoped per-run memory token lifecycle bracket.
-///
-/// Mints and stages a `0600` `MEMORY_TOKEN` file before boot, records the `token_id` in the local
-/// orphan ledger, and revokes + deletes both the staged file and ledger entry on [`revoke`](Self::revoke)
-/// or [`Drop`].
-pub struct MemoryTokenBracket {
-    client: Arc<MemoryTokenClient>,
-    token_id: String,
-    staging_dir: PathBuf,
-    token_path: PathBuf,
-    ledger_path: PathBuf,
-    revoked: Mutex<bool>,
-}
-
-impl std::fmt::Debug for MemoryTokenBracket {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MemoryTokenBracket")
-            .field("token_id", &self.token_id)
-            .field("token_path", &self.token_path)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MemoryTokenBracket {
-    /// Validate `spec` against `config.allowed_banks`, mint a scoped `"untrusted"` token, record its
-    /// ledger entry, and stage `MEMORY_TOKEN` (`0600`) inside a private `0700` dir.
-    ///
-    /// Fail-closed: if staging or ledger persistence fails after minting, the token is immediately
-    /// revoked before returning the error.
-    ///
-    /// # Errors
-    /// Returns [`MemoryTokenError`] on policy denial, gateway failure, or staging I/O error.
-    pub fn mint_and_stage(
-        config: &MemoryGatewayConfig,
-        spec: &MemorySpec,
-        run_id: &str,
-        run_timeout_secs: u32,
-    ) -> Result<Self, MemoryTokenError> {
-        let client = Arc::new(MemoryTokenClient::from_config(config)?);
-        Self::mint_and_stage_with_client(config, client, spec, run_id, run_timeout_secs)
-    }
-
-    fn mint_and_stage_with_client(
-        config: &MemoryGatewayConfig,
-        client: Arc<MemoryTokenClient>,
-        spec: &MemorySpec,
-        run_id: &str,
-        run_timeout_secs: u32,
-    ) -> Result<Self, MemoryTokenError> {
-        let mounts = validate_mounts_against_policy(spec, &config.allowed_banks)?;
-        let ttl_secs = run_timeout_secs
-            .saturating_add(spec.ttl_slack_secs.max(30))
-            .min(MAX_MEMORY_TOKEN_TTL_SECS);
-        let principal = format!("sandbox:{run_id}");
-        let minted = client.mint_run_token(run_id, &principal, "sandbox", &mounts, ttl_secs)?;
-
-        let mut created_ledger: Option<PathBuf> = None;
-        let mut created_staging_dir: Option<PathBuf> = None;
-        let mut created_token_path: Option<PathBuf> = None;
-
-        let stage_res = (|| -> Result<(PathBuf, PathBuf, PathBuf), MemoryTokenError> {
-            ensure_private_ledger_dir(&config.ledger_dir)?;
-            let ledger_dir = sandy_fsutil::OwnedDir::open_private_0700(&config.ledger_dir).map_err(|e| {
-                MemoryTokenError::Staging(format!("open ledger dir {}: {e}", config.ledger_dir.display()))
-            })?;
-
-            let staging = sandy_fsutil::private_staging_dir("memtok")
-                .map_err(|e| MemoryTokenError::Staging(format!("create memory token staging dir: {e}")))?;
-            let staging_dir = staging.path().to_path_buf();
-            created_staging_dir = Some(staging_dir.clone());
-
-            let ledger_name = ledger_file_name(std::process::id(), &minted.token_id);
-            let record = LeaseLedgerRecord {
-                pid: std::process::id(),
-                token_id: minted.token_id.clone(),
-                run_id: run_id.to_owned(),
-                staging_dir: Some(staging_dir.clone()),
-            };
-            let record_bytes = serde_json::to_vec(&record)
-                .map_err(|e| MemoryTokenError::Staging(format!("serialize ledger record: {e}")))?;
-            let ledger_path = ledger_dir
-                .write_secret(&ledger_name, &record_bytes)
-                .map_err(|e| MemoryTokenError::Staging(format!("write ledger {ledger_name}: {e}")))?;
-            created_ledger = Some(ledger_path.clone());
-
-            let token_path = staging
-                .write_secret(MEMORY_TOKEN_SECRET_NAME, minted.bearer_token.as_bytes())
-                .map_err(|e| MemoryTokenError::Staging(format!("write token file {MEMORY_TOKEN_SECRET_NAME}: {e}")))?;
-            created_token_path = Some(token_path.clone());
-            Ok((staging_dir, token_path, ledger_path))
-        })();
-
-        let (staging_dir, token_path, ledger_path) = match stage_res {
-            Ok(paths) => paths,
-            Err(err) => {
-                if let Some(p) = created_token_path {
-                    let _ = std::fs::remove_file(p);
-                }
-                if let Some(d) = created_staging_dir {
-                    let _ = std::fs::remove_dir(d);
-                }
-                // Only drop the ledger entry once revocation succeeds; if revocation fails,
-                // leave the ledger file on disk so startup orphan sweep can retry.
-                if client.revoke_token(&minted.token_id).is_ok()
-                    && let Some(l) = created_ledger
-                {
-                    let _ = std::fs::remove_file(l);
-                }
-                return Err(err);
-            }
-        };
-
-        Ok(Self {
-            client,
-            token_id: minted.token_id,
-            staging_dir,
-            token_path,
-            ledger_path,
-            revoked: Mutex::new(false),
-        })
-    }
-
-    /// The revocable `token_id` minted for this run.
-    #[must_use]
-    pub fn token_id(&self) -> &str {
-        &self.token_id
-    }
-
-    /// Host-side `0600` file holding the minted bearer token (consumed by [`crate::memory_proxy::MemoryProxyGuard`]
-    /// so the token never enters the guest under INV-1).
-    #[must_use]
-    pub fn token_path(&self) -> &Path {
-        &self.token_path
-    }
-
-    /// File-sourced secret reference exposing `MEMORY_TOKEN` inside the guest's secret share.
-    #[must_use]
-    pub fn secret_ref(&self) -> SecretRef {
-        SecretRef {
-            root: None,
-            name: MEMORY_TOKEN_SECRET_NAME.to_owned(),
-            source: SecretSource::File(self.token_path.clone()),
-        }
-    }
-
-    /// Revoke the token at `memory-gateway` and wipe the staged token file and ledger record.
-    ///
-    /// Synchronized and retryable: local staged files are wiped immediately, and the bracket is
-    /// marked revoked only after the gateway confirms revocation so a transient error remains
-    /// retryable (including on [`Drop`]).
-    ///
-    /// # Errors
-    /// Returns [`MemoryTokenError::Gateway`] if the revoke HTTP call fails (local staged files are
-    /// always wiped regardless, and the ledger record stays on disk for retry or orphan sweep).
-    pub fn revoke(&self) -> Result<(), MemoryTokenError> {
-        let mut revoked = self.revoked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *revoked {
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(&self.token_path);
-        let _ = std::fs::remove_dir(&self.staging_dir);
-        match self.client.revoke_token(&self.token_id) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&self.ledger_path);
-                *revoked = true;
-                Ok(())
-            }
-            Err(err) => {
-                tracing::warn!(
-                    token_id = %self.token_id,
-                    error = %err,
-                    "failed to revoke per-run memory token; leaving ledger entry for retry or orphan sweep"
-                );
-                Err(err)
-            }
-        }
-    }
-}
-
-impl Drop for MemoryTokenBracket {
-    fn drop(&mut self) {
-        let _ = self.revoke();
-    }
-}
-
 fn process_is_alive(pid: u32) -> bool {
     use rustix::process::{Pid, test_kill_process};
 
@@ -903,12 +697,35 @@ pub fn sweep_orphaned_memory_tokens_until(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt as _};
+    use std::{
+        fs::OpenOptions,
+        io::Write as _,
+        os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+        sync::{Arc, Mutex},
+    };
 
     use anyhow::Context;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    fn ensure_private_ledger_dir(dir: &Path) -> Result<(), MemoryTokenError> {
+        if !dir.exists() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| MemoryTokenError::Staging(format!("create ledger dir {}: {e}", dir.display())))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| MemoryTokenError::Staging(format!("chmod ledger dir {}: {e}", dir.display())))?;
+        }
+        sandy_fsutil::validate_private_dir(dir).map_err(MemoryTokenError::Staging)
+    }
+
+    fn ledger_file_name(pid: u32, token_id: &str) -> String {
+        let safe_id: String = token_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        format!("sandy-mem-{pid}-{safe_id}.json")
+    }
 
     #[test]
     fn policy_should_enforce_bank_and_mode_ceiling_fail_closed() -> anyhow::Result<()> {
@@ -1099,126 +916,6 @@ mod tests {
             MemoryTokenClient::from_config(&cfg),
             Err(MemoryTokenError::NotConfigured(_))
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn bracket_should_mint_untrusted_stage_0600_and_revoke_on_drop() -> anyhow::Result<()> {
-        let (url, recorded) = start_mock_gateway()?;
-        let tmp = tempfile::tempdir()?;
-        let admin_tok = write_admin_token_0600(tmp.path())?;
-        let ledger_dir = tmp.path().join("ledger");
-
-        let cfg = MemoryGatewayConfig {
-            gateway_url: url,
-            cert_path: None,
-            key_path: None,
-            ca_path: None,
-            admin_token_file: Some(admin_tok),
-            allowed_banks: BankPolicyRule::parse_allowlist("org/curated:ro,sandbox/*:rw")?,
-            ledger_dir: ledger_dir.clone(),
-        };
-        let spec = MemorySpec {
-            mounts: vec![MemoryBankMount {
-                bank: "sandbox/run-9".to_owned(),
-                mode: "rw".to_owned(),
-            }],
-            ttl_slack_secs: 45,
-        };
-
-        let client = Arc::new(MemoryTokenClient::with_timeout_insecure_http_for_test(
-            &cfg,
-            DEFAULT_CALL_TIMEOUT,
-        )?);
-        let bracket = MemoryTokenBracket::mint_and_stage_with_client(&cfg, client, &spec, "run-9", 300)?;
-        let SecretSource::File(token_path) = bracket.secret_ref().source else {
-            anyhow::bail!("expected file-sourced secret");
-        };
-        let meta = std::fs::metadata(&token_path)?;
-        assert_eq!(meta.mode() & 0o777, 0o600, "staged memory token must be mode 0600");
-        assert_eq!(std::fs::read_to_string(&token_path)?, "ms2_live_secret_1");
-
-        // Verify POST body forced trust_stamp = "untrusted".
-        {
-            let calls = recorded.lock().expect("lock");
-            assert_eq!(calls.len(), 1);
-            let parsed: serde_json::Value = serde_json::from_str(&calls[0].1)?;
-            assert_eq!(parsed["trust_stamp"], "untrusted");
-            assert_eq!(parsed["run_id"], "run-9");
-            assert_eq!(parsed["ttl_secs"], 345);
-        }
-
-        // Dropping the bracket (cancel / timeout / exit) must revoke and clean up.
-        drop(bracket);
-        assert!(!token_path.exists(), "staged token file must be wiped on drop");
-        assert_eq!(
-            std::fs::read_dir(&ledger_dir)?.count(),
-            0,
-            "ledger record must be removed"
-        );
-
-        let calls = recorded.lock().expect("lock");
-        assert_eq!(calls.len(), 2);
-        assert!(calls[1].0.starts_with("DELETE /v2/tokens/tok-1 "));
-        Ok(())
-    }
-
-    #[test]
-    fn bracket_revoke_should_retry_after_transient_gateway_failure() -> anyhow::Result<()> {
-        let (url, recorded) = start_mock_gateway_with_delete_failures(1)?;
-        let tmp = tempfile::tempdir()?;
-        let admin_tok = write_admin_token_0600(tmp.path())?;
-        let ledger_dir = tmp.path().join("ledger");
-
-        let cfg = MemoryGatewayConfig {
-            gateway_url: url,
-            cert_path: None,
-            key_path: None,
-            ca_path: None,
-            admin_token_file: Some(admin_tok),
-            allowed_banks: BankPolicyRule::parse_allowlist("sandbox/*:rw")?,
-            ledger_dir: ledger_dir.clone(),
-        };
-        let spec = MemorySpec {
-            mounts: vec![MemoryBankMount {
-                bank: "sandbox/run-retry".to_owned(),
-                mode: "rw".to_owned(),
-            }],
-            ttl_slack_secs: 30,
-        };
-
-        let client = Arc::new(MemoryTokenClient::with_timeout_insecure_http_for_test(
-            &cfg,
-            DEFAULT_CALL_TIMEOUT,
-        )?);
-        let bracket = MemoryTokenBracket::mint_and_stage_with_client(&cfg, client, &spec, "run-retry", 120)?;
-        let SecretSource::File(token_path) = bracket.secret_ref().source else {
-            anyhow::bail!("expected file-sourced secret");
-        };
-
-        // First revoke hits HTTP 503: token file is wiped, ledger remains, and retry stays enabled.
-        assert!(bracket.revoke().is_err());
-        assert!(
-            !token_path.exists(),
-            "staged token file must be wiped even on gateway error"
-        );
-        assert_eq!(
-            std::fs::read_dir(&ledger_dir)?.count(),
-            1,
-            "ledger record must remain when revocation fails"
-        );
-
-        // Drop retries revocation and succeeds (HTTP 204), clearing the ledger.
-        drop(bracket);
-        assert_eq!(
-            std::fs::read_dir(&ledger_dir)?.count(),
-            0,
-            "ledger record must be cleared after retry succeeds"
-        );
-        let calls = recorded.lock().expect("lock");
-        assert_eq!(calls.len(), 3, "expected 1 POST + 2 DELETE calls");
-        assert!(calls[1].0.starts_with("DELETE /v2/tokens/tok-1 "));
-        assert!(calls[2].0.starts_with("DELETE /v2/tokens/tok-1 "));
         Ok(())
     }
 

@@ -355,8 +355,8 @@ async fn allowlist_intersection_should_refuse_lease_when_broker_upstream_is_outs
 }
 
 #[test]
-fn legacy_claude_oauth_env_should_be_refused_when_allow_legacy_flag_is_unset() -> Result<()> {
-    use sandy_egress_proxy::{ALLOW_LEGACY_HOST_SECRETS_ENV, CLAUDE_OAUTH_TOKENS_DIR_ENV, load_llm_routes_from_get};
+fn legacy_claude_oauth_env_should_be_refused_as_deprecated() -> Result<()> {
+    use sandy_egress_proxy::{CLAUDE_OAUTH_TOKENS_DIR_ENV, load_llm_routes_from_get};
 
     let dir = tempfile::tempdir()?;
     let dir_str = dir.path().display().to_string();
@@ -364,12 +364,11 @@ fn legacy_claude_oauth_env_should_be_refused_when_allow_legacy_flag_is_unset() -
     let env_map = [(CLAUDE_OAUTH_TOKENS_DIR_ENV, dir_str.as_str())];
     let get = |k: &str| env_map.iter().find(|(key, _)| *key == k).map(|(_, v)| (*v).to_string());
 
-    let err = load_llm_routes_from_get(&[], get)
-        .expect_err("expected error refusing legacy host secrets when allow flag is unset");
+    let err =
+        load_llm_routes_from_get(&[], get).expect_err("expected error refusing legacy host secrets as deprecated");
 
     assert!(
-        err.contains("legacy host secret configuration via env is disabled")
-            && err.contains(ALLOW_LEGACY_HOST_SECRETS_ENV),
+        err.contains("deprecated host-file environment variable") && err.contains(CLAUDE_OAUTH_TOKENS_DIR_ENV),
         "unexpected error message: {err}"
     );
 

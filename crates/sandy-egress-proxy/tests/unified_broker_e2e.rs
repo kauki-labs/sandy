@@ -353,7 +353,7 @@ async fn unified_broker_e2e_should_serve_all_llm_routes_inject_tokens_and_releas
     );
     assert_eq!(
         headers.get("anthropic-beta").map(String::as_str),
-        Some("oauth-2025-04-20")
+        Some("guest-beta,oauth-2025-04-20")
     );
     assert_eq!(headers.get("x-api-key"), None);
 

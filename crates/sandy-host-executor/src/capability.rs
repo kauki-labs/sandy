@@ -52,6 +52,12 @@ pub enum DetectError {
     /// Broker credential mint configuration error (INV-5 fail-closed).
     #[error("broker credential mint configuration error: {0}")]
     BrokerConfig(String),
+    /// A retired/deprecated host-file secret environment variable was found set (INV-8 fail-closed).
+    #[error(
+        "deprecated host-file environment variable {0} is set: host-file secrets were retired in favor of the unified \
+         credential-broker (SANDY_CRED_*) (INV-8)"
+    )]
+    DeprecatedKnob(&'static str),
 }
 
 /// Detect this host's architecture from the running process's own build
@@ -209,6 +215,29 @@ const TRANSFER_FLAG: &str = "SANDY_HOST_TRANSFER";
 /// Knobs that older executors read and this one ignores (the guest NIC profile was removed, #864).
 const REMOVED_KNOBS: [&str; 2] = ["SANDY_NETWORK", "SANDY_TAP"];
 
+/// Host-secret knobs that were retired in favor of the unified credential-broker (INV-8).
+/// If any of these environment variables is set (even empty or whitespace), executor startup must fail-closed.
+pub const DEPRECATED_HOST_SECRET_KNOBS: [&str; 5] = [
+    "SANDY_ALLOW_LEGACY_HOST_SECRETS",
+    "SANDY_CLAUDE_OAUTH_TOKENS_DIR",
+    "SANDY_CLAUDE_OAUTH_TOKEN_FILE",
+    "SANDY_LLM_GATEWAY_TOKEN_FILE",
+    "SANDY_MEMORY_TOKEN_FILE",
+];
+
+/// Check that no retired host-secret environment variables are set.
+///
+/// # Errors
+/// Returns [`DetectError::DeprecatedKnob`] naming the first deprecated knob found.
+pub fn check_no_deprecated_knobs(lookup: impl Fn(&str) -> Option<String>) -> Result<(), DetectError> {
+    for knob in DEPRECATED_HOST_SECRET_KNOBS {
+        if lookup(knob).is_some() {
+            return Err(DetectError::DeprecatedKnob(knob));
+        }
+    }
+    Ok(())
+}
+
 /// Parse an operator flag: a yes spelling (`1`, `true`, `yes`) is `true`; a no spelling (`0`, `false`, `no`), empty or
 /// unset is `false`; case-insensitive and trimmed. Anything else is refused by name rather than read as `false`, so a
 /// typo meant as opt-in does not hide.
@@ -265,6 +294,7 @@ fn detect_proxy_credentials_from(get: impl Fn(&str) -> Option<String>) -> bool {
 /// # Errors
 /// Same as [`detect_capabilities`].
 pub fn detect_register_capabilities() -> Result<sandy_executor_proto::Capabilities, DetectError> {
+    check_no_deprecated_knobs(|k| std::env::var(k).ok())?;
     let ignored = removed_knobs_from(|k| std::env::var(k).ok());
     if !ignored.is_empty() {
         tracing::warn!(knobs = ?ignored, "these environment variables were removed and are ignored");
@@ -1086,5 +1116,43 @@ ECSCtHsCICg8txdIIRcjalNCCb0A1R2895wCQhCJ5G97GZF9o0vr
             );
         }
         Ok(())
+    }
+
+    /// Block 7 (INV-8): startup check refuses every one of the 5 retired host-secret env vars with an explicit error
+    /// naming the variable and leaking zero secret bytes (INV-6).
+    #[test]
+    fn check_no_deprecated_knobs_refuses_every_retired_host_secret_env_var() {
+        for knob in DEPRECATED_HOST_SECRET_KNOBS {
+            let secret_val = "super-secret-token-bytes-12345";
+            let env = |k: &str| (k == knob).then(|| secret_val.to_string());
+            let err = check_no_deprecated_knobs(env).expect_err("must fail closed on retired knob");
+            assert!(
+                matches!(err, DetectError::DeprecatedKnob(name) if name == knob),
+                "expected DeprecatedKnob({knob}), got: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(knob), "error message must name the deprecated knob: {msg}");
+            assert!(
+                msg.contains("retired in favor of the unified credential-broker"),
+                "error message must cite retirement reason: {msg}"
+            );
+            assert!(
+                !msg.contains(secret_val),
+                "INV-6: zero secret bytes leaked in error message: {msg}"
+            );
+        }
+
+        // Unset must succeed; empty or whitespace-only values must still fail closed (INV-8).
+        assert!(check_no_deprecated_knobs(|_| None).is_ok());
+        for knob in DEPRECATED_HOST_SECRET_KNOBS {
+            for blank in ["", "   "] {
+                let blank_env = |k: &str| (k == knob).then(|| blank.to_string());
+                let err = check_no_deprecated_knobs(blank_env).expect_err("blank deprecated knob must fail closed");
+                assert!(
+                    matches!(err, DetectError::DeprecatedKnob(name) if name == knob),
+                    "expected DeprecatedKnob({knob}) for {blank:?}, got: {err:?}"
+                );
+            }
+        }
     }
 }
