@@ -577,6 +577,13 @@ fn evaluate_clone_llm(report: &Report) -> Result<String, String> {
     check("tools", "git", "ok", "git is missing from the guest image");
     check("tools", "curl", "ok", "curl is missing from the guest image");
     check("clone", "result", "ok", "the clone did not succeed");
+    // github.com:443 is in the preset, so a plain CONNECT clone of a public repo succeeds without the credential path.
+    check(
+        "clone",
+        "route",
+        "forge",
+        "the clone did not use the proxy's forge route",
+    );
     check("llm", "http", "200", "the LLM call did not return 200");
     for line in ["scan-env", "scan-proc", "scan-fs"] {
         match report.field(line, "result") {
