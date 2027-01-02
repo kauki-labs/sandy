@@ -6,7 +6,7 @@
 //! directory and exits without waiting for the children.
 
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     io,
     os::unix::process::CommandExt as _,
     path::PathBuf,
@@ -177,13 +177,14 @@ impl Drop for Permit<'_> {
 /// Tracks live children so an interrupt can end them, and the identity directory so a second interrupt can remove it.
 #[derive(Default)]
 pub(crate) struct Supervisor {
-    pids: Mutex<BTreeSet<u32>>,
+    /// Live children and whether each is cleanup (spared by the interrupt).
+    pids: Mutex<BTreeMap<u32, AfterInterrupt>>,
     interrupted: AtomicBool,
     identity_dir: Mutex<Option<PathBuf>>,
 }
 
 /// Whether a command may start after an interrupt.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AfterInterrupt {
     /// A scenario step: refused once interrupted.
     Refuse,
@@ -201,18 +202,22 @@ impl Supervisor {
         *self.identity_dir.lock().unwrap_or_else(PoisonError::into_inner) = dir;
     }
 
-    /// First interrupt: SIGTERM every live child once. Later ones: remove the identity directory and exit.
+    /// First interrupt: SIGTERM every live scenario child once; cleanup children (the restore hook) are spared. Later
+    /// ones: remove the identity directory and exit.
     pub(crate) fn on_signal(&self, code: i32) {
         if self.interrupted.swap(true, Ordering::SeqCst) {
             if let Some(dir) = self.identity_dir.lock().unwrap_or_else(PoisonError::into_inner).take() {
                 let _ = std::fs::remove_dir_all(dir);
             }
-            eprintln!("live_proxy_credential: second interrupt; exiting without waiting for the jobs to cancel");
+            eprintln!(
+                "live_proxy_credential: second interrupt; exiting without waiting for the jobs to cancel (if \
+                 revocation was running, run SANDY_LIVE_RESTORE_CMD by hand)"
+            );
             std::process::exit(code);
         }
         eprintln!("live_proxy_credential: interrupted; cancelling the running jobs");
         let pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
-        for pid in pids.iter() {
+        for (pid, _) in pids.iter().filter(|(_, when)| **when == AfterInterrupt::Refuse) {
             if let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) {
                 let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
             }
@@ -226,7 +231,7 @@ impl Supervisor {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
         }
         let child = command.process_group(0).spawn()?;
-        pids.insert(child.id());
+        pids.insert(child.id(), when);
         Ok(child)
     }
 
@@ -281,14 +286,20 @@ impl Supervisor {
     }
 }
 
-/// Forward SIGINT and SIGTERM to `supervisor` from a background thread.
+/// Forward SIGINT, SIGTERM, SIGHUP and SIGQUIT to `supervisor` from a background thread, so a closed terminal also
+/// cancels the jobs, runs the restore hook and removes the identity directory.
 pub(crate) fn watch_signals(supervisor: Arc<Supervisor>) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
     let (ready_tx, ready_rx) = mpsc::channel();
     std::thread::spawn(move || {
         runtime.block_on(async move {
             use tokio::signal::unix::{SignalKind, signal};
-            let (Ok(mut int), Ok(mut term)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate())) else {
+            let (Ok(mut int), Ok(mut term), Ok(mut hup), Ok(mut quit)) = (
+                signal(SignalKind::interrupt()),
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+                signal(SignalKind::quit()),
+            ) else {
                 let _ = ready_tx.send(false);
                 return;
             };
@@ -297,6 +308,8 @@ pub(crate) fn watch_signals(supervisor: Arc<Supervisor>) -> io::Result<()> {
                 let code = tokio::select! {
                     _ = int.recv() => 130,
                     _ = term.recv() => 143,
+                    _ = hup.recv() => 129,
+                    _ = quit.recv() => 131,
                 };
                 supervisor.on_signal(code);
             }
@@ -414,6 +427,32 @@ mod tests {
             .status_within(&mut Command::new("true"), Duration::from_secs(5), AfterInterrupt::Run)
             .expect("cleanup runs");
         assert!(cleanup.is_some_and(|s| s.success()));
+    }
+
+    #[test]
+    fn an_interrupt_spares_a_running_cleanup_command() {
+        let sup = Arc::new(Supervisor::default());
+        let worker = {
+            let sup = Arc::clone(&sup);
+            std::thread::spawn(move || {
+                sup.status_within(
+                    Command::new("sh").args(["-c", "sleep 1"]),
+                    Duration::from_secs(10),
+                    AfterInterrupt::Run,
+                )
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sup.pids.lock().expect("pids").is_empty() {
+            assert!(Instant::now() < deadline, "the child never registered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sup.on_signal(130);
+        let status = worker.join().expect("join").expect("spawn");
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "the restore hook was terminated: {status:?}"
+        );
     }
 
     #[test]

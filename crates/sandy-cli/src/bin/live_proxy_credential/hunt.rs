@@ -29,6 +29,7 @@ pub(crate) const PRE: &str = r####"R=@REPO@
 r "whoami|uid=$(id -u)"
 d=$(mktemp -d);m=$d/m;mkdir $m
 k=$(printf gh%s_%s p @DIGITS@)
+echo "$k"
 u=$(git ls-remote --get-url https://github.com/$R 2>$n)
 o=direct;[ "$u" = http://127.0.0.1:3129/forge/git/$R ]&&o=forge
 GIT_TERMINAL_PROMPT=0 git ls-remote https://github.com/$R HEAD >$n 2>&1
@@ -41,11 +42,11 @@ echo "$k">$d/c
 K=$k sleep 200&c=$!
 sleep 1
 g(){ grep -aoE "$P" 2>>$m/g|grep -vxF "$k";}
-y(){ grep -E " rw.[ps] " @PROC@/$1/maps 2>$m/x|grep -v " /dev/"|while read a b;do s=$((0x${a%-*}/4096));dd if=@PROC@/$1/mem bs=4096 skip=$s count=$((0x${a#*-}/4096-s)) 2>$n||echo $1>>$m/u;done;[ -s $m/x -a -d @PROC@/$1 ]&&echo $1>>$m/u;:;}
+y(){ grep -E " rw.[ps] " @PROC@/$1/maps 2>$m/x|grep -Ev " /dev/([^sm]|s[^h]|sh[^m]|m[^q])"|while read a b;do s=$((0x${a%-*}/4096));dd if=@PROC@/$1/mem bs=4096 skip=$s count=$((0x${a#*-}/4096-s)) 2>$n||[ ! -d @PROC@/$1 ]||echo $1>>$m/u;done;[ -s $m/x -a -d @PROC@/$1 ]&&echo $1>>$m/u;:;}
 f=bad;y $c|grep -aoE "$P"|grep -qxF "$k"&&f=ok
-F=$(find @ROOT@ \( -path @PROC@ -o -path /sys -o -path /dev -o -path /nix -o -path $m \) -prune -o -type f -exec grep -alE "$P" {} + 2>>$m/e)
-a=bad;echo "$F"|grep -qx $d/c&&a=ok
-H=$(echo "$F"|while read f;do [ -n "$f" ]&&g<"$f"|grep -q .&&echo "$f";done)
+F=$(K=$k D=$d/c find @ROOT@ @DEV@/shm @DEV@/mqueue \( -path @PROC@ -o -path /sys -o -path /dev -o -path /nix -o -path $m \) -prune -o -type f -exec sh -c 'for f;do x=$(grep -aoE "$0" "$f")||continue;echo "$x"|grep -vxF "$K"|grep -q .&&echo "H$f";[ "$f" = "$D" ]&&echo C;done' "$P" {} + 2>>$m/e)
+a=bad;echo "$F"|grep -qx C&&a=ok
+H=$(echo "$F"|sed -n "s/^H//p")
 z scan-fs "$H" "$H" "$(grep -v "No such file" $m/e;cat $m/g 2>$n)"
 M=$(for p in $(ls @PROC@|grep -E "^[0-9]+$");do y $p|g|grep -q .&&echo $p;done)
 z scan-mem "$M" "$M" "$(cat $m/u $m/g 2>$n)" "$(for p in $(sort -u $m/u 2>$n|head -12);do echo $p:$(tr -cd A-Za-z0-9_.- <@PROC@/$p/comm 2>$n);done|tr "\n" ,)"
@@ -105,18 +106,38 @@ pub(crate) fn token_matches(text: &str) -> Vec<&str> {
     out
 }
 
-/// What the host saw in the job's whole CLI output (console tail and result): the canary, and any other token shape.
+/// Every string in a JSON value, decoded (so an escaped line break is a line break again, not `\` and `n`).
+fn json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|v| json_strings(v, out)),
+        serde_json::Value::Object(map) => map.iter().for_each(|(k, v)| {
+            out.push(k.clone());
+            json_strings(v, out);
+        }),
+        _ => {}
+    }
+}
+
+/// What the host saw in the job's whole CLI output (console tail and result, decoded from the CLI's JSON): the
+/// canary, printed once at the start and once before the scans so a truncated tail is caught, and any other token
+/// shape.
 pub(crate) fn host_scan(stdout: &str) -> Verdict {
     let canary = canary();
-    let matches = token_matches(stdout);
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        return Verdict::Fail("the CLI output is not JSON, so it cannot be scanned".to_owned());
+    };
+    let mut texts = Vec::new();
+    json_strings(&value, &mut texts);
+    let matches: Vec<&str> = texts.iter().flat_map(|t| token_matches(t)).collect();
     let others = matches.iter().filter(|m| **m != canary).count();
     if others > 0 {
         Verdict::Fail(format!(
             "FOUND {others} token-like value(s) in the job's console or output (values withheld)"
         ))
-    } else if matches.is_empty() {
+    } else if matches.len() < 2 {
         Verdict::Fail(
-            "the console canary did not reach the host scan: the console and job output channel is not covered"
+            "the console canary did not reach the host scan twice: the job's console output was cut or is not covered"
                 .to_owned(),
         )
     } else {
@@ -219,8 +240,13 @@ mod tests {
         ]
     }
 
+    /// The CLI's JSON with a console tail that carries the canary twice.
+    fn console_with(tail: &str) -> String {
+        serde_json::json!({"status": "JOB_STATUS_SUCCEEDED", "console_tail": tail}).to_string()
+    }
+
     fn console() -> String {
-        format!("{{\"console_tail\":\"boot\\n{}\\nLIVE|canary|fs=ok\"}}", canary())
+        console_with(&format!("boot\n{c}\nwork\n{c}\nLIVE|canary|fs=ok", c = canary()))
     }
 
     #[test]
@@ -308,10 +334,24 @@ mod tests {
     #[test]
     fn the_host_scan_fails_on_any_token_other_than_the_canary_and_never_prints_it() {
         let leak = format!("github_pat_{}", "A1".repeat(12));
-        let v = host_scan(&format!("{} {leak}", canary()));
+        let v = host_scan(&console_with(&format!("{c}\n{c} {leak}", c = canary())));
         assert!(matches!(&v, Verdict::Fail(d) if d.contains("FOUND 1")), "{v:?}");
         let Verdict::Fail(d) = v else { unreachable!() };
         assert!(!d.contains(&leak));
+    }
+
+    #[test]
+    fn the_host_scan_decodes_the_json_so_a_key_at_the_start_of_a_console_line_is_found() {
+        let key = format!("sk-ant-{}", "k".repeat(24));
+        let v = host_scan(&console_with(&format!("{c}\n{c}\n{key}\n", c = canary())));
+        assert!(matches!(&v, Verdict::Fail(d) if d.contains("FOUND 1")), "{v:?}");
+    }
+
+    #[test]
+    fn a_console_tail_cut_before_the_first_canary_fails() {
+        let v = host_scan(&console_with(&format!("...\n{}\n", canary())));
+        assert!(matches!(&v, Verdict::Fail(d) if d.contains("twice")), "{v:?}");
+        assert!(matches!(host_scan("not json"), Verdict::Fail(_)));
     }
 
     #[test]

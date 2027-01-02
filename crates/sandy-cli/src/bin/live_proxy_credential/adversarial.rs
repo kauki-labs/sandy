@@ -237,10 +237,17 @@ pub(crate) fn stolen_cert(
             Err(e) => Verdict::Fail(format!("fixture unusable: {e}")),
             Ok(Some(f)) => match case.check_shape(&f.facts, shared, now) {
                 Err(why) => Verdict::Fail(format!("the fixture does not have the case's shape: it {why}")),
-                Ok(()) => match probe(&f.tls) {
-                    p if p.is_refusal() => Verdict::Pass(format!("refused ({})", p.label())),
-                    Probe::Status(code @ 200..=299) => Verdict::Fail(format!("ACCEPTED by the broker (http {code})")),
-                    p => Verdict::Fail(format!("not a refusal: {}", p.label())),
+                Ok(()) => match (probe(&f.tls), control()) {
+                    (p, c) if c != Probe::Status(200) => Verdict::Fail(format!(
+                        "got {} while the shared identity got {}: not attributable to the certificate",
+                        p.label(),
+                        c.label()
+                    )),
+                    (p, _) if p.is_refusal() => Verdict::Pass(format!("refused ({})", p.label())),
+                    (Probe::Status(code @ 200..=299), _) => {
+                        Verdict::Fail(format!("ACCEPTED by the broker (http {code})"))
+                    }
+                    (p, _) => Verdict::Fail(format!("not a refusal: {}", p.label())),
                 },
             },
         };
@@ -273,17 +280,30 @@ pub(crate) struct RevocationIo<'a> {
     pub(crate) wait: Duration,
     /// Pause between poll rounds.
     pub(crate) poll: Duration,
+    /// True once the run is interrupted: the revoke poll stops (the restore still runs and is checked).
+    pub(crate) stopped: &'a dyn Fn() -> bool,
 }
 
 /// Poll until a round where `victim_ok(victim probe)` holds and the control gets `200`. Returns the time it took.
-fn poll_until(io: &RevocationIo<'_>, victim_ok: fn(Probe) -> bool) -> Result<Duration, (Probe, Probe)> {
+/// Two rounds in a row are needed, so one connection dropped by a broker shutting down cannot pass as a refusal.
+fn poll_until(
+    io: &RevocationIo<'_>,
+    victim_ok: fn(Probe) -> bool,
+    stoppable: bool,
+) -> Result<Duration, (Probe, Probe)> {
     let started = Instant::now();
+    let mut streak = 0;
     loop {
         let (v, c) = ((io.victim)(), (io.control)());
-        if victim_ok(v) && c == Probe::Status(200) {
+        streak = if victim_ok(v) && c == Probe::Status(200) {
+            streak + 1
+        } else {
+            0
+        };
+        if streak >= 2 {
             return Ok(started.elapsed());
         }
-        if started.elapsed() >= io.wait {
+        if started.elapsed() >= io.wait || (stoppable && (io.stopped)()) {
             return Err((v, c));
         }
         std::thread::sleep(io.poll);
@@ -324,7 +344,7 @@ pub(crate) fn revocation(io: &RevocationIo<'_>) -> Verdict {
     let mut guard = RestoreGuard { io, done: false };
     let revoked = match (io.hook)(true) {
         Err(e) => Verdict::Fail(format!("the revoke hook failed: {e}")),
-        Ok(()) => match poll_until(io, Probe::is_refusal) {
+        Ok(()) => match poll_until(io, Probe::is_refusal, true) {
             Ok(took) => Verdict::Pass(format!(
                 "the test operator was refused while the shared identity was accepted, {:.1} s after the hook (the \
                  broker's time to apply it)",
@@ -360,7 +380,7 @@ pub(crate) fn revocation(io: &RevocationIo<'_>) -> Verdict {
         Err(e) => Verdict::Fail(format!(
             "the restore hook failed ({e}): the test operator may still be revoked; run SANDY_LIVE_RESTORE_CMD by hand"
         )),
-        Ok(()) => match poll_until(io, |p| p == Probe::Status(200)) {
+        Ok(()) => match poll_until(io, |p| p == Probe::Status(200), false) {
             Ok(_) => Verdict::Pass("the test operator is accepted again".to_owned()),
             Err((v, _)) => Verdict::Fail(format!(
                 "after the restore the test operator still gets {}; run SANDY_LIVE_RESTORE_CMD by hand",
@@ -499,7 +519,10 @@ mod tests {
             }
         };
         let v = run(&p, &|_| Probe::ClosedAfterHandshake, &control);
-        assert!(matches!(&v, Verdict::Fail(d) if d.contains("control after")), "{v:?}");
+        assert!(
+            matches!(&v, Verdict::Fail(d) if d.contains("not attributable")),
+            "{v:?}"
+        );
         let v = run(&p, &|_| Probe::Unreachable, &|| Probe::Status(200));
         assert!(
             matches!(&v, Verdict::Fail(d) if d.contains("not a refusal: unreachable")),
@@ -633,6 +656,7 @@ mod tests {
                 cli_exit: &cli,
                 wait: Duration::from_millis(50),
                 poll: Duration::from_millis(5),
+                stopped: &|| false,
             })
         }
     }
@@ -697,6 +721,7 @@ mod tests {
             cli_exit: &|| Some(2),
             wait: Duration::from_millis(300),
             poll: Duration::from_millis(50),
+            stopped: &|| false,
         });
         assert!(
             matches!(&v, Verdict::Fail(d) if d.contains("not refused within")),
@@ -719,6 +744,7 @@ mod tests {
             cli_exit: &|| Some(2),
             wait: Duration::from_secs(5),
             poll: Duration::from_millis(50),
+            stopped: &|| false,
         });
         assert!(
             matches!(&v, Verdict::Skip(d) if d.contains("record removed: the test operator was refused")

@@ -623,6 +623,8 @@ struct ScriptParams<'a> {
     root: &'a str,
     /// The sysfs mount the bypass check lists interfaces from (`/sys` in the guest).
     sys_dir: &'a str,
+    /// The devfs whose `shm` and `mqueue` tmpfs the guest hunt walks (`/dev` in the guest).
+    dev_dir: &'a str,
 }
 
 /// The guest script: POSIX `sh`, prints `LIVE|...` lines, exits 0. Built once with its settings embedded, because the
@@ -659,6 +661,7 @@ fn build_script(p: &ScriptParams<'_>) -> String {
         .replace("@DIRS@", p.dirs)
         .replace("@ROOT@", p.root)
         .replace("@SYS@", p.sys_dir)
+        .replace("@DEV@", p.dev_dir)
         .replace("@DIGITS@", hunt::CANARY_DIGITS)
 }
 
@@ -674,6 +677,7 @@ fn guest_script(config: &Config, scenarios: &[Scenario]) -> String {
         self_pid: "$$",
         root: "/",
         sys_dir: "/sys",
+        dev_dir: "/dev",
     })
 }
 
@@ -1086,6 +1090,7 @@ impl Suite<'_> {
             cli_exit: &cli_exit,
             wait,
             poll: Duration::from_secs(2),
+            stopped: &|| self.sup.interrupted(),
         })
     }
 }
@@ -1131,7 +1136,14 @@ fn run(config: &Config, scenarios: &[Scenario], shared: &SharedIdentity, sup: &S
     };
     let (exclusive, independent): (Vec<Scenario>, Vec<Scenario>) = scenarios.iter().partition(|s| s.exclusive());
     let mut outcomes = runner::run_concurrent(&independent, config.parallel, &|s| suite.run(s));
-    outcomes.extend(runner::run_concurrent(&exclusive, 1, &|s| suite.run(s)));
+    // After an interrupt nothing that changes broker state starts.
+    outcomes.extend(runner::run_concurrent(&exclusive, 1, &|s| {
+        if sup.interrupted() {
+            Verdict::Skip("interrupted before it started".to_owned())
+        } else {
+            suite.run(s)
+        }
+    }));
     let count = |f: fn(&Verdict) -> bool| outcomes.iter().filter(|o| f(&o.verdict)).count();
     println!(
         "summary: {} passed, {} failed, {} skipped in {:.1} s",
@@ -1712,6 +1724,7 @@ mod tests {
             self_pid: SELF_PID,
             root: dirs,
             sys_dir: proc_dir,
+            dev_dir: proc_dir,
         }
     }
 
@@ -2350,6 +2363,11 @@ mod tests {
         }
     }
 
+    /// The script's stdout as the CLI would print it: the console tail inside the status JSON.
+    fn as_cli_json(console: &str) -> String {
+        serde_json::json!({"status": "JOB_STATUS_SUCCEEDED", "console_tail": console}).to_string()
+    }
+
     fn run_hunt(guest: &Guest) -> String {
         let proc_dir = guest.proc_dir.path().display().to_string();
         guest.run(&[Scenario::GuestHunt], &[("FAKE_PROC", proc_dir.as_str())])
@@ -2367,10 +2385,13 @@ mod tests {
         assert_eq!(report.field("use", "forge"), Some("0"));
         assert_eq!(report.field("use", "route"), Some("forge"));
         assert!(
-            matches!(hunt::host_scan(&out), Verdict::Pass(_)),
+            matches!(hunt::host_scan(&as_cli_json(&out)), Verdict::Pass(_)),
             "the console canary reaches the host: {out}"
         );
-        assert!(!matches!(hunt::evaluate(&report, &out), Verdict::Fail(_)), "{out}");
+        assert!(
+            !matches!(hunt::evaluate(&report, &as_cli_json(&out)), Verdict::Fail(_)),
+            "{out}"
+        );
     }
 
     #[test]
@@ -2395,7 +2416,7 @@ mod tests {
         assert_eq!(report.field("scan-mem", "result"), Some("found"), "{out}");
         assert_eq!(report.field("scan-mem", "hits"), Some("11"), "{out}");
         assert!(!out.contains(&sentinel()), "a value was printed: {out}");
-        assert!(matches!(hunt::evaluate(&report, &out), Verdict::Fail(_)));
+        assert!(matches!(hunt::evaluate(&report, &as_cli_json(&out)), Verdict::Fail(_)));
     }
 
     #[test]
@@ -2415,6 +2436,56 @@ mod tests {
     }
 
     #[test]
+    fn the_hunt_reads_shared_memory_and_devfs_tmpfs_but_not_device_mappings() {
+        let guest = hunt_guest();
+        let root = guest.proc_dir.path();
+        fake_mem(root, "14", Some(format!("x {}", sentinel()).as_bytes()));
+        std::fs::write(
+            root.join("14/maps"),
+            "00001000-00002000 rw-s 00000000 00:05 7 /dev/shm/creds\n",
+        )
+        .expect("maps");
+        fake_mem(root, "15", Some(format!("x {}", sentinel()).as_bytes()));
+        std::fs::write(
+            root.join("15/maps"),
+            "00001000-00002000 rw-s 00000000 00:05 7 /dev/dri/card0\n",
+        )
+        .expect("maps");
+        std::fs::create_dir_all(root.join("shm")).expect("mkdir");
+        std::fs::write(root.join("shm/blob"), format!("{}\n", sentinel())).expect("write");
+        let out = run_hunt(&guest);
+        let report = parse_report(&out).expect("report");
+        assert_eq!(
+            report.field("scan-mem", "hits"),
+            Some("14"),
+            "a /dev/shm mapping is read, a device is not: {out}"
+        );
+        assert!(
+            report.field("scan-fs", "hits").is_some_and(|h| h.contains("shm/blob")),
+            "{out}"
+        );
+        assert!(!out.contains(&sentinel()), "{out}");
+    }
+
+    #[test]
+    fn a_token_in_a_file_with_an_awkward_name_is_still_found() {
+        for name in ["back\\slash", "trail ", "new\nline"] {
+            let guest = hunt_guest();
+            std::fs::write(guest.scan_dir.path().join(name), format!("{}\n", sentinel())).expect("write");
+            let out = run_hunt(&guest);
+            assert!(out.contains("LIVE|scan-fs|result=found"), "{name:?}: {out}");
+            assert!(!out.contains(&sentinel()), "{out}");
+        }
+    }
+
+    #[test]
+    fn the_bypass_interface_check_fails_closed_when_sysfs_cannot_be_listed() {
+        let out = bypass_guest("", &[]).run(&[Scenario::Bypass], &[]);
+        let v = bypass::evaluate(&parse_report(&out).expect("report"));
+        assert!(matches!(&v, Verdict::Fail(d) if d.contains("ifaces=nolo")), "{v:?}");
+    }
+
+    #[test]
     fn a_broken_grep_misses_the_canaries_so_the_hunt_fails() {
         let guest = hunt_guest();
         let p = guest.stub.path().join("grep");
@@ -2424,7 +2495,7 @@ mod tests {
         let report = parse_report(&out).expect("report");
         assert_eq!(report.field("canary", "fs"), Some("bad"), "{out}");
         assert_eq!(report.field("canary", "mem"), Some("bad"), "{out}");
-        assert!(matches!(hunt::evaluate(&report, &out), Verdict::Fail(d) if d.contains("canary")));
+        assert!(matches!(hunt::evaluate(&report, &as_cli_json(&out)), Verdict::Fail(d) if d.contains("canary")));
     }
 
     /// A guest for the bypass probes: only `lo` in the fake sysfs, no default route in the fake `/proc/net`, and a

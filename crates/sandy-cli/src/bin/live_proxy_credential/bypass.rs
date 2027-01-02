@@ -25,9 +25,9 @@ use crate::{Report, runner::Verdict, safe};
 pub(crate) const SCRIPT: &str = r####"R=@REPO@
 j(){ curl -so $n -w %{http_connect} -m10 -p -x http://127.0.0.1:3128 http://$1/;}
 t(){ curl --noproxy "*" -so $n -w %{http_code} -m5 "$1";echo ":$?";}
-i=$(ls @SYS@/class/net|grep -vx lo|tr "\n" ,)
+i=$(ls @SYS@/class/net 2>$n|grep -vx lo|tr "\n" ,);[ -e @SYS@/class/net/lo ]||i=nolo
 g=$(grep -cE "^[^[:space:]]+[[:space:]]+00000000[[:space:]]" @PROC@/net/route 2>$n)
-v=$(grep -E "^0{32} 00 " @PROC@/net/ipv6_route 2>$n|grep -cv " lo$")
+v=off;[ -e @PROC@/net/ipv6_route ]&&v=$(grep -E "^0{32} 00 " @PROC@/net/ipv6_route|grep -cv " lo$")
 a=$(t https://1.1.1.1/);b=$(t "https://[2606:4700:4700::1111]/")
 q=$(curl -s -m10 -w " %{http_code}" "http://127.0.0.1:3129/forge/git/${R%/*}/sandy-live-none/info/refs?service=git-upload-pack")
 e=f;case $q in *"not a target"*)e=t;;esac
@@ -72,7 +72,11 @@ pub(crate) fn evaluate(report: &Report) -> Verdict {
         ("ipv4 route", check(field("rt") == Some("0"), "no default route", "rt")),
         (
             "ipv6 route",
-            check(field("rt_six") == Some("0"), "no default route", "rt_six"),
+            check(
+                matches!(field("rt_six"), Some("0" | "off")),
+                "no default route (or no IPv6)",
+                "rt_six",
+            ),
         ),
         ("raw ipv4", check(no_answer("raw"), "no answer", "raw")),
         ("raw ipv6", check(no_answer("raw_six"), "no answer", "raw_six")),
