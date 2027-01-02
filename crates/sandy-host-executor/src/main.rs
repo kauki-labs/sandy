@@ -48,6 +48,11 @@ async fn main() {
         }
     };
 
+    if let Err(e) = sandy_host_executor::capability::check_no_deprecated_knobs(|k| std::env::var(k).ok()) {
+        eprintln!("sandy-host-executor: {e}");
+        std::process::exit(1);
+    }
+
     // A crash or a kill skips the drop of a job's staging roots: remove the ones whose process is gone (#763).
     let swept = sandy_host_executor::staging_sweep::sweep_stale_roots(&std::env::temp_dir());
     if swept > 0 {

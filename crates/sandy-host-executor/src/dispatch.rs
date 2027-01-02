@@ -552,6 +552,17 @@ pub fn resolve_llm_routes_and_credentials(
         }
     }
 
+    for knob in crate::capability::DEPRECATED_HOST_SECRET_KNOBS {
+        if let Some(val) = get(knob)
+            && !val.trim().is_empty()
+        {
+            return Err(DispatchError::LlmRoutes(format!(
+                "deprecated host-file environment variable {knob} is set: host-file secrets were retired in favor of \
+                 the unified credential-broker (SANDY_CRED_*) (INV-8)"
+            )));
+        }
+    }
+
     let Some(allow_list) = allow else {
         sandy_egress_proxy::validate_llm_routes_from_env(staged_secret_names)
             .map_err(|e| DispatchError::LlmRoutes(format!("host LLM proxy routes: {e}")))?;
@@ -570,9 +581,20 @@ pub fn resolve_llm_routes_and_credentials(
 
     let broker_cfg = BrokerConfig::from_get(&get).map_err(DispatchError::CredentialBrokerUnavailable)?;
 
-    if !non_memory_broker_targets.is_empty()
-        && let Some(broker_cfg) = broker_cfg
-    {
+    if !non_memory_broker_targets.is_empty() {
+        let Some(broker_cfg) = broker_cfg else {
+            return Err(DispatchError::CredentialBrokerUnavailable(
+                "profile requires broker LLM targets but credential broker is unconfigured (SANDY_CRED_* required; \
+                 legacy host secrets are retired, INV-8)"
+                    .to_string(),
+            ));
+        };
+        if !broker_cfg.key_path.exists() {
+            return Err(DispatchError::CredentialBrokerUnavailable(format!(
+                "SANDY_CRED_KEY `{}` does not exist",
+                broker_cfg.key_path.display()
+            )));
+        }
         let ca_path = broker_cfg
             .ca_path
             .filter(|ca| !ca.as_os_str().to_string_lossy().trim().is_empty())
@@ -1561,12 +1583,7 @@ pub enum ResolvedMemoryPlan {
     /// Memory proxy not needed or caller provided explicit socket.
     None,
     /// Broker-backed memory proxy token lease.
-    Broker(BrokerMemoryPlan),
-    /// Legacy memory token bracket backed by memory gateway / host token file.
-    Legacy {
-        /// Gateway configuration if gateway URL was configured.
-        gateway_cfg: Option<crate::memory_tokens::MemoryGatewayConfig>,
-    },
+    Broker(Box<BrokerMemoryPlan>),
 }
 
 /// Resolves whether memory access is requested and which credential plan to execute.
@@ -1589,77 +1606,69 @@ pub fn resolve_memory_plan_from(
         return Ok(ResolvedMemoryPlan::None);
     }
 
+    for knob in crate::capability::DEPRECATED_HOST_SECRET_KNOBS {
+        if let Some(val) = get(knob)
+            && !val.trim().is_empty()
+        {
+            return Err(DispatchError::MemoryToken(format!(
+                "deprecated host-file environment variable {knob} is set: host-file secrets were retired in favor of \
+                 the unified credential-broker (SANDY_CRED_*) (INV-8)"
+            )));
+        }
+    }
+
     let broker_cfg = BrokerConfig::from_get(&get).map_err(DispatchError::CredentialBrokerUnavailable)?;
 
-    if let Some(broker_cfg) = broker_cfg {
-        let target =
-            get("SANDY_MEMORY_BROKER_TARGET").unwrap_or_else(|| "memory-sandbox.apps.int.kauki.xyz".to_string());
-        let allowed_banks_raw = get("SANDY_MEMORY_ALLOWED_BANKS").unwrap_or_default();
-        let rules = crate::memory_tokens::BankPolicyRule::parse_allowlist(&allowed_banks_raw)
-            .map_err(|e| DispatchError::MemoryToken(format!("SANDY_MEMORY_ALLOWED_BANKS invalid: {e}")))?;
+    let Some(broker_cfg) = broker_cfg else {
+        return Err(DispatchError::MemoryToken(
+            "memory requested but credential broker is not configured (SANDY_CRED_* required; legacy host secrets are \
+             retired, INV-8)"
+                .to_string(),
+        ));
+    };
 
-        let mounts = if let Some(ref spec) = dispatch.memory_spec {
-            crate::memory_tokens::validate_mounts_against_policy(spec, &rules)
-                .map_err(|e| DispatchError::MemoryToken(e.to_string()))?;
-            spec.mounts.clone()
-        } else {
-            let derived: Vec<sandy_executor_proto::MemoryBankMount> = rules
-                .iter()
-                .filter(|r| !r.pattern.contains('*'))
-                .map(|r| sandy_executor_proto::MemoryBankMount {
-                    bank: r.pattern.clone(),
-                    mode: match r.max_mode {
-                        crate::memory_tokens::BankMode::Ro => "ro".to_string(),
-                        crate::memory_tokens::BankMode::Rw => "rw".to_string(),
-                    },
-                })
-                .collect();
-            if derived.is_empty() {
-                return Err(DispatchError::MemoryToken(
-                    "SANDY_MEMORY_ALLOWED_BANKS has no concrete banks to mount for auto-enabled memory".to_string(),
-                ));
-            }
-            derived
-        };
+    if !broker_cfg.key_path.exists() {
+        return Err(DispatchError::CredentialBrokerUnavailable(format!(
+            "SANDY_CRED_KEY `{}` does not exist",
+            broker_cfg.key_path.display()
+        )));
+    }
 
-        Ok(ResolvedMemoryPlan::Broker(BrokerMemoryPlan {
-            broker_cfg,
-            target,
-            mounts,
-            allowed_banks_raw,
-        }))
+    let target = get("SANDY_MEMORY_BROKER_TARGET").unwrap_or_else(|| "memory-sandbox.apps.int.kauki.xyz".to_string());
+    let allowed_banks_raw = get("SANDY_MEMORY_ALLOWED_BANKS").unwrap_or_default();
+    let rules = crate::memory_tokens::BankPolicyRule::parse_allowlist(&allowed_banks_raw)
+        .map_err(|e| DispatchError::MemoryToken(format!("SANDY_MEMORY_ALLOWED_BANKS invalid: {e}")))?;
+
+    let mounts = if let Some(ref spec) = dispatch.memory_spec {
+        crate::memory_tokens::validate_mounts_against_policy(spec, &rules)
+            .map_err(|e| DispatchError::MemoryToken(e.to_string()))?;
+        spec.mounts.clone()
     } else {
-        // Fail closed on legacy host secrets unless explicitly permitted (INV-8).
-        let legacy_allowed = get(sandy_egress_proxy::llm::ALLOW_LEGACY_HOST_SECRETS_ENV).is_some_and(|v| {
-            let t = v.trim();
-            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
-        });
-        if !legacy_allowed {
+        let derived: Vec<sandy_executor_proto::MemoryBankMount> = rules
+            .iter()
+            .filter(|r| !r.pattern.contains('*'))
+            .map(|r| sandy_executor_proto::MemoryBankMount {
+                bank: r.pattern.clone(),
+                mode: match r.max_mode {
+                    crate::memory_tokens::BankMode::Ro => "ro".to_string(),
+                    crate::memory_tokens::BankMode::Rw => "rw".to_string(),
+                },
+            })
+            .collect();
+        if derived.is_empty() {
             return Err(DispatchError::MemoryToken(
-                "legacy host memory secrets are forbidden when credential broker is unconfigured \
-                 (SANDY_ALLOW_LEGACY_HOST_SECRETS=1 required, INV-8)"
-                    .to_string(),
+                "SANDY_MEMORY_ALLOWED_BANKS has no concrete banks to mount for auto-enabled memory".to_string(),
             ));
         }
+        derived
+    };
 
-        let gateway_cfg = match dispatch.memory_spec.as_ref() {
-            Some(spec) => {
-                let config = crate::memory_tokens::MemoryGatewayConfig::from_get(&get)
-                    .map_err(|e| DispatchError::MemoryToken(e.to_string()))?
-                    .ok_or_else(|| {
-                        DispatchError::MemoryToken(
-                            "no memory gateway configured on this host (SANDY_MEMORY_GATEWAY_URL unset)".to_string(),
-                        )
-                    })?;
-                crate::memory_tokens::validate_mounts_against_policy(spec, &config.allowed_banks)
-                    .map_err(|e| DispatchError::MemoryToken(e.to_string()))?;
-                Some(config)
-            }
-            None => None,
-        };
-
-        Ok(ResolvedMemoryPlan::Legacy { gateway_cfg })
-    }
+    Ok(ResolvedMemoryPlan::Broker(Box::new(BrokerMemoryPlan {
+        broker_cfg,
+        target,
+        mounts,
+        allowed_banks_raw,
+    })))
 }
 
 fn resolve_agent_profile_for_dispatch(
@@ -2021,21 +2030,6 @@ pub fn handle_dispatch(
             })?;
             let staging = stage_outputs(&dispatch.outputs, staged.as_ref())?;
             let run_outputs: &[Output] = staging.as_ref().map_or(&path_outputs[..], OutputStaging::run_outputs);
-            let memory_bracket = match &memory_plan {
-                ResolvedMemoryPlan::Legacy { gateway_cfg: Some(cfg) } => match dispatch.memory_spec.as_ref() {
-                    Some(spec) => Some(
-                        crate::memory_tokens::MemoryTokenBracket::mint_and_stage(
-                            cfg,
-                            spec,
-                            &dispatch.job_id,
-                            timeout_secs,
-                        )
-                        .map_err(|e| DispatchError::MemoryToken(e.to_string()))?,
-                    ),
-                    None => None,
-                },
-                _ => None,
-            };
             struct BrokerMemorySourceGuard<'a> {
                 source: Option<crate::memory_proxy::BrokerMemoryTokenSource>,
                 rt: &'a tokio::runtime::Handle,
@@ -2094,11 +2088,7 @@ pub fn handle_dispatch(
             } else {
                 None
             };
-            let should_start_memory_proxy = memory_socket.is_none()
-                && (broker_memory_source.is_some()
-                    || memory_proxy_cfg.as_ref().is_some_and(|cfg| {
-                        memory_bracket.is_some() || (cfg.auto_enable && (dispatch.acp || profile_wants_memory))
-                    }));
+            let should_start_memory_proxy = memory_socket.is_none() && broker_memory_source.is_some();
             let memory_proxy_guard = if should_start_memory_proxy {
                 let (sock_path, owned_dir) = if let Some((ref acp_sock, _)) = acp_setup {
                     (acp_sock.with_file_name("memory.sock"), None)
@@ -2112,24 +2102,12 @@ pub fn handle_dispatch(
                         .map_err(|e| DispatchError::MemoryProxy(format!("chmod 0700 socket dir: {e}")))?;
                     (dir.path().join("memory.sock"), Some(dir))
                 };
-                let token_source: crate::memory_proxy::MemoryTokenSource =
-                    if let Some(ref source) = broker_memory_source {
-                        source.as_ref().expect("broker memory source present").token_source()
-                    } else {
-                        let cfg = memory_proxy_cfg.as_ref().expect("checked memory_proxy_cfg.is_some()");
-                        let token_path = memory_bracket
-                            .as_ref()
-                            .map(|b| b.token_path().to_path_buf())
-                            .or_else(|| cfg.token_file.clone())
-                            .ok_or_else(|| {
-                                DispatchError::MemoryProxy(
-                                    "host memory proxy requested without a minted memory_spec token or \
-                                     SANDY_MEMORY_TOKEN_FILE"
-                                        .to_string(),
-                                )
-                            })?;
-                        crate::memory_proxy::MemoryTokenSource::File(token_path)
-                    };
+                let token_source: crate::memory_proxy::MemoryTokenSource = broker_memory_source
+                    .as_ref()
+                    .expect("broker memory source present when should_start_memory_proxy is true")
+                    .as_ref()
+                    .expect("source guard initialized")
+                    .token_source();
                 let upstream_url = memory_proxy_cfg
                     .as_ref()
                     .map(|c| c.upstream_url.clone())
@@ -2155,12 +2133,6 @@ pub fn handle_dispatch(
             } else {
                 None
             };
-            // INV-1: when the host-side memory proxy injects the bearer token, never stage MEMORY_TOKEN into the guest.
-            if memory_proxy_guard.is_none()
-                && let Some(bracket) = &memory_bracket
-            {
-                path_secrets.push(bracket.secret_ref());
-            }
             let vm_grants = Grants {
                 secrets: !path_secrets.is_empty(),
                 agent: grants.agent,
@@ -2223,9 +2195,6 @@ pub fn handle_dispatch(
             drop(memory_proxy_guard);
             if let Some(mut source) = broker_memory_source.take() {
                 source.shutdown();
-            }
-            if let Some(bracket) = &memory_bracket {
-                let _ = bracket.revoke();
             }
             credential.revoke();
             // A run that carried a policy reports what became of its boundary, read from the same facts the direct
@@ -4655,40 +4624,52 @@ mod tests {
             "expected policy denial for out-of-ceiling bank, got: {ceiling_err:?}"
         );
 
-        // 3. Refuses legacy host files when SANDY_ALLOW_LEGACY_HOST_SECRETS is unset
+        // 3. Refuses memory when broker is unconfigured
         let mut unconfigured_broker_env = env.clone();
         unconfigured_broker_env.remove("SANDY_CRED_BROKER_URL");
-        unconfigured_broker_env.remove("SANDY_ALLOW_LEGACY_HOST_SECRETS");
 
-        let legacy_err = resolve_memory_plan_from(&valid_dispatch, None, None, false, |k| {
+        let broker_err = resolve_memory_plan_from(&valid_dispatch, None, None, false, |k| {
             unconfigured_broker_env.get(k).cloned()
         });
         assert!(
             matches!(
-                legacy_err,
+                broker_err,
                 Err(DispatchError::MemoryToken(ref msg))
-                    if msg.contains("legacy host memory secrets are forbidden")
+                    if msg.contains("credential broker is not configured")
             ),
-            "expected legacy refusal when SANDY_ALLOW_LEGACY_HOST_SECRETS is unset, got: {legacy_err:?}"
+            "expected refusal when credential broker is unconfigured, got: {broker_err:?}"
         );
 
-        // When SANDY_ALLOW_LEGACY_HOST_SECRETS=1 is set, legacy path is permitted
-        unconfigured_broker_env.insert("SANDY_ALLOW_LEGACY_HOST_SECRETS".to_owned(), "1".to_owned());
-        unconfigured_broker_env.insert(
-            "SANDY_MEMORY_GATEWAY_URL".to_owned(),
-            "https://memory.gateway.example:8443".to_owned(),
+        // 4. Missing SPIFFE key/cert fails closed (spec line 264)
+        let mut missing_key_env = env.clone();
+        missing_key_env.insert(
+            "SANDY_CRED_KEY".to_owned(),
+            dir.path().join("nonexistent-key.pem").display().to_string(),
         );
-        unconfigured_broker_env.insert(
-            "SANDY_MEMORY_ADMIN_TOKEN_FILE".to_owned(),
-            "/run/sandy/admin.token".to_owned(),
-        );
-        let legacy_ok = resolve_memory_plan_from(&valid_dispatch, None, None, false, |k| {
-            unconfigured_broker_env.get(k).cloned()
-        })?;
+        let key_err = resolve_memory_plan_from(&valid_dispatch, None, None, false, |k| missing_key_env.get(k).cloned());
         assert!(
-            matches!(legacy_ok, ResolvedMemoryPlan::Legacy { .. }),
-            "expected ResolvedMemoryPlan::Legacy when flag is set, got: {legacy_ok:?}"
+            matches!(key_err, Err(DispatchError::CredentialBrokerUnavailable(_))),
+            "expected CredentialBrokerUnavailable when key file does not exist, got: {key_err:?}"
         );
+
+        // 5. Refuses deprecated host-secret environment variables (INV-8)
+        for deprecated_knob in [
+            "SANDY_ALLOW_LEGACY_HOST_SECRETS",
+            "SANDY_MEMORY_TOKEN_FILE",
+            "SANDY_CLAUDE_OAUTH_TOKEN_FILE",
+        ] {
+            let mut dep_env = env.clone();
+            dep_env.insert(deprecated_knob.to_owned(), "some-val".to_owned());
+            let dep_err = resolve_memory_plan_from(&valid_dispatch, None, None, false, |k| dep_env.get(k).cloned());
+            assert!(
+                matches!(
+                    dep_err,
+                    Err(DispatchError::MemoryToken(ref msg))
+                        if msg.contains(deprecated_knob) && msg.contains("retired in favor of the unified credential-broker")
+                ),
+                "expected refusal of deprecated {deprecated_knob}, got: {dep_err:?}"
+            );
+        }
 
         Ok(())
     }
@@ -4951,41 +4932,66 @@ mod tests {
     }
 
     #[test]
-    fn resolve_llm_routes_and_credentials_should_fallback_to_legacy_when_broker_unconfigured() -> anyhow::Result<()> {
+    fn resolve_llm_routes_and_credentials_should_fail_closed_without_broker_and_refuse_deprecated_knobs()
+    -> anyhow::Result<()> {
         let profile = sample_test_profile("claude", &["api.anthropic.com"], "none", "");
         let allow = allow_hosts(&["api.anthropic.com"]);
-        let dir = tempfile::tempdir()?;
-        let oauth_file = dir.path().join("claude.oauth");
-        std::fs::write(&oauth_file, "oauth-test-token")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&oauth_file, std::fs::Permissions::from_mode(0o600))?;
-        }
+        let empty_env = std::collections::BTreeMap::<String, String>::new();
 
-        let mut env = std::collections::BTreeMap::new();
-        env.insert(
-            "SANDY_CLAUDE_OAUTH_TOKEN_FILE".to_string(),
-            oauth_file.display().to_string(),
+        // 1. Unset broker fails closed
+        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-no-broker", |k| {
+            empty_env.get(k).cloned()
+        });
+        assert!(
+            matches!(err, Err(DispatchError::CredentialBrokerUnavailable(ref msg)) if msg.contains("broker LLM targets but credential broker is unconfigured")),
+            "expected fail closed with CredentialBrokerUnavailable when broker is unconfigured, got: {err:?}"
         );
 
-        // Broker URL missing, legacy secrets disabled -> fail closed
-        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-fallback-1", |k| {
-            env.get(k).cloned()
+        // 2. Missing SPIFFE key fails closed
+        let dir = tempfile::tempdir()?;
+        let mut broker = broker_env(dir.path())?;
+        broker.insert(
+            "SANDY_CRED_KEY".to_string(),
+            dir.path().join("missing-key.pem").display().to_string(),
+        );
+        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-missing-key", |k| {
+            broker.get(k).cloned()
         });
-        assert!(err.is_err(), "fails closed when legacy host secrets forbidden");
+        assert!(
+            matches!(err, Err(DispatchError::CredentialBrokerUnavailable(ref msg)) if msg.contains("SANDY_CRED_KEY")),
+            "expected fail closed on missing SPIFFE key, got: {err:?}"
+        );
 
-        // Allow legacy host secrets and verify legacy route loads
-        env.insert("SANDY_ALLOW_LEGACY_HOST_SECRETS".to_string(), "1".to_string());
-        let (routes, creds) =
-            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-fallback-2", |k| {
-                env.get(k).cloned()
-            })?;
-
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].prefix(), "/anthropic");
-        assert!(matches!(routes[0], LlmRoute::SecretFile(_)));
-        assert!(creds.is_none());
+        // 3. Every deprecated host secret knob fails closed with explicit deprecation error (INV-8)
+        for knob in crate::capability::DEPRECATED_HOST_SECRET_KNOBS {
+            let mut env = broker_env(dir.path())?;
+            env.insert(knob.to_string(), "supersecret-token-value".to_string());
+            let err = resolve_llm_routes_and_credentials(
+                Some(&profile),
+                Some(&allow),
+                &[],
+                None,
+                "job-deprecated-knob",
+                |k| env.get(k).cloned(),
+            );
+            match err {
+                Err(DispatchError::LlmRoutes(msg)) => {
+                    assert!(
+                        msg.contains(knob),
+                        "deprecation error must name offending knob {knob}: {msg}"
+                    );
+                    assert!(
+                        msg.contains("retired"),
+                        "deprecation error must state variable was retired: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("supersecret-token-value"),
+                        "deprecation error must leak zero secret bytes (INV-6): {msg}"
+                    );
+                }
+                other => panic!("expected DispatchError::LlmRoutes for {knob}, got: {other:?}"),
+            }
+        }
 
         Ok(())
     }

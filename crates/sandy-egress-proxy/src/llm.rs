@@ -48,12 +48,11 @@ pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 pub const ALLOW_LEGACY_HOST_SECRETS_ENV: &str = "SANDY_ALLOW_LEGACY_HOST_SECRETS";
 
 /// Whether transitional legacy host-file secrets are enabled.
+///
+/// Always `false`: legacy host-file secrets were retired in Block 7 (INV-8).
 #[must_use]
 pub fn legacy_host_secrets_allowed() -> bool {
-    std::env::var(ALLOW_LEGACY_HOST_SECRETS_ENV).is_ok_and(|v| {
-        let trimmed = v.trim();
-        trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
-    })
+    false
 }
 
 /// Environment variable naming the host operator secrets directory for LLM API keys.
@@ -411,48 +410,34 @@ pub fn merge_claude_oauth_route(
 
 fn read_llm_routes_from_get(
     staged_guest_secrets: &[String],
-    rr_counter: Option<&AtomicUsize>,
+    _rr_counter: Option<&AtomicUsize>,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<LlmRouteConfig>, String> {
+    for deprecated in [
+        ALLOW_LEGACY_HOST_SECRETS_ENV,
+        CLAUDE_OAUTH_TOKENS_DIR_ENV,
+        CLAUDE_OAUTH_TOKEN_FILE_ENV,
+        LLM_GATEWAY_TOKEN_FILE_ENV,
+    ] {
+        if get(deprecated).is_some_and(|v| !v.trim().is_empty()) {
+            return Err(format!(
+                "deprecated host-file environment variable {deprecated} is set: host-file secrets were retired in \
+                 favor of the unified credential-broker (SANDY_CRED_*) (INV-8)"
+            ));
+        }
+    }
+
     let gateway_url = get(LLM_GATEWAY_URL_ENV).filter(|v| !v.is_empty());
-    let gateway_token_file = get(LLM_GATEWAY_TOKEN_FILE_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
     let operator_secrets_dir = get(OPERATOR_SECRETS_DIR_ENV)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let claude_oauth_file = get(CLAUDE_OAUTH_TOKEN_FILE_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let claude_oauth_dir = get(CLAUDE_OAUTH_TOKENS_DIR_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
 
-    let legacy_allowed = get(ALLOW_LEGACY_HOST_SECRETS_ENV).as_deref().is_some_and(|v| {
-        let trimmed = v.trim();
-        trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
-    });
-
-    if !legacy_allowed && (claude_oauth_file.is_some() || claude_oauth_dir.is_some() || gateway_token_file.is_some()) {
-        return Err(format!(
-            "legacy host secret configuration via env is disabled (set {ALLOW_LEGACY_HOST_SECRETS_ENV}=1 to permit \
-             transitional fallback, INV-8)"
-        ));
-    }
-
-    let base_routes = load_llm_routes_from_settings(
+    load_llm_routes_from_settings(
         gateway_url.as_deref(),
-        gateway_token_file.as_deref(),
+        None,
         operator_secrets_dir.as_deref(),
         staged_guest_secrets,
-    )?;
-    let oauth_route = load_claude_oauth_route_from_settings(
-        claude_oauth_file.as_deref(),
-        claude_oauth_dir.as_deref(),
-        rr_counter,
-        staged_guest_secrets,
-    )?;
-    Ok(merge_claude_oauth_route(base_routes, oauth_route))
+    )
 }
 
 fn read_llm_routes_from_env(
@@ -489,8 +474,8 @@ pub fn validate_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<(
     Ok(())
 }
 
-/// Ensure the `anthropic-beta` header contains [`ANTHROPIC_OAUTH_BETA`] without dropping or duplicating guest values.
-fn ensure_anthropic_oauth_beta(headers: &mut HeaderMap) {
+/// Merge comma-separated `anthropic-beta` tokens into `headers` without dropping or duplicating existing values.
+fn merge_anthropic_beta(headers: &mut HeaderMap, extra_betas: &str) {
     let name = HeaderName::from_static("anthropic-beta");
     let mut betas: Vec<String> = headers
         .get_all(&name)
@@ -501,12 +486,19 @@ fn ensure_anthropic_oauth_beta(headers: &mut HeaderMap) {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    if !betas.iter().any(|b| b.eq_ignore_ascii_case(ANTHROPIC_OAUTH_BETA)) {
-        betas.push(ANTHROPIC_OAUTH_BETA.to_owned());
+    for token in extra_betas.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !betas.iter().any(|b| b.eq_ignore_ascii_case(token)) {
+            betas.push(token.to_owned());
+        }
     }
     if let Ok(val) = HeaderValue::from_str(&betas.join(",")) {
         headers.insert(name, val);
     }
+}
+
+/// Ensure the `anthropic-beta` header contains [`ANTHROPIC_OAUTH_BETA`] without dropping or duplicating guest values.
+fn ensure_anthropic_oauth_beta(headers: &mut HeaderMap) {
+    merge_anthropic_beta(headers, ANTHROPIC_OAUTH_BETA);
 }
 
 /// Supported authentication header types for upstream LLM routes.
@@ -980,7 +972,9 @@ impl LlmProxy {
         {
             custom_strip.push(&inj.header_name);
             for key in inj.extra_headers.keys() {
-                custom_strip.push(key.as_str());
+                if !key.eq_ignore_ascii_case("anthropic-beta") {
+                    custom_strip.push(key.as_str());
+                }
             }
         }
 
@@ -1064,6 +1058,10 @@ impl LlmProxy {
                                 headers.insert(header_name, val);
 
                                 for (k, v) in &inj.extra_headers {
+                                    if k.eq_ignore_ascii_case("anthropic-beta") {
+                                        merge_anthropic_beta(&mut headers, v);
+                                        continue;
+                                    }
                                     let extra_name = match HeaderName::from_bytes(k.as_bytes()) {
                                         Ok(n) => n,
                                         Err(_) => {
@@ -1799,6 +1797,184 @@ Connection: close\r\n\r\n",
 
         assert!(!hdrs.contains_key("authorization"), "authorization must be stripped");
         assert!(!hdrs.contains_key("x-api-key"), "x-api-key must be stripped");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn llm_proxy_should_merge_anthropic_beta_extra_headers_and_strip_other_headers() -> anyhow::Result<()> {
+        use sandy_broker_client::{DeliveryMode, InjectionSpec, Lease, LeaseRequest, Revalidation, RouteSpec};
+
+        use crate::credential::{
+            Clock, CredentialRoute, CredentialScope, CredentialSource, CredentialsConfig, LeaseBroker,
+        };
+
+        struct TestClock;
+        impl Clock for TestClock {
+            fn wall(&self) -> std::time::SystemTime {
+                std::time::SystemTime::now()
+            }
+
+            fn mono(&self) -> std::time::Duration {
+                std::time::Duration::from_secs(100)
+            }
+        }
+
+        struct TestBroker {
+            route_spec: RouteSpec,
+        }
+        impl LeaseBroker for TestBroker {
+            fn mint(
+                &self,
+                _: &LeaseRequest,
+            ) -> impl std::future::Future<Output = Result<Lease, sandy_broker_client::BrokerError>> + Send {
+                let lease = Lease {
+                    lease_id: "lease-beta-test".into(),
+                    token: Some(zeroize::Zeroizing::new("broker-beta-token".into())),
+                    expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                    route: Some(self.route_spec.clone()),
+                };
+                async move { Ok(lease) }
+            }
+
+            async fn revalidate(&self, _: &str) -> Result<Revalidation, sandy_broker_client::BrokerError> {
+                Ok(Revalidation::Active {
+                    expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                })
+            }
+
+            async fn release(&self, _: &str) -> Result<(), sandy_broker_client::BrokerError> {
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(std::sync::Mutex::new(HeaderMap::new()));
+        let captured_clone = Arc::clone(&captured);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let captured = Arc::clone(&captured_clone);
+                let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                    *captured.lock().unwrap() = req.headers().clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(Response::new(http_body_util::Full::new(bytes::Bytes::from(
+                            "ok",
+                        ))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            }
+        });
+
+        let route_spec = RouteSpec {
+            upstream_url: format!("http://127.0.0.1:{port}"),
+            delivery_mode: DeliveryMode::Direct,
+            injection: Some(InjectionSpec {
+                header_name: "X-Custom-Auth".into(),
+                scheme: Some("Bearer".into()),
+                extra_headers: std::collections::BTreeMap::from([
+                    ("x-tenant-id".into(), "tenant-injected".into()),
+                    ("anthropic-beta".into(), "oauth-2025-04-20, claude-code-20250219".into()),
+                ]),
+            }),
+        };
+
+        let broker = Arc::new(TestBroker { route_spec });
+        let clock = Arc::new(TestClock);
+        let config = CredentialsConfig {
+            broker_url: "https://broker.invalid".into(),
+            ca_path: "/nonexistent".into(),
+            client_cert_path: "/nonexistent".into(),
+            client_key_path: "/nonexistent".into(),
+            run_id: "run-beta-1".into(),
+            profile: None,
+            max_run_secs: None,
+            routes: vec![CredentialRoute {
+                prefix: "/custom".into(),
+                source: "kv".into(),
+                target: "custom-target".into(),
+                scope: CredentialScope::default(),
+            }],
+        };
+        let source = CredentialSource::fetch(broker, clock, &config).await?;
+
+        let route = LlmRoute::Source(LlmSourceRoute {
+            prefix: "/custom".into(),
+            upstream: format!("http://127.0.0.1:{port}"),
+            auth_header: LlmAuthHeader::AuthorizationBearer,
+            source: RouteSource::Broker,
+        });
+
+        let proxy = Arc::new(LlmProxy::with_credentials(&[route], Some(source.credentials()), true)?);
+
+        let dir = tempfile::tempdir()?;
+        let sock = dir.path().join("proxy.sock");
+        let unix_listener = tokio::net::UnixListener::bind(&sock)?;
+
+        let proxy_task = {
+            let proxy = Arc::clone(&proxy);
+            tokio::spawn(async move {
+                if let Ok((stream, _)) = unix_listener.accept().await {
+                    let service = hyper::service::service_fn(move |req| {
+                        let proxy = Arc::clone(&proxy);
+                        async move { Ok::<_, std::convert::Infallible>(proxy.handle_request(req).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                }
+            })
+        };
+
+        let mut client = tokio::net::UnixStream::connect(&sock).await?;
+        tokio::io::AsyncWriteExt::write_all(
+            &mut client,
+            b"POST /custom/v1/messages HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+Anthropic-Beta: claude-code-20250219, existing-guest-flag\r\n\
+X-Custom-Auth: spoofed-auth\r\n\
+X-Tenant-Id: spoofed-tenant\r\n\
+Authorization: Bearer guest-bearer\r\n\
+x-api-key: guest-api-key\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n",
+        )
+        .await?;
+
+        let mut resp = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut client, &mut resp).await?;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200"), "response was: {resp_str}");
+
+        let _ = proxy_task.await;
+
+        let hdrs = captured.lock().unwrap();
+        let auth_vals: Vec<_> = hdrs
+            .get_all("x-custom-auth")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(auth_vals, vec!["Bearer broker-beta-token"]);
+
+        let tenant_vals: Vec<_> = hdrs
+            .get_all("x-tenant-id")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(tenant_vals, vec!["tenant-injected"]);
+
+        assert!(!hdrs.contains_key("authorization"), "authorization must be stripped");
+        assert!(!hdrs.contains_key("x-api-key"), "x-api-key must be stripped");
+
+        let beta_val = hdrs.get("anthropic-beta").and_then(|v| v.to_str().ok()).unwrap();
+        let beta_tokens: Vec<&str> = beta_val.split(',').map(str::trim).collect();
+        assert_eq!(
+            beta_tokens,
+            vec!["claude-code-20250219", "existing-guest-flag", "oauth-2025-04-20"]
+        );
 
         Ok(())
     }
