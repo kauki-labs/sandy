@@ -52,6 +52,15 @@ does not repeat the name. A change to the file takes effect at the next restart.
   only on a host that declares `egress_proxy`, `broker_credential_mint` and `proxy_credentials` (an executor declares
   the last only with `SANDY_CRED_CA` set), and may name neither a `credential` nor `secrets`. Environments stage their profile's token: a create naming a `proxy` profile is refused,
   and sandyd refuses to start while a live environment's profile sets it.
+- `llm_targets` (optional, `delivery = proxy` only, #1014): `[{"provider", "models"?}]`, one entry per provider.
+  `provider` is `anthropic`, `openai`, `gemini` or `openrouter`, never a host; `models` is the allow-list of model ids
+  the guest may name in the request body's `model` (none means any; refused for `gemini`, whose model is in the path).
+  Each target becomes one broker-sourced route on the host egress proxy (`/openrouter/api` to `https://openrouter.ai/api`, `/anthropic` to `https://api.anthropic.com`, and so on),
+  leased with the runner certificate, so the guest never holds the key. A Submit may narrow the list with
+  `llm_targets` (`sandy daemon submit --llm-target PROVIDER[=MODEL,...]`): a provider the profile grants, models within
+  its list. A Submit naming `llm_targets` with no `proxy` profile, or beyond the grant, is refused before any row, as is
+  a target whose `<host>:443` the job's egress policy does not allow. With no target the run has no LLM route and the
+  proxy's `404` names the missing provider; the retired host-file routes are never a fallback (#1012).
 
 ## Specification
 

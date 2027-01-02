@@ -31,6 +31,7 @@ use sandy_control_proto::{
     egress: None,
     acp: false,
     profile: None,
+    llm_targets: vec![sandy_control_proto::LlmTarget { provider: "openrouter".to_owned(), models: vec!["m".to_owned()] }],
 }))]
 #[case(control_request::Op::Cancel(CancelRequest { job_id: "job-1".to_owned(), attach_token: Some(vec![1, 2, 3]) }))]
 #[case(control_request::Op::Attach(AttachRequest {

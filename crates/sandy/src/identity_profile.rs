@@ -4,7 +4,10 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use sandy_api::cred::{Capability, Scope, Target};
+use sandy_api::{
+    cred::{Capability, Scope, Target},
+    llm::LlmTarget,
+};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
@@ -32,6 +35,7 @@ const FIELDS: &[&str] = &[
     "service_secrets",
     "egress_preset",
     "delivery",
+    "llm_targets",
 ];
 
 /// Prefixes of well-known credential formats. A name must never be, or carry, a credential. Mirrors the list in
@@ -105,6 +109,7 @@ pub struct IdentityProfile {
     service_secrets: Vec<String>,
     egress_preset: Option<String>,
     delivery: Delivery,
+    llm_targets: Vec<LlmTarget>,
 }
 
 impl IdentityProfile {
@@ -142,6 +147,13 @@ impl IdentityProfile {
     #[must_use]
     pub const fn delivery(&self) -> Delivery {
         self.delivery
+    }
+
+    /// The LLM providers a `delivery = proxy` run may get a broker-sourced route for (#1014). Empty unless the
+    /// profile lists some.
+    #[must_use]
+    pub fn llm_targets(&self) -> &[LlmTarget] {
+        &self.llm_targets
     }
 }
 
@@ -489,6 +501,14 @@ fn parse_entry(index: usize, entry: &Value) -> Result<IdentityProfile, IdentityP
         Some(Some("proxy")) => Delivery::Proxy,
         Some(_) => return Err(invalid(&at, "delivery must be \"staged\" or \"proxy\"")),
     };
+    let llm_targets = match fields.get("llm_targets") {
+        None => Vec::new(),
+        Some(raw) => parse_llm_targets(raw).map_err(|reason| invalid(&at, reason))?,
+    };
+    // Only the proxy holds a broker key for the guest; a staged profile would have nowhere to put one (INV-1).
+    if !llm_targets.is_empty() && delivery != Delivery::Proxy {
+        return Err(invalid(&at, "llm_targets needs delivery = \"proxy\""));
+    }
 
     Ok(IdentityProfile {
         name: name.to_owned(),
@@ -500,7 +520,29 @@ fn parse_entry(index: usize, entry: &Value) -> Result<IdentityProfile, IdentityP
         service_secrets,
         egress_preset,
         delivery,
+        llm_targets,
     })
+}
+
+/// `llm_targets`: a list of `{"provider", "models"?}` objects, one per provider.
+fn parse_llm_targets(raw: &Value) -> Result<Vec<LlmTarget>, String> {
+    const SHAPE: &str = "llm_targets must be a list of {\"provider\", \"models\"} objects";
+    let entries = raw.as_array().filter(|a| a.len() <= MAX_LIST).ok_or(SHAPE)?;
+    let mut targets = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let fields = entry.as_object().ok_or(SHAPE)?;
+        if fields.keys().any(|k| k != "provider" && k != "models") {
+            return Err(SHAPE.to_owned());
+        }
+        let provider = fields.get("provider").and_then(Value::as_str).ok_or(SHAPE)?;
+        let models: Vec<String> = match fields.get("models") {
+            None => Vec::new(),
+            Some(models) => strings(models).ok_or(SHAPE)?.into_iter().map(str::to_owned).collect(),
+        };
+        targets.push(LlmTarget::new(provider, &models).map_err(|e| e.to_string())?);
+    }
+    LlmTarget::check_unique(&targets).map_err(|e| e.to_string())?;
+    Ok(targets)
 }
 
 #[cfg(test)]
@@ -1000,6 +1042,43 @@ mod tests {
         // sandyd hands the profile's lease to the host egress proxy and refuses it for environments (sandy#954).
         let profiles = IdentityProfiles::parse(&with_fields(&json!({"delivery": "proxy"}))).context("parse")?;
         assert_eq!(profiles.resolve("dev")?.delivery(), Delivery::Proxy);
+        Ok(())
+    }
+
+    #[test]
+    fn identity_profile_should_carry_llm_targets_when_delivery_is_proxy() -> anyhow::Result<()> {
+        let text = with_fields(&json!({
+            "delivery": "proxy",
+            "llm_targets": [{"provider": "openrouter", "models": ["b", "a", "b"]}, {"provider": "gemini"}]
+        }));
+        let profiles = IdentityProfiles::parse(&text).context("parse")?;
+        let targets = profiles.resolve("dev")?.llm_targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].provider, sandy_api::llm::LlmProvider::OpenRouter);
+        assert_eq!(targets[0].models, vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(targets[1].provider, sandy_api::llm::LlmProvider::Gemini);
+        assert!(IdentityProfiles::parse(VALID)?.resolve("dev")?.llm_targets().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn identity_profile_should_refuse_bad_llm_targets_and_never_echo_them() -> anyhow::Result<()> {
+        let bad = [
+            json!({"delivery": "staged", "llm_targets": [{"provider": "openrouter"}]}),
+            json!({"llm_targets": [{"provider": "openrouter"}]}),
+            json!({"delivery": "proxy", "llm_targets": [{"provider": SECRET}]}),
+            json!({"delivery": "proxy", "llm_targets": [{"provider": "openrouter.ai"}]}),
+            json!({"delivery": "proxy", "llm_targets": [{"provider": "openai", "models": [SECRET, "a b"]}]}),
+            json!({"delivery": "proxy", "llm_targets": [{"provider": "gemini", "models": ["gemini-pro"]}]}),
+            json!({"delivery": "proxy", "llm_targets": [{"provider": "openai"}, {"provider": "openai"}]}),
+            json!({"delivery": "proxy", "llm_targets": [{"provider": "openai", "upstream": "x"}]}),
+            json!({"delivery": "proxy", "llm_targets": "openai"}),
+        ];
+        for extra in bad {
+            let err = refused(&with_fields(&extra))?;
+            assert!(matches!(err, IdentityProfileError::Invalid { .. }), "{extra}: {err}");
+            assert!(!err.to_string().contains(SECRET), "{extra}: {err}");
+        }
         Ok(())
     }
 

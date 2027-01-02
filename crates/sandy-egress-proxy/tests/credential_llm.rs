@@ -181,6 +181,7 @@ async fn harness(ttl: Duration) -> Result<Harness> {
         upstream,
         auth_header: LlmAuthHeader::XApiKey,
         source: RouteSource::Broker,
+        models: Vec::new(),
     });
     let proxy = Arc::new(LlmProxy::with_credentials(&[route], Some(source.credentials()), true)?);
     let dir = tempfile::tempdir()?;

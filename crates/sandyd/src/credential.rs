@@ -70,7 +70,9 @@ pub use sandy::BrokerConfig;
 /// target or the profile name.
 pub fn proxy_credential_spec(
     profile: &sandy::IdentityProfile,
+    requested_llm: &[sandy_control_proto::LlmTarget],
 ) -> Result<sandy_executor_proto::ProxyCredentialSpec, String> {
+    let llm_targets = narrow_llm_targets(profile.llm_targets(), requested_llm)?;
     let scope = profile.scope();
     let repos: Vec<String> = scope.targets.iter().map(|target| target.0.clone()).collect();
     let permissions: HashMap<String, String> = sandy::render_github_permissions(&scope.capabilities)
@@ -97,7 +99,61 @@ pub fn proxy_credential_spec(
         repos,
         permissions,
         profile: profile.name().to_owned(),
+        llm_targets: llm_targets
+            .into_iter()
+            .map(|t| sandy_executor_proto::LlmTarget {
+                provider: t.provider.name().to_owned(),
+                models: t.models,
+            })
+            .collect(),
     })
+}
+
+/// The LLM targets a run gets (#1014): the profile's, or the Submit's narrowing of them. A requested provider must be
+/// one the profile grants, and when the profile lists models the request's models must be among them; a request with
+/// no models takes the profile's list. The Submit can only take away, never add: the operator's profile is the grant.
+///
+/// # Errors
+/// The rule the request breaks, never a value from it.
+fn narrow_llm_targets(
+    granted: &[sandy_api::llm::LlmTarget],
+    requested: &[sandy_control_proto::LlmTarget],
+) -> Result<Vec<sandy_api::llm::LlmTarget>, String> {
+    if requested.is_empty() {
+        return Ok(granted.to_vec());
+    }
+    let requested = requested
+        .iter()
+        .map(|t| sandy_api::llm::LlmTarget::new(&t.provider, &t.models))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("llm_targets: {e}"))?;
+    sandy_api::llm::LlmTarget::check_unique(&requested).map_err(|e| format!("llm_targets: {e}"))?;
+    requested
+        .into_iter()
+        .map(|want| {
+            let Some(grant) = granted.iter().find(|g| g.provider == want.provider) else {
+                return Err(format!(
+                    "llm_targets names provider {} and the profile grants no LLM target for it",
+                    want.provider
+                ));
+            };
+            let models = match (grant.models.is_empty(), want.models.is_empty()) {
+                (_, true) => grant.models.clone(),
+                (true, false) => want.models,
+                (false, false) if want.models.iter().all(|m| grant.models.contains(m)) => want.models,
+                (false, false) => {
+                    return Err(format!(
+                        "llm_targets for provider {} names a model outside the profile's model list",
+                        want.provider
+                    ));
+                }
+            };
+            Ok(sandy_api::llm::LlmTarget {
+                provider: want.provider,
+                models,
+            })
+        })
+        .collect()
 }
 
 /// A credential resolver backed by [`sandy::BrokerCredentialProvider`].
@@ -703,10 +759,10 @@ mod tests {
     /// Block 7: the profile resolves to the broker target, its repositories, explicit permissions and its name.
     #[test]
     fn a_proxy_profile_resolves_to_target_repositories_and_explicit_permissions() -> anyhow::Result<()> {
-        let spec = super::proxy_credential_spec(&proxy_profile(
-            &["acme/widget", "acme/gadget"],
-            &["read_code", "write_pr"],
-        )?)
+        let spec = super::proxy_credential_spec(
+            &proxy_profile(&["acme/widget", "acme/gadget"], &["read_code", "write_pr"])?,
+            &[],
+        )
         .map_err(anyhow::Error::msg)?;
         assert_eq!(spec.target, "github-main");
         assert_eq!(spec.repos, ["acme/widget", "acme/gadget"]);
@@ -732,7 +788,7 @@ mod tests {
             (&["read_code"][..], Some("read")),
             (&["read_pr"][..], None),
         ] {
-            let spec = super::proxy_credential_spec(&proxy_profile(&["acme/widget"], capabilities)?)
+            let spec = super::proxy_credential_spec(&proxy_profile(&["acme/widget"], capabilities)?, &[])
                 .map_err(anyhow::Error::msg)?;
             assert_eq!(
                 spec.permissions.get("contents").map(String::as_str),
@@ -749,13 +805,89 @@ mod tests {
     #[test]
     fn a_proxy_profile_the_forge_route_cannot_serve_is_refused() -> anyhow::Result<()> {
         for targets in [&["group/sub/repo"][..], &["acme/widget", "other/gadget"][..]] {
-            let refused = super::proxy_credential_spec(&proxy_profile(targets, &["read_code"])?)
+            let refused = super::proxy_credential_spec(&proxy_profile(targets, &["read_code"])?, &[])
                 .err()
                 .with_context(|| format!("{targets:?} must be refused"))?;
             assert!(refused.contains("targets"), "names the field: {refused}");
             for value in ["group", "sub", "other", "gadget", "agent"] {
                 assert!(!refused.contains(value), "echoed {value}: {refused}");
             }
+        }
+        Ok(())
+    }
+
+    fn llm_profile(llm_targets: &serde_json::Value) -> anyhow::Result<sandy::IdentityProfile> {
+        let text = serde_json::json!({"profiles": [{
+            "name": "agent",
+            "credential": "github-main",
+            "targets": ["acme/widget"],
+            "capabilities": ["read_code"],
+            "delivery": "proxy",
+            "llm_targets": llm_targets,
+        }]})
+        .to_string();
+        let profiles = sandy::IdentityProfiles::parse(&text).context("profiles")?;
+        Ok(profiles.resolve("agent").context("agent")?.clone())
+    }
+
+    fn want(provider: &str, models: &[&str]) -> sandy_control_proto::LlmTarget {
+        sandy_control_proto::LlmTarget {
+            provider: provider.to_owned(),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+        }
+    }
+
+    fn got(provider: &str, models: &[&str]) -> sandy_executor_proto::LlmTarget {
+        sandy_executor_proto::LlmTarget {
+            provider: provider.to_owned(),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+        }
+    }
+
+    /// #1014: the profile's LLM targets reach the spec as they are when the Submit names none.
+    #[test]
+    fn proxy_credential_spec_should_carry_profile_llm_targets_when_submit_names_none() -> anyhow::Result<()> {
+        let profile = llm_profile(&serde_json::json!([{"provider": "openrouter", "models": ["m-a", "m-b"]}]))?;
+        let spec = super::proxy_credential_spec(&profile, &[]).map_err(anyhow::Error::msg)?;
+        assert_eq!(spec.llm_targets, vec![got("openrouter", &["m-a", "m-b"])]);
+        let spec = super::proxy_credential_spec(&proxy_profile(&["acme/widget"], &["read_code"])?, &[])
+            .map_err(anyhow::Error::msg)?;
+        assert!(spec.llm_targets.is_empty(), "no grant, no LLM target");
+        Ok(())
+    }
+
+    /// #1014: a Submit narrows the grant (a granted provider, models within the list), never widens it.
+    #[test]
+    fn proxy_credential_spec_should_narrow_llm_targets_and_refuse_widening() -> anyhow::Result<()> {
+        let profile = llm_profile(&serde_json::json!([
+            {"provider": "openrouter", "models": ["m-a", "m-b"]},
+            {"provider": "anthropic"}
+        ]))?;
+        let narrowed =
+            super::proxy_credential_spec(&profile, &[want("openrouter", &["m-b"]), want("anthropic", &["c"])])
+                .map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            narrowed.llm_targets,
+            vec![got("openrouter", &["m-b"]), got("anthropic", &["c"])]
+        );
+        let inherits =
+            super::proxy_credential_spec(&profile, &[want("openrouter", &[])]).map_err(anyhow::Error::msg)?;
+        assert_eq!(inherits.llm_targets, vec![got("openrouter", &["m-a", "m-b"])]);
+
+        for (requested, names) in [
+            (vec![want("openai", &[])], "grants no LLM target"),
+            (vec![want("openrouter", &["m-c"])], "outside the profile's model list"),
+            (vec![want("evil.example", &[])], "provider must be one of"),
+            (vec![want("openrouter", &[]), want("openrouter", &[])], "at most one"),
+        ] {
+            let refused = super::proxy_credential_spec(&profile, &requested)
+                .err()
+                .with_context(|| format!("{requested:?} must be refused"))?;
+            assert!(refused.contains(names), "{requested:?}: {refused}");
+            assert!(
+                !refused.contains("evil") && !refused.contains("m-c"),
+                "echoed: {refused}"
+            );
         }
         Ok(())
     }
@@ -1087,6 +1219,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             })),
         }
     }

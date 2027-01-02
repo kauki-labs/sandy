@@ -38,9 +38,9 @@ pub use prost::Message;
 pub use v1::{
     Arch, AttachStateChanged, Cancel, Capabilities, ContentDigests, CredentialSpec, DataLinkMessage, Dispatch,
     EgressPolicy, EgressReport, EgressRule, EgressState, FileDigest, HostExecutorMessage, Input, InputChunk, InputEnd,
-    IsolationClass, JobResult, MemoryBankMount, MemorySpec, OrchestratorMessage, Output, OutputChunk, OutputEnd,
-    ProxyCredentialSpec, Register, RegisterRefused, Registered, RunDigests, SandboxKind, SecretRef, SkipReason,
-    SkippedEntry, TransferError, data_link_message, host_executor_message, orchestrator_message,
+    IsolationClass, JobResult, LlmTarget, MemoryBankMount, MemorySpec, OrchestratorMessage, Output, OutputChunk,
+    OutputEnd, ProxyCredentialSpec, Register, RegisterRefused, Registered, RunDigests, SandboxKind, SecretRef,
+    SkipReason, SkippedEntry, TransferError, data_link_message, host_executor_message, orchestrator_message,
 };
 
 /// The most file bytes one `InputChunk` or `OutputChunk` may carry (sandyd.md
@@ -726,6 +726,10 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect(),
             profile: "dev".to_owned(),
+            llm_targets: vec![LlmTarget {
+                provider: "openrouter".to_owned(),
+                models: vec!["m".to_owned()],
+            }],
         };
         let message = OrchestratorMessage {
             op: Some(orchestrator_message::Op::Dispatch(Dispatch {

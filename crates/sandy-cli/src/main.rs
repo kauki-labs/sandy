@@ -222,6 +222,11 @@ fn non_blank_profile(raw: &str) -> Result<String, String> {
     Ok(raw.to_owned())
 }
 
+/// `--llm-target`'s `PROVIDER[=MODEL,...]`, checked before anything reaches the wire.
+fn parse_llm_target(raw: &str) -> Result<sandy_api::llm::LlmTarget, String> {
+    raw.parse().map_err(|e: sandy_api::llm::LlmTargetError| e.to_string())
+}
+
 /// `sandy daemon <op>`: one control-RPC call to `sandyd` per invocation.
 #[derive(Debug, Subcommand)]
 #[allow(
@@ -353,6 +358,12 @@ enum DaemonOp {
         /// reaches the job by proxy only when the profile sets `delivery = "proxy"`. Not `--agent-profile`.
         #[arg(long, value_name = "NAME", value_parser = non_blank_profile)]
         profile: Option<String>,
+        /// `--llm-target PROVIDER[=MODEL,...]` (repeatable, #1014): narrow the `--profile`'s LLM targets for this
+        /// job. PROVIDER is `anthropic`, `openai`, `gemini` or `openrouter` and must be one the profile grants; the
+        /// models must be within the profile's list. None takes the profile's targets as they are. The host egress
+        /// proxy holds the broker key; the guest never sees it.
+        #[arg(long = "llm-target", value_name = "PROVIDER[=MODEL,...]", requires = "profile", value_parser = parse_llm_target)]
+        llm_target: Vec<sandy_api::llm::LlmTarget>,
         /// `--allow HOST:PORT` egress allow-list entry (repeatable), as `sandy run --allow` (A1 of #483). Any
         /// entry runs the job's guest behind the host's egress proxy with exactly these destinations. Needs a
         /// host-executor that declared `egress_proxy`; `sandyd` refuses the Submit otherwise. No entry means no
@@ -1346,6 +1357,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
             digests,
             acp,
             profile,
+            llm_target,
             ..
         } => {
             // clap's `required_unless_present = "flake"`/`conflicts_with`
@@ -1392,6 +1404,13 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
                 egress: submit_egress,
                 acp,
                 profile,
+                llm_targets: llm_target
+                    .into_iter()
+                    .map(|t| sandy_control_proto::LlmTarget {
+                        provider: t.provider.name().to_owned(),
+                        models: t.models,
+                    })
+                    .collect(),
             })
         }
         DaemonOp::Cancel { job_id } => {
@@ -1729,6 +1748,7 @@ fn dispatch(command: Command, output: OutputFormat, transport: Transport) -> i32
                 digests,
                 acp,
                 profile,
+                llm_target: Vec::new(),
                 wait: true,
                 wait_timeout: run_wait_bound(timeout),
             },

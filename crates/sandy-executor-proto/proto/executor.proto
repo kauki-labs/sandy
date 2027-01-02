@@ -340,6 +340,19 @@ message ProxyCredentialSpec {
   map<string, string> permissions = 3;
   // The profile name, forwarded to the broker as an audit field only.
   string profile = 4;
+  // LLM providers the proxy leases a broker key for, one broker-sourced route each (#1014). sandyd takes them from
+  // the profile's `llm_targets`, narrowed by the Submit's. Empty means no LLM route: the host-file route is retired
+  // (#1012) and never a fallback. An executor that predates the field drops it and serves no LLM route (fail closed).
+  repeated LlmTarget llm_targets = 5;
+}
+
+// One LLM target of a `ProxyCredentialSpec`. Names only, never a key.
+message LlmTarget {
+  // `anthropic`, `openai`, `gemini` or `openrouter`; never a free-form host.
+  string provider = 1;
+  // The models the guest may ask for, matched against the request body's `model`. Empty means any model the
+  // broker key serves.
+  repeated string models = 2;
 }
 
 // Memory Seam v2 bank mount specification attached to a Dispatch (INV-5).

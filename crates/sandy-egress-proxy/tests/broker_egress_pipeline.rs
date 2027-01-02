@@ -171,6 +171,7 @@ async fn dynamic_broker_route_injection_should_strip_guest_headers_and_inject_br
         upstream: "http://127.0.0.1:9".into(), // dummy; overridden by dynamic route
         auth_header: LlmAuthHeader::AuthorizationBearer,
         source: RouteSource::Broker,
+        models: Vec::new(),
     });
     let proxy = Arc::new(LlmProxy::with_credentials(
         &[llm_route],
@@ -269,6 +270,7 @@ async fn pass_through_route_should_strip_guest_auth_and_inject_zero_broker_auth(
         upstream: "http://127.0.0.1:9".into(),
         auth_header: LlmAuthHeader::AuthorizationBearer,
         source: RouteSource::Broker,
+        models: Vec::new(),
     });
     let proxy = Arc::new(LlmProxy::with_credentials(
         &[llm_route],

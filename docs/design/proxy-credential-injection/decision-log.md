@@ -88,6 +88,13 @@ The anti-re-litigation record. Each decision uses MADR fields (see `references/m
 - **Grounding:** `lease_store.rs:30-35`, amendment A5.
 - **Confirmation:** Block 2 tests: "lockout isolation" (a lock under profile A refuses profile B and the empty profile, a different runner is unaffected), "NUL byte in SPIFFE id", "legacy lock still blocks".
 
+### D11: LLM targets ride the proxy credential spec, granted by the identity profile
+
+- **Status:** Proposed (#1014, pending owner review on the PR).
+- **Why:** after #1012 a flake job with no declarative agent profile had no LLM route: the host-file loader was its only source. The `delivery = proxy` identity profile gains `llm_targets` (a provider and a model allow-list), sandyd copies them into `ProxyCredentialSpec.llm_targets`, and the executor turns each into a broker-sourced route through the same table the agent profile's `broker_targets` use (D7 sources: `kv`, `kv-pool`, `openrouter`). A Submit (`--llm-target`) may only narrow the grant. Providers are a closed set, never a host, so a job cannot aim a broker key at an upstream it picks. The proxy enforces the model list on the request body's single `model` field and refuses anything it cannot read. No target means no route: the host-file loader is not a fallback.
+- **Grounding:** `crates/sandyd/src/credential.rs` (`proxy_credential_spec`), `crates/sandy-host-executor/src/dispatch.rs` (`resolve_llm_routes_and_credentials`), `crates/sandy-egress-proxy/src/llm.rs` (`checked_body`, `no_route_reason`).
+- **Confirmation:** the executor test that fails if a valid `0600` key under `SANDY_OPERATOR_SECRETS_DIR` yields a route, the proxy allow-list tests, and the live `clone-llm` step once infra grants the runner the provider target.
+
 ## Considered and set aside
 
 Do not re-propose without new information.

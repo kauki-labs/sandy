@@ -355,6 +355,8 @@ pub fn proxy_credentials_from(
             "the spec's permissions may name only metadata at read, and contents and pull_requests at read or write",
         ));
     }
+    // Re-checked here, where a bad spec fails before any broker call; the routes are built later from the same list.
+    spec_llm_targets(spec)?;
     let config = BrokerConfig::from_get(&get)
         .map_err(DispatchError::CredentialBrokerUnavailable)?
         .ok_or_else(|| {
@@ -396,6 +398,55 @@ pub fn proxy_credentials_from(
         // parent-death exit and the backend's stop at run end bound the lease instead.
         max_run_secs: None,
     })
+}
+
+/// The LLM targets of a proxy credential spec (#1014): known providers only, valid model lists, one per provider.
+///
+/// # Errors
+/// [`DispatchError::ProxyCredentialsInvalid`] naming the rule, never a value from the spec.
+pub fn spec_llm_targets(
+    spec: &sandy_executor_proto::ProxyCredentialSpec,
+) -> Result<Vec<sandy_api::llm::LlmTarget>, DispatchError> {
+    let targets = spec
+        .llm_targets
+        .iter()
+        .map(|t| sandy_api::llm::LlmTarget::new(&t.provider, &t.models))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| {
+            DispatchError::ProxyCredentialsInvalid(
+                "the spec's llm_targets must name anthropic, openai, gemini or openrouter, with valid model ids (none \
+                 for gemini)",
+            )
+        })?;
+    sandy_api::llm::LlmTarget::check_unique(&targets).map_err(|_| {
+        DispatchError::ProxyCredentialsInvalid("the spec's llm_targets may name each provider at most once")
+    })?;
+    Ok(targets)
+}
+
+/// The broker-sourced route for one known provider, and the lease the proxy holds for it: the single table both the
+/// agent profile's `broker_targets` and a spec's `llm_targets` go through (#1014).
+fn provider_llm_route(provider: sandy_api::llm::LlmProvider, models: Vec<String>) -> (LlmRoute, BrokerCredentialRoute) {
+    let (auth_header, source) = match provider {
+        sandy_api::llm::LlmProvider::Anthropic => (LlmAuthHeader::AuthorizationBearer, "kv-pool"),
+        sandy_api::llm::LlmProvider::OpenAi => (LlmAuthHeader::AuthorizationBearer, "kv"),
+        sandy_api::llm::LlmProvider::Gemini => (LlmAuthHeader::XGoogApiKey, "kv"),
+        sandy_api::llm::LlmProvider::OpenRouter => (LlmAuthHeader::AuthorizationBearer, "openrouter"),
+    };
+    (
+        LlmRoute::Source(LlmSourceRoute {
+            prefix: provider.prefix().to_string(),
+            upstream: provider.upstream().to_string(),
+            auth_header,
+            source: RouteSource::Broker,
+            models,
+        }),
+        BrokerCredentialRoute {
+            prefix: provider.prefix().to_string(),
+            source: source.to_string(),
+            target: provider.broker_target().to_string(),
+        },
+    )
 }
 
 /// The allow-list a dispatch's egress policy names (A1, #483): `None` for no policy, `Some` (an empty list included)
@@ -527,11 +578,16 @@ pub fn stage_profile_ro_auth_dir(
 }
 
 /// Resolve LLM routes and merge broker LLM credentials into `Option<ProxyCredentials>`.
+///
+/// Routes come from the broker only: the agent profile's `broker_targets` and the proxy credential spec's
+/// `llm_targets` (#1014). With neither, a run has no LLM route; the retired host-file loader is never a fallback
+/// (#1012), so the proxy's `404` names the missing target instead of a key file serving it.
 pub fn resolve_llm_routes_and_credentials(
     selected_profile: Option<&sandy_guest_template::agent_profiles::AgentProfile>,
     allow: Option<&sandy_api::egress::AllowList>,
     staged_secret_names: &[String],
     existing_credentials: Option<ProxyCredentials>,
+    spec_llm_targets: &[sandy_api::llm::LlmTarget],
     job_id: &str,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<(Vec<sandy_egress_proxy::LlmRoute>, Option<ProxyCredentials>), DispatchError> {
@@ -579,10 +635,10 @@ pub fn resolve_llm_routes_and_credentials(
 
     let broker_cfg = BrokerConfig::from_get(&get).map_err(DispatchError::CredentialBrokerUnavailable)?;
 
-    if !non_memory_broker_targets.is_empty() {
+    if !non_memory_broker_targets.is_empty() || !spec_llm_targets.is_empty() {
         let Some(broker_cfg) = broker_cfg else {
             return Err(DispatchError::CredentialBrokerUnavailable(
-                "profile requires broker LLM targets but credential broker is unconfigured (SANDY_CRED_* required; \
+                "the run requires broker LLM targets but credential broker is unconfigured (SANDY_CRED_* required; \
                  legacy host secrets are retired, INV-8)"
                     .to_string(),
             ));
@@ -606,7 +662,8 @@ pub fn resolve_llm_routes_and_credentials(
         // even when a broker lease omits RouteSpec (token-only lease).
         let egress_policy = sandy_egress_proxy::Policy::from_allow_list(allow_list)
             .map_err(|e| DispatchError::LlmRoutes(format!("invalid egress allow-list: {e}")))?;
-        for target in &non_memory_broker_targets {
+        let spec_hosts = spec_llm_targets.iter().map(|t| t.provider.broker_target());
+        for target in non_memory_broker_targets.iter().map(String::as_str).chain(spec_hosts) {
             let host = sandy_egress_proxy::classify_host(target)
                 .ok_or_else(|| DispatchError::LlmRoutes(format!("invalid broker target host: {target:?}")))?;
             if egress_policy
@@ -625,12 +682,12 @@ pub fn resolve_llm_routes_and_credentials(
 
         // Process known direct provider targets first so custom gateways only fill unclaimed prefixes regardless of
         // alphabetical host ordering.
-        let is_direct_provider = |t: &str| {
-            matches!(
-                t,
-                "api.anthropic.com" | "api.openai.com" | "generativelanguage.googleapis.com" | "openrouter.ai"
-            )
+        let direct_provider = |t: &str| {
+            sandy_api::llm::LlmProvider::ALL
+                .into_iter()
+                .find(|p| p.broker_target() == t)
         };
+        let is_direct_provider = |t: &str| direct_provider(t).is_some();
         let mut direct_targets: Vec<&str> = non_memory_broker_targets
             .iter()
             .map(String::as_str)
@@ -645,68 +702,16 @@ pub fn resolve_llm_routes_and_credentials(
         gateway_targets.sort_unstable();
 
         for target in direct_targets.into_iter().chain(gateway_targets) {
-            match target {
-                "api.anthropic.com" => {
-                    if seen_prefixes.insert("/anthropic") {
-                        llm_routes.push(LlmRoute::Source(LlmSourceRoute {
-                            prefix: "/anthropic".to_string(),
-                            upstream: "https://api.anthropic.com".to_string(),
-                            auth_header: LlmAuthHeader::AuthorizationBearer,
-                            source: RouteSource::Broker,
-                        }));
-                        credential_routes.push(BrokerCredentialRoute {
-                            prefix: "/anthropic".to_string(),
-                            source: "kv-pool".to_string(),
-                            target: "api.anthropic.com".to_string(),
-                        });
+            match direct_provider(target) {
+                Some(provider) => {
+                    if seen_prefixes.insert(provider.prefix()) {
+                        let (route, lease) = provider_llm_route(provider, Vec::new());
+                        llm_routes.push(route);
+                        credential_routes.push(lease);
                     }
                 }
-                "api.openai.com" => {
-                    if seen_prefixes.insert("/openai") {
-                        llm_routes.push(LlmRoute::Source(LlmSourceRoute {
-                            prefix: "/openai".to_string(),
-                            upstream: "https://api.openai.com".to_string(),
-                            auth_header: LlmAuthHeader::AuthorizationBearer,
-                            source: RouteSource::Broker,
-                        }));
-                        credential_routes.push(BrokerCredentialRoute {
-                            prefix: "/openai".to_string(),
-                            source: "kv".to_string(),
-                            target: "api.openai.com".to_string(),
-                        });
-                    }
-                }
-                "generativelanguage.googleapis.com" => {
-                    if seen_prefixes.insert("/gemini") {
-                        llm_routes.push(LlmRoute::Source(LlmSourceRoute {
-                            prefix: "/gemini".to_string(),
-                            upstream: "https://generativelanguage.googleapis.com".to_string(),
-                            auth_header: LlmAuthHeader::XGoogApiKey,
-                            source: RouteSource::Broker,
-                        }));
-                        credential_routes.push(BrokerCredentialRoute {
-                            prefix: "/gemini".to_string(),
-                            source: "kv".to_string(),
-                            target: "generativelanguage.googleapis.com".to_string(),
-                        });
-                    }
-                }
-                "openrouter.ai" => {
-                    if seen_prefixes.insert("/openrouter") {
-                        llm_routes.push(LlmRoute::Source(LlmSourceRoute {
-                            prefix: "/openrouter".to_string(),
-                            upstream: "https://openrouter.ai".to_string(),
-                            auth_header: LlmAuthHeader::AuthorizationBearer,
-                            source: RouteSource::Broker,
-                        }));
-                        credential_routes.push(BrokerCredentialRoute {
-                            prefix: "/openrouter".to_string(),
-                            source: "openrouter".to_string(),
-                            target: "openrouter.ai".to_string(),
-                        });
-                    }
-                }
-                custom_gateway => {
+                None => {
+                    let custom_gateway = target;
                     let gw_routes = [
                         ("/anthropic", LlmAuthHeader::AuthorizationBearer, "kv"),
                         ("/openai", LlmAuthHeader::AuthorizationBearer, "kv"),
@@ -720,6 +725,7 @@ pub fn resolve_llm_routes_and_credentials(
                                 upstream: format!("https://{custom_gateway}"),
                                 auth_header,
                                 source: RouteSource::Broker,
+                                models: Vec::new(),
                             }));
                             credential_routes.push(BrokerCredentialRoute {
                                 prefix: prefix.to_string(),
@@ -730,6 +736,21 @@ pub fn resolve_llm_routes_and_credentials(
                     }
                 }
             }
+        }
+
+        // The spec's targets: known providers only, so the upstream is never a host the job picked. A prefix the agent
+        // profile already claims is refused, not merged: one of the two model lists would go unenforced.
+        for target in spec_llm_targets {
+            if !seen_prefixes.insert(target.provider.prefix()) {
+                return Err(DispatchError::LlmRoutes(format!(
+                    "LLM target {} and the agent profile's broker_targets both claim route {}",
+                    target.provider,
+                    target.provider.prefix()
+                )));
+            }
+            let (route, lease) = provider_llm_route(target.provider, target.models.clone());
+            llm_routes.push(route);
+            credential_routes.push(lease);
         }
 
         llm_routes.sort_by(|a, b| a.prefix().cmp(b.prefix()));
@@ -756,10 +777,8 @@ pub fn resolve_llm_routes_and_credentials(
 
         Ok((llm_routes, proxy_credentials))
     } else {
-        let legacy_configs = sandy_egress_proxy::load_llm_routes_from_get(staged_secret_names, &get)
-            .map_err(|e| DispatchError::LlmRoutes(format!("host LLM proxy routes: {e}")))?;
-        let routes: Vec<LlmRoute> = legacy_configs.into_iter().map(LlmRoute::SecretFile).collect();
-        Ok((routes, existing_credentials))
+        // No broker target: no LLM route. The host-file loader is retired and never a fallback (#1012, #1014).
+        Ok((Vec::new(), existing_credentials))
     }
 }
 
@@ -2139,11 +2158,17 @@ pub fn handle_dispatch(
                 RunCredential::Proxy(credentials) => Some(credentials.clone()),
                 RunCredential::None | RunCredential::Staged(_) => None,
             };
+            // Checked once already in `run_credential`, which refuses a proxy spec on a job with no egress policy.
+            let spec_llm = match (&dispatch.proxy_credentials, &initial_proxy_credentials) {
+                (Some(spec), Some(_)) => spec_llm_targets(spec)?,
+                _ => Vec::new(),
+            };
             let (llm_routes, proxy_credentials) = resolve_llm_routes_and_credentials(
                 selected_profile.as_ref(),
                 allow.as_ref(),
                 &staged_secret_names,
                 initial_proxy_credentials,
+                &spec_llm,
                 &dispatch.job_id,
                 |k| std::env::var(k).ok(),
             )?;
@@ -4256,6 +4281,7 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect(),
             profile: "dev".to_owned(),
+            llm_targets: Vec::new(),
         }
     }
 
@@ -4389,6 +4415,19 @@ mod tests {
             },
             sandy_executor_proto::ProxyCredentialSpec {
                 target: String::new(),
+                ..proxy_spec()
+            },
+            // #1014: a free-form host is never an LLM target (its upstream would be the job's choice).
+            sandy_executor_proto::ProxyCredentialSpec {
+                llm_targets: vec![llm_target("evil.example", &[])],
+                ..proxy_spec()
+            },
+            sandy_executor_proto::ProxyCredentialSpec {
+                llm_targets: vec![llm_target("gemini", &["gemini-pro"])],
+                ..proxy_spec()
+            },
+            sandy_executor_proto::ProxyCredentialSpec {
+                llm_targets: vec![llm_target("openai", &[]), llm_target("openai", &["gpt"])],
                 ..proxy_spec()
             },
         ];
@@ -4726,7 +4765,7 @@ mod tests {
         let allow = allow_hosts(&["api.anthropic.com"]);
 
         let (routes, creds) =
-            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-claude-1", |k| {
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, &[], "job-claude-1", |k| {
                 env.get(k).cloned()
             })?;
 
@@ -4767,7 +4806,7 @@ mod tests {
         let allow = allow_hosts(&["llm.apps.int.kauki.xyz"]);
 
         let (routes, creds) =
-            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-agy-1", |k| {
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, &[], "job-agy-1", |k| {
                 env.get(k).cloned()
             })?;
 
@@ -4824,7 +4863,7 @@ mod tests {
         ]);
 
         let (routes, creds) =
-            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-prec-1", |k| {
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, &[], "job-prec-1", |k| {
                 env.get(k).cloned()
             })?;
 
@@ -4870,14 +4909,15 @@ mod tests {
 
         // Deny-all allow-list must refuse broker targets fail-closed (INV-2).
         let deny_all = allow_hosts(&[]);
-        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&deny_all), &[], None, "job-deny-1", |k| {
-            env.get(k).cloned()
-        });
+        let err =
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&deny_all), &[], None, &[], "job-deny-1", |k| {
+                env.get(k).cloned()
+            });
         assert!(matches!(err, Err(DispatchError::LlmRoutes(msg)) if msg.contains("not permitted")));
 
         // Allow-list permitting a different host must also refuse api.anthropic.com.
         let other = allow_hosts(&["example.com"]);
-        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&other), &[], None, "job-deny-2", |k| {
+        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&other), &[], None, &[], "job-deny-2", |k| {
             env.get(k).cloned()
         });
         assert!(matches!(err, Err(DispatchError::LlmRoutes(msg)) if msg.contains("api.anthropic.com:443")));
@@ -4913,6 +4953,7 @@ mod tests {
             Some(&allow),
             &[],
             Some(existing_forge),
+            &[],
             "job-combined-1",
             |k| env.get(k).cloned(),
         )?;
@@ -4927,6 +4968,141 @@ mod tests {
         Ok(())
     }
 
+    fn llm_target(provider: &str, models: &[&str]) -> sandy_executor_proto::LlmTarget {
+        sandy_executor_proto::LlmTarget {
+            provider: provider.to_owned(),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+        }
+    }
+
+    /// #1014 acceptance 1: a flake job with no agent profile gets a broker-backed LLM route from its proxy credential
+    /// spec, through the same `BrokerCredentialRoute` table as the profile branch, with its model list.
+    #[test]
+    fn resolve_llm_routes_should_build_broker_route_from_spec_llm_target_when_no_agent_profile() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        let spec = sandy_executor_proto::ProxyCredentialSpec {
+            llm_targets: vec![llm_target("openrouter", &["m/allowed"])],
+            ..proxy_spec()
+        };
+        let forge = proxy_credentials_from(&spec, "job-flake-1", |k| env.get(k).cloned())?;
+        let targets = spec_llm_targets(&spec)?;
+        let allow = allow_hosts(&["openrouter.ai"]);
+
+        let (routes, creds) =
+            resolve_llm_routes_and_credentials(None, Some(&allow), &[], Some(forge), &targets, "job-flake-1", |k| {
+                env.get(k).cloned()
+            })?;
+
+        assert_eq!(
+            routes,
+            vec![LlmRoute::Source(LlmSourceRoute {
+                prefix: "/openrouter/api".to_owned(),
+                upstream: "https://openrouter.ai/api".to_owned(),
+                auth_header: LlmAuthHeader::AuthorizationBearer,
+                source: RouteSource::Broker,
+                models: vec!["m/allowed".to_owned()],
+            })]
+        );
+        let creds = creds.context("proxy credentials present")?;
+        assert_eq!(
+            creds.llm_routes,
+            vec![BrokerCredentialRoute {
+                prefix: "/openrouter/api".to_owned(),
+                source: "openrouter".to_owned(),
+                target: "openrouter.ai".to_owned(),
+            }]
+        );
+        assert!(creds.forge.is_some(), "the forge lease stays");
+        Ok(())
+    }
+
+    /// #1014 acceptance 5 (INV-8 regression): a valid 0600 provider key file under `SANDY_OPERATOR_SECRETS_DIR` never
+    /// yields a route. Fails if the retired host-file loader comes back as a fallback for a run with no broker target,
+    /// or next to broker targets.
+    #[test]
+    fn resolve_llm_routes_should_never_load_host_key_files_when_operator_secrets_dir_is_set() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let secrets = dir.path().join("operator-secrets");
+        std::fs::create_dir(&secrets)?;
+        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o700))?;
+        let key = secrets.join("OPENROUTER_API_KEY");
+        std::fs::write(&key, "sk-or-host-file-canary")?;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+        let mut env = broker_env(dir.path())?;
+        env.insert("SANDY_OPERATOR_SECRETS_DIR".to_owned(), secrets.display().to_string());
+        let allow = allow_hosts(&["openrouter.ai"]);
+
+        let (routes, creds) =
+            resolve_llm_routes_and_credentials(None, Some(&allow), &[], None, &[], "job-no-target", |k| {
+                env.get(k).cloned()
+            })?;
+        assert!(routes.is_empty(), "no broker target, no route: {routes:?}");
+        assert!(creds.is_none());
+
+        let spec = sandy_executor_proto::ProxyCredentialSpec {
+            llm_targets: vec![llm_target("openai", &[])],
+            ..proxy_spec()
+        };
+        let forge = proxy_credentials_from(&spec, "job-with-target", |k| env.get(k).cloned())?;
+        let allow = allow_hosts(&["openrouter.ai", "api.openai.com"]);
+        let (routes, _) = resolve_llm_routes_and_credentials(
+            None,
+            Some(&allow),
+            &[],
+            Some(forge),
+            &spec_llm_targets(&spec)?,
+            "job-with-target",
+            |k| env.get(k).cloned(),
+        )?;
+        assert!(
+            routes.iter().all(|r| matches!(r, LlmRoute::Source(_))),
+            "never a host secret file: {routes:?}"
+        );
+        assert!(!routes.iter().any(|r| r.prefix() == "/openrouter"), "{routes:?}");
+        Ok(())
+    }
+
+    /// #1014: a spec target must pass the same egress check as a profile target (INV-2), and may not claim a route the
+    /// agent profile already serves (one model list would go unenforced).
+    #[test]
+    fn resolve_llm_routes_should_refuse_spec_target_denied_by_egress_or_claimed_by_profile() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        let targets = vec![sandy_api::llm::LlmTarget::new("openrouter", &[])?];
+
+        let err = resolve_llm_routes_and_credentials(
+            None,
+            Some(&allow_hosts(&["example.com"])),
+            &[],
+            None,
+            &targets,
+            "job-deny",
+            |k| env.get(k).cloned(),
+        );
+        assert!(
+            matches!(&err, Err(DispatchError::LlmRoutes(msg)) if msg.contains("openrouter.ai:443")),
+            "{err:?}"
+        );
+
+        let profile = sample_test_profile("router", &["openrouter.ai"], "none", "");
+        let err = resolve_llm_routes_and_credentials(
+            Some(&profile),
+            Some(&allow_hosts(&["openrouter.ai"])),
+            &[],
+            None,
+            &targets,
+            "job-both",
+            |k| env.get(k).cloned(),
+        );
+        assert!(
+            matches!(&err, Err(DispatchError::LlmRoutes(msg)) if msg.contains("/openrouter")),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn resolve_llm_routes_and_credentials_should_fail_closed_without_broker_and_refuse_deprecated_knobs()
     -> anyhow::Result<()> {
@@ -4935,9 +5111,10 @@ mod tests {
         let empty_env = std::collections::BTreeMap::<String, String>::new();
 
         // 1. Unset broker fails closed
-        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-no-broker", |k| {
-            empty_env.get(k).cloned()
-        });
+        let err =
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, &[], "job-no-broker", |k| {
+                empty_env.get(k).cloned()
+            });
         assert!(
             matches!(err, Err(DispatchError::CredentialBrokerUnavailable(ref msg)) if msg.contains("broker LLM targets but credential broker is unconfigured")),
             "expected fail closed with CredentialBrokerUnavailable when broker is unconfigured, got: {err:?}"
@@ -4950,9 +5127,10 @@ mod tests {
             "SANDY_CRED_KEY".to_string(),
             dir.path().join("missing-key.pem").display().to_string(),
         );
-        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-missing-key", |k| {
-            broker.get(k).cloned()
-        });
+        let err =
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, &[], "job-missing-key", |k| {
+                broker.get(k).cloned()
+            });
         assert!(
             matches!(err, Err(DispatchError::CredentialBrokerUnavailable(ref msg)) if msg.contains("SANDY_CRED_KEY")),
             "expected fail closed on missing SPIFFE key, got: {err:?}"
@@ -4967,6 +5145,7 @@ mod tests {
                 Some(&allow),
                 &[],
                 None,
+                &[],
                 "job-deprecated-knob",
                 |k| env.get(k).cloned(),
             );
@@ -5004,6 +5183,7 @@ mod tests {
             Some(&allow),
             &["secrets/ANTHROPIC_API_KEY".to_string()],
             None,
+            &[],
             "job-inv1",
             |k| env.get(k).cloned(),
         );
@@ -5020,9 +5200,10 @@ mod tests {
         let profile = sample_test_profile("claude", &["api.anthropic.com"], "none", "");
         let allow = allow_hosts(&["api.anthropic.com"]);
 
-        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-ca-missing", |k| {
-            env.get(k).cloned()
-        });
+        let err =
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, &[], "job-ca-missing", |k| {
+                env.get(k).cloned()
+            });
         assert!(matches!(
             err,
             Err(DispatchError::CredentialBrokerUnavailable(msg)) if msg.contains("SANDY_CRED_CA is unset")

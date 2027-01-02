@@ -31,8 +31,8 @@ pub mod v1 {
 pub use v1::{
     AttachRequest, AttachResponse, CancelRequest, CancelResponse, ControlError, ControlRequest, ControlResponse,
     EgressPolicy, EgressRule, HostSummary, Input, IsolationClass, JobStatus, JobSummary, ListHostsRequest,
-    ListHostsResponse, ListRequest, ListResponse, Output, PruneRequest, PruneResponse, SecretRef, StatusRequest,
-    StatusResponse, SubmitRequest, SubmitResponse, control_request, control_response,
+    ListHostsResponse, ListRequest, ListResponse, LlmTarget, Output, PruneRequest, PruneResponse, SecretRef,
+    StatusRequest, StatusResponse, SubmitRequest, SubmitResponse, control_request, control_response,
 };
 
 pub mod client;
