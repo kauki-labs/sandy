@@ -32,6 +32,12 @@ let
       ...
     }:
     {
+      # One module identity: the guest-wrapper's `extendModules` (kind 3) re-adds this module to a
+      # configuration `mkGuest` already built. The module system drops the second copy by `key`;
+      # otherwise `users.users.root.shell` (`package`-typed, `mergeOneOption`) is defined twice at
+      # `mkForce` priority and errors even though both values are the same package.
+      key = "sandy-guest-common";
+
       imports = [ ./guest-setup.nix ];
 
       # #325: `lib.mkForce` on every option below that NixOS's module system
