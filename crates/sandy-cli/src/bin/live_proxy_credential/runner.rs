@@ -239,6 +239,21 @@ impl Supervisor {
         self.pids.lock().unwrap_or_else(PoisonError::into_inner).remove(&pid);
     }
 
+    /// Run `command` to completion and collect its stdout; its stderr goes to the terminal (a login prompt).
+    pub(crate) fn output_to_terminal(&self, command: &mut Command) -> io::Result<Output> {
+        let child = self.spawn(
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+            AfterInterrupt::Refuse,
+        )?;
+        let pid = child.id();
+        let out = child.wait_with_output();
+        self.release(pid);
+        out
+    }
+
     /// Run `command` to completion and collect its output.
     pub(crate) fn output(&self, command: &mut Command) -> io::Result<Output> {
         let child = self.spawn(

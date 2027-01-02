@@ -5,8 +5,10 @@
 //!
 //! The broker admits an operator URI at the handshake (decision 11), so a refused certificate shows either as a failed
 //! handshake or, in TLS 1.3, as a connection closed by the server's alert before any HTTP response (the client's side
-//! of the handshake is complete before the server verifies it). A broker that is down also closes connections, so a
-//! refusal only counts when a probe with the valid identity, just before and just after, gets `200`.
+//! of the handshake is complete before the server verifies it). Only a fatal alert the server sends for a client
+//! certificate it rejects (or a `401`/`403`) counts as a refusal: a close or a handshake failure without such an alert
+//! (a broker restarting, a wrong broker pin on our side) is a generic transport error and never passes. A broker that
+//! is down also closes connections, so a refusal also only counts while a probe with the valid identity gets `200`.
 
 use std::time::Duration;
 
@@ -24,9 +26,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) enum Probe {
     /// An HTTP status came back.
     Status(u16),
-    /// The TLS handshake failed.
+    /// The server sent a fatal alert that rejects the client certificate (its name, e.g. `CertificateUnknown`).
+    CertRejected(&'static str),
+    /// The TLS handshake failed without a client-certificate alert from the server.
     HandshakeRefused,
-    /// The handshake completed on our side, then the connection ended before any HTTP response.
+    /// The handshake completed on our side, then the connection ended without an HTTP response or such an alert.
     ClosedAfterHandshake,
     /// No TCP connection (resolution or connect failed).
     Unreachable,
@@ -35,17 +39,15 @@ pub(crate) enum Probe {
 }
 
 impl Probe {
-    /// A refusal of the client by the broker: at the handshake, by its alert, or `401`/`403`.
+    /// A refusal of the client by the broker: a client-certificate alert, or `401`/`403`.
     pub(crate) fn is_refusal(self) -> bool {
-        matches!(
-            self,
-            Self::HandshakeRefused | Self::ClosedAfterHandshake | Self::Status(401 | 403)
-        )
+        matches!(self, Self::CertRejected(_) | Self::Status(401 | 403))
     }
 
     pub(crate) fn label(self) -> String {
         match self {
             Self::Status(code) => format!("http {code}"),
+            Self::CertRejected(alert) => format!("client certificate rejected (TLS alert {alert})"),
             Self::HandshakeRefused => "handshake refused".to_owned(),
             Self::ClosedAfterHandshake => "closed after the handshake".to_owned(),
             Self::Unreachable => "unreachable".to_owned(),
@@ -74,7 +76,7 @@ async fn attempt(url: &BrokerUrl, pin: Fingerprint, identity: &TlsIdentity) -> P
     for addr in addrs {
         match sandy_conn::connect_tls(addr, identity, pin, None).await {
             Ok(conn) => return exchange(conn, &url.authority()).await,
-            Err(ConnError::Tls(_)) => seen = Probe::HandshakeRefused,
+            Err(ConnError::Tls(msg)) => seen = cert_alert(&msg).map_or(Probe::HandshakeRefused, Probe::CertRejected),
             Err(_) => {}
         }
     }
@@ -85,7 +87,7 @@ async fn exchange(conn: Box<dyn sandy_conn::Conn>, authority: &str) -> Probe {
     let Ok((mut sender, connection)) = hyper::client::conn::http1::handshake(TokioIo::new(conn)).await else {
         return Probe::ClosedAfterHandshake;
     };
-    tokio::spawn(connection);
+    let driver = tokio::spawn(connection);
     let Ok(request) = Request::get("/v1/jobs")
         .header(hyper::header::HOST, authority)
         .header(hyper::header::CONNECTION, "close")
@@ -100,8 +102,56 @@ async fn exchange(conn: Box<dyn sandy_conn::Conn>, authority: &str) -> Probe {
             let _ = response.into_body().collect().await;
             Probe::Status(status)
         }
-        Err(_) => Probe::ClosedAfterHandshake,
+        Err(send) => {
+            // The alert surfaces on the connection driver, or on the request's own error chain.
+            let mut texts = chain(&send);
+            if let Ok(Ok(Err(conn))) = tokio::time::timeout(Duration::from_secs(2), driver).await {
+                texts.extend(chain(&conn));
+            }
+            texts
+                .iter()
+                .find_map(|t| cert_alert(t).or_else(|| post_handshake_failure(t)))
+                .map_or(Probe::ClosedAfterHandshake, Probe::CertRejected)
+        }
     }
+}
+
+/// The Display text of an error and each of its sources.
+fn chain(err: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    std::iter::successors(Some(err), |e| e.source())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// TLS alerts a server sends when it rejects the client's certificate (RFC 8446 section 6.2). `HandshakeFailure` and
+/// the others are not in the list: they also mean a cipher or protocol problem.
+const CERT_ALERTS: &[&str] = &[
+    "BadCertificate",
+    "UnsupportedCertificate",
+    "CertificateRevoked",
+    "CertificateExpired",
+    "CertificateUnknown",
+    "UnknownCA",
+    "AccessDenied",
+    "CertificateRequired",
+];
+
+/// A `HandshakeFailure` alert received after our side of the handshake completed. In TLS 1.3 the cipher suite and
+/// the server's certificate are settled by then, so the only thing the server still judges is our certificate: the
+/// broker's client verifier (`sandy-conn`) rejects an unadmitted or unchained leaf with exactly this alert. During
+/// the handshake the same alert can also mean a cipher or protocol mismatch, so it is not read there.
+fn post_handshake_failure(text: &str) -> Option<&'static str> {
+    let (_, rest) = text.split_once("received fatal alert: ")?;
+    let name: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
+    (name == "HandshakeFailure").then_some("HandshakeFailure")
+}
+
+/// The client-certificate alert named in `text` (rustls: `received fatal alert: <Name>`), if any. An alert we sent
+/// ourselves (a wrong broker pin) reads differently and never matches.
+pub(crate) fn cert_alert(text: &str) -> Option<&'static str> {
+    let (_, rest) = text.split_once("received fatal alert: ")?;
+    let name: String = rest.chars().take_while(char::is_ascii_alphanumeric).collect();
+    CERT_ALERTS.iter().copied().find(|a| *a == name)
 }
 
 #[cfg(test)]
@@ -273,15 +323,24 @@ mod tests {
         ];
         for leaf in &refused {
             let got = probe(&url, broker.pin, &tls(leaf));
-            assert!(got.is_refusal(), "{got:?}");
-            assert_ne!(got, Probe::Unreachable);
+            assert!(
+                matches!(got, Probe::CertRejected(_)),
+                "the server's alert is identified: {got:?}"
+            );
         }
 
         let wrong_pin = Fingerprint::from_hex(&"00".repeat(32)).expect("pin");
+        let got = probe(&url, wrong_pin, &tls(&ca.operator(&alice).expect("leaf")));
         assert!(
-            probe(&url, wrong_pin, &tls(&ca.operator(&alice).expect("leaf"))).is_refusal(),
-            "a wrong pin is a refused handshake: the bracketing control with the right pin rules it out"
+            !got.is_refusal(),
+            "a wrong broker pin fails on our side, with no server alert, so it is not a refusal: {got:?}"
         );
+
+        // A broker that accepts TCP and closes at once (restarting) is a generic transport error, not a refusal.
+        broker.up.store(false, std::sync::atomic::Ordering::SeqCst);
+        let got = probe(&url, broker.pin, &tls(&ca.operator(&alice).expect("leaf")));
+        assert!(!got.is_refusal(), "{got:?}");
+        broker.up.store(true, std::sync::atomic::Ordering::SeqCst);
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let dead = BrokerUrl::parse(&format!(
@@ -309,14 +368,33 @@ mod tests {
             })
             .expect("expired");
         let got = probe(&url, broker.pin, &tls(&expired));
-        assert!(got.is_refusal(), "{got:?}");
+        assert!(matches!(got, Probe::CertRejected(_)), "{got:?}");
     }
 
     #[test]
-    fn only_a_handshake_failure_an_alert_close_or_401_403_count_as_a_refusal() {
+    fn only_client_certificate_alerts_are_read_from_error_text() {
+        assert_eq!(
+            cert_alert("TLS handshake: received fatal alert: CertificateUnknown"),
+            Some("CertificateUnknown")
+        );
+        assert_eq!(
+            cert_alert("received fatal alert: BadCertificate then more"),
+            Some("BadCertificate")
+        );
+        for text in [
+            "received fatal alert: HandshakeFailure",
+            "TLS handshake: invalid peer certificate: fingerprint not pinned",
+            "connection closed before message completed",
+            "received fatal alert: CertificateUnknownish",
+        ] {
+            assert_eq!(cert_alert(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_client_certificate_alert_or_401_403_count_as_a_refusal() {
         for p in [
-            Probe::HandshakeRefused,
-            Probe::ClosedAfterHandshake,
+            Probe::CertRejected("CertificateUnknown"),
             Probe::Status(401),
             Probe::Status(403),
         ] {
@@ -326,6 +404,8 @@ mod tests {
             Probe::Status(200),
             Probe::Status(404),
             Probe::Status(500),
+            Probe::HandshakeRefused,
+            Probe::ClosedAfterHandshake,
             Probe::Unreachable,
             Probe::TimedOut,
         ] {

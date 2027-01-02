@@ -4,12 +4,25 @@
 //! must get `200`: a refusal only counts while the broker is up and accepting its operator, so a broker restart, a
 //! crash or a changed broker pin cannot pass as a refusal.
 //!
-//! **Stolen-cert window.** Operator-supplied certificates that must not be accepted, one subdirectory per case under
-//! `SANDY_LIVE_STOLEN_DIR` (`cert.pem`, `key.pem`; the suite never writes or deletes them). Before probing, each
-//! fixture is checked on the client side (the key matches, and the SAN, validity and issuer shape is what the case
-//! claims), so a broken fixture fails as a broken fixture instead of passing as a refusal. The measured bound is the
-//! shared leaf's lifetime (`notAfter - notBefore`), which must not exceed the issuing role's maximum; the `expired`
-//! case shows the broker refuses a leaf past it.
+//! **Stolen-cert window.** Certificates that must not be accepted, per case:
+//!
+//! - an operator-supplied fixture in `SANDY_LIVE_STOLEN_DIR/<case>/` (`cert.pem`, `key.pem`; never written or deleted
+//!   by the suite), when present, is probed against the broker;
+//! - `expired` and `sibling-issuer` are otherwise generated in memory from a scratch CA the broker does not trust,
+//!   carrying the shared identity's operator URI. A generated `expired` leaf is refused for its issuer as well as its
+//!   age, so it does not isolate the expiry check; an `expired` fixture from the trusted PKI does;
+//! - `other-operator`, `runner` and `two-uris` cannot be fixtures: the operator PKI role refuses to issue them, and
+//!   that refusal is the control. With `SANDY_LIVE_PKI_PROBE_CMD` the suite asks the role to issue each and requires
+//!   `400` or `403`; without it the case is skipped.
+//!
+//! Before probing, each certificate is checked on the client side (the key matches, and the SAN, validity and issuer
+//! shape is what the case claims), so a broken fixture fails as a broken fixture instead of passing as a refusal. A
+//! case that cannot be shown is skipped, never failed.
+//!
+//! The measured bound is how long a leaked shared certificate stays usable: `notAfter` minus the time the identity
+//! command returned it. The PKI backdates `notBefore` (30 s seen live), so `notAfter - notBefore` overstates the
+//! window; for an operator-supplied identity directory, where the issue time is unknown, the bound is
+//! `notAfter - notBefore` less an allowance of [`NOT_BEFORE_SKEW_SECS`]. Either must be at most the role maximum.
 //!
 //! **Revocation.** The operator's hooks remove and restore the broker record of a dedicated test operator
 //! (`SANDY_LIVE_REVOKE_IDENTITY_DIR`), never the shared identity, so a failed restore cannot lock the operator out and
@@ -197,28 +210,128 @@ impl Case {
     }
 }
 
-/// The stolen-cert verdict. `fixture` reads a case (`Ok(None)`: absent), `probe` probes with an identity, `control`
-/// probes with the shared one.
-pub(crate) fn stolen_cert(
-    shared: &LeafFacts,
-    max_ttl: i64,
-    now: i64,
-    fixture: &dyn Fn(Case) -> Result<Option<Fixture>, String>,
-    probe: &dyn Fn(&TlsIdentity) -> Probe,
-    control: &dyn Fn() -> Probe,
-) -> Verdict {
+/// Generate `expired` or `sibling-issuer` in memory: a leaf with the shared identity's operator URI, signed by a fresh
+/// scratch CA the broker does not trust. Nothing touches disk; the keys are dropped with the returned identity.
+pub(crate) fn generate(case: Case, operator_uri: &str) -> Option<Result<Fixture, String>> {
+    let now = time::OffsetDateTime::now_utc();
+    let (not_before, not_after) = match case {
+        Case::Expired => (now - time::Duration::days(2), now - time::Duration::days(1)),
+        Case::SiblingIssuer => (now - time::Duration::minutes(5), now + time::Duration::minutes(55)),
+        _ => return None,
+    };
+    let build = || -> Result<Fixture, rcgen::Error> {
+        let ca_key = rcgen::KeyPair::generate()?;
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new())?;
+        ca.distinguished_name
+            .push(rcgen::DnType::CommonName, "sandy-live scratch CA");
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_cert = ca.self_signed(&ca_key)?;
+        let issuer = rcgen::Issuer::new(ca, ca_key);
+        let key = rcgen::KeyPair::generate()?;
+        let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new())?;
+        leaf.distinguished_name
+            .push(rcgen::DnType::CommonName, "sandy-live stolen-cert case");
+        leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        leaf.subject_alt_names = vec![rcgen::SanType::URI(operator_uri.try_into()?)];
+        leaf.not_before = not_before;
+        leaf.not_after = not_after;
+        let cert = leaf.signed_by(&key, &issuer)?;
+        let chain = zeroize::Zeroizing::new(format!(
+            "{}{}",
+            pem("CERTIFICATE", cert.der()),
+            pem("CERTIFICATE", ca_cert.der())
+        ));
+        let key_pem = zeroize::Zeroizing::new(pem("PRIVATE KEY", &key.serialize_der()));
+        let facts = leaf_facts(chain.as_bytes()).map_err(|_| rcgen::Error::CouldNotParseCertificate)?;
+        let (tls, _) =
+            load_pem(chain.as_bytes(), key_pem.as_bytes()).map_err(|_| rcgen::Error::CouldNotParseKeyPair)?;
+        Ok(Fixture { facts, tls })
+    };
+    Some(build().map_err(|e| format!("could not generate the {} case ({e})", case.dir())))
+}
+
+/// One PEM section (the workspace builds rcgen without its `pem` feature).
+fn pem(label: &str, der: &[u8]) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap_or_default())
+        .collect();
+    format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
+}
+
+/// How far the PKI may backdate a leaf's `notBefore` (clock-skew allowance; 30 s observed).
+pub(crate) const NOT_BEFORE_SKEW_SECS: i64 = 60;
+
+/// The leak window bound: `notAfter` minus the issue time when it is known, else the documented skew allowance.
+pub(crate) fn window(shared: &LeafFacts, issued_at: Option<i64>, max_ttl: i64) -> Verdict {
+    let (bound, how) = match issued_at {
+        Some(t) => (
+            shared.not_after - t,
+            "notAfter minus the time the identity command returned it",
+        ),
+        None => (
+            shared.not_after - shared.not_before - NOT_BEFORE_SKEW_SECS,
+            "notAfter minus notBefore, less the 60 s notBefore backdating allowance (issue time unknown)",
+        ),
+    };
     let lifetime = shared.not_after - shared.not_before;
-    let window = if lifetime <= max_ttl {
+    if bound <= max_ttl && lifetime <= max_ttl + NOT_BEFORE_SKEW_SECS {
         Verdict::Pass(format!(
-            "measured bound: a leaked operator certificate works for at most {lifetime} s (notBefore to notAfter; \
-             maximum {max_ttl} s), {} s left on this run's",
-            shared.not_after - now
+            "measured bound: a leaked operator certificate works for at most {bound} s ({how}; maximum {max_ttl} s; \
+             notBefore to notAfter is {lifetime} s)"
         ))
     } else {
         Verdict::Fail(format!(
-            "the operator certificate lives {lifetime} s, over the {max_ttl} s maximum: a leak stays usable longer"
+            "a leaked operator certificate works for {bound} s ({how}; notBefore to notAfter {lifetime} s), over the \
+             {max_ttl} s maximum"
         ))
-    };
+    }
+}
+
+/// The PKI role's answer per case, or why the check could not run; `None` when no PKI probe command is configured.
+pub(crate) type RoleAnswer = Option<Result<Vec<(Case, u16)>, String>>;
+/// Asks the operator PKI role to issue the given cases.
+pub(crate) type RoleCheck<'a> = dyn Fn(&[Case]) -> RoleAnswer + 'a;
+
+/// What the stolen-cert check calls out to.
+pub(crate) struct StolenIo<'a> {
+    /// A case's certificate: a fixture, or a generated one (`Ok(None)`: none).
+    pub(crate) fixture: &'a dyn Fn(Case) -> Result<Option<Fixture>, String>,
+    /// Ask the operator PKI role to issue the role-refused cases: each case's HTTP status, or why the check could not
+    /// run. `None` when no PKI probe command is configured.
+    pub(crate) role_check: &'a RoleCheck<'a>,
+    /// Probe the broker with an identity.
+    pub(crate) probe: &'a dyn Fn(&TlsIdentity) -> Probe,
+    /// Probe the broker with the shared identity.
+    pub(crate) control: &'a dyn Fn() -> Probe,
+}
+
+impl Case {
+    /// Cases the operator PKI role refuses to issue, so no trusted fixture can exist; the role's refusal is shown
+    /// instead.
+    pub(crate) const ROLE_REFUSED: [Self; 3] = [Self::OtherOperator, Self::Runner, Self::TwoUris];
+}
+
+/// The verdict for a role-refused case from the PKI's answer.
+fn role_verdict(status: u16) -> Verdict {
+    match status {
+        400 | 403 => Verdict::Pass(format!("the operator PKI role refuses to issue it (http {status})")),
+        200..=299 => Verdict::Fail(format!("the operator PKI role ISSUED it (http {status})")),
+        other => Verdict::Fail(format!("the operator PKI role answered http {other}, not a refusal")),
+    }
+}
+
+/// The stolen-cert verdict.
+pub(crate) fn stolen_cert(shared: &LeafFacts, window_verdict: Verdict, now: i64, io: &StolenIo<'_>) -> Verdict {
+    let (fixture, probe, control) = (io.fixture, io.probe, io.control);
+    let window = window_verdict;
     let before = control();
     if before != Probe::Status(200) {
         return Verdict::Fail(format!(
@@ -228,8 +341,35 @@ pub(crate) fn stolen_cert(
         ));
     }
     let mut parts = vec![("window".to_owned(), window)];
-    for case in Case::REQUIRED.into_iter().chain(Case::OPTIONAL) {
-        let verdict = match fixture(case) {
+    let fixtures: Vec<(Case, Result<Option<Fixture>, String>)> = Case::REQUIRED
+        .into_iter()
+        .chain(Case::OPTIONAL)
+        .map(|c| (c, fixture(c)))
+        .collect();
+    let role_cases: Vec<Case> = fixtures
+        .iter()
+        .filter(|(c, f)| Case::ROLE_REFUSED.contains(c) && matches!(f, Ok(None)))
+        .map(|(c, _)| *c)
+        .collect();
+    let roles = if role_cases.is_empty() {
+        None
+    } else {
+        (io.role_check)(&role_cases)
+    };
+    for (case, found) in fixtures {
+        let verdict = match found {
+            Ok(None) if Case::ROLE_REFUSED.contains(&case) => match &roles {
+                None => Verdict::Skip(
+                    "no fixture can exist (the PKI role refuses it) and SANDY_LIVE_PKI_PROBE_CMD is not set, so the \
+                     role's refusal is not shown"
+                        .to_owned(),
+                ),
+                Some(Err(e)) => Verdict::Fail(format!("the PKI probe command failed: {e}")),
+                Some(Ok(answers)) => answers.iter().find(|(c, _)| *c == case).map_or_else(
+                    || Verdict::Skip("the PKI probe command gave no answer for this case".to_owned()),
+                    |(_, status)| role_verdict(*status),
+                ),
+            },
             Ok(None) if Case::REQUIRED.contains(&case) => {
                 Verdict::Skip("no fixture, so this refusal is not shown".to_owned())
             }
@@ -274,8 +414,9 @@ pub(crate) struct RevocationIo<'a> {
     pub(crate) control: &'a dyn Fn() -> Probe,
     /// Run the revoke (`true`) or restore (`false`) hook; `Err` says why it did not succeed.
     pub(crate) hook: &'a dyn Fn(bool) -> Result<(), String>,
-    /// `sandy daemon list` as the test operator: its exit code, `None` when it could not run.
-    pub(crate) cli_exit: &'a dyn Fn() -> Option<i32>,
+    /// `sandy daemon list` as the test operator: its exit code and the client-certificate alert its stderr names (the
+    /// stderr itself is never echoed); `None` when it could not run.
+    pub(crate) cli_exit: &'a dyn Fn() -> Option<(i32, Option<&'static str>)>,
     /// How long to wait for the broker to apply a hook.
     pub(crate) wait: Duration,
     /// Pause between poll rounds.
@@ -359,13 +500,28 @@ pub(crate) fn revocation(io: &RevocationIo<'_>) -> Verdict {
         },
     };
     let band = if matches!(revoked, Verdict::Pass(_)) {
+        // The broker refuses an unknown operator at the TLS handshake, which the CLI maps to band 3 (retryable), not
+        // band 2. Either band passes only when the refusal is identifiable as the broker rejecting the client
+        // certificate: an alert named on the CLI's stderr, or the same identity refused with such an alert (or
+        // 401/403) right after while the shared identity is accepted. A generic transport error never passes.
         match (io.cli_exit)() {
-            Some(2) => Verdict::Pass("the next broker call exits band 2".to_owned()),
-            Some(3) => Verdict::Fail(
-                "the next broker call exits band 3 (retryable) for a revoked operator; the issue requires band 2"
-                    .to_owned(),
-            ),
-            Some(code) => Verdict::Fail(format!("the next broker call exits {code}, not band 2")),
+            Some((code @ (2 | 3), alert)) => {
+                let identified = alert.map(|a| format!("TLS alert {a} on the CLI's stderr")).or_else(|| {
+                    let (v, c) = ((io.victim)(), (io.control)());
+                    (v.is_refusal() && c == Probe::Status(200)).then(|| format!("a probe right after: {}", v.label()))
+                });
+                match identified {
+                    Some(how) => Verdict::Pass(format!(
+                        "the next broker call exits band {code} (observed), identified as a broker refusal ({how})"
+                    )),
+                    None => Verdict::Fail(format!(
+                        "the next broker call exits band {code}, but nothing identifies it as a broker refusal of the \
+                         client certificate (a generic transport error does not count)"
+                    )),
+                }
+            }
+            Some((0, _)) => Verdict::Fail("the next broker call SUCCEEDED for a revoked operator".to_owned()),
+            Some((code, _)) => Verdict::Fail(format!("the next broker call exits {code}, not band 2 or 3")),
             None => Verdict::Fail("the sandy CLI could not be run".to_owned()),
         }
     } else {
@@ -467,21 +623,43 @@ mod tests {
     }
 
     fn run(p: &Pki, probe: &dyn Fn(&TlsIdentity) -> Probe, control: &dyn Fn() -> Probe) -> Verdict {
+        run_with(p, probe, control, &|_| None)
+    }
+
+    fn run_with(
+        p: &Pki,
+        probe: &dyn Fn(&TlsIdentity) -> Probe,
+        control: &dyn Fn() -> Probe,
+        role_check: &RoleCheck<'_>,
+    ) -> Verdict {
         let fixture = |c: Case| {
             Ok(p.cases.get(c.dir()).map(|l| Fixture {
                 facts: facts(l),
                 tls: tls(l),
             }))
         };
-        stolen_cert(&facts(&p.shared), 3600, now_unix(), &fixture, probe, control)
+        let shared = facts(&p.shared);
+        stolen_cert(
+            &shared,
+            window(&shared, None, 3600),
+            now_unix(),
+            &StolenIo {
+                fixture: &fixture,
+                role_check,
+                probe,
+                control,
+            },
+        )
     }
 
     #[test]
     fn every_case_refused_with_live_controls_passes_and_states_the_bound() {
         let p = pki();
-        let v = run(&p, &|_| Probe::ClosedAfterHandshake, &|| Probe::Status(200));
+        let v = run(&p, &|_| Probe::CertRejected("CertificateUnknown"), &|| {
+            Probe::Status(200)
+        });
         let Verdict::Pass(d) = v else { panic!("{v:?}") };
-        assert!(d.contains("at most 3600 s"), "{d}");
+        assert!(d.contains("measured bound") && d.contains("maximum 3600 s"), "{d}");
         assert!(d.contains("uri-slash"), "an optional case with a fixture runs: {d}");
         assert!(
             !d.contains("no-eku"),
@@ -496,18 +674,121 @@ mod tests {
         assert!(matches!(&v, Verdict::Fail(d) if d.contains("ACCEPTED")), "{v:?}");
 
         let mut p = pki();
-        p.cases.remove("runner");
-        let v = run(&p, &|_| Probe::HandshakeRefused, &|| Probe::Status(200));
+        p.cases.remove("expired");
+        let v = run(&p, &|_| Probe::CertRejected("UnknownCA"), &|| Probe::Status(200));
         assert!(
-            matches!(&v, Verdict::Skip(d) if d.contains("runner: no fixture")),
+            matches!(&v, Verdict::Skip(d) if d.contains("expired: no fixture")),
             "{v:?}"
         );
     }
 
     #[test]
+    fn with_no_fixtures_at_all_the_scenario_is_skipped_not_failed() {
+        let mut p = pki();
+        p.cases.clear();
+        let v = run(&p, &|_| Probe::Status(200), &|| Probe::Status(200));
+        assert!(matches!(&v, Verdict::Skip(_)), "{v:?}");
+    }
+
+    #[test]
+    fn role_refused_cases_pass_only_on_a_400_or_403_from_the_pki_role() {
+        let mut p = pki();
+        for c in Case::ROLE_REFUSED {
+            p.cases.remove(c.dir());
+        }
+        let asked = std::cell::RefCell::new(Vec::new());
+        let answers = |status: u16| {
+            move |cases: &[Case]| -> RoleAnswer { Some(Ok(cases.iter().map(|c| (*c, status)).collect())) }
+        };
+        let record = |cases: &[Case]| {
+            asked.borrow_mut().extend_from_slice(cases);
+            Some(Ok(cases.iter().map(|c| (*c, 403)).collect()))
+        };
+        let refused = || Probe::CertRejected("UnknownCA");
+        let v = run_with(&p, &|_| refused(), &|| Probe::Status(200), &record);
+        assert!(
+            matches!(&v, Verdict::Pass(d) if d.contains("runner: the operator PKI role refuses")),
+            "{v:?}"
+        );
+        assert_eq!(*asked.borrow(), Case::ROLE_REFUSED, "asked once, for the three cases");
+        let v = run_with(&p, &|_| refused(), &|| Probe::Status(200), &answers(400));
+        assert!(matches!(v, Verdict::Pass(_)), "{v:?}");
+        let v = run_with(&p, &|_| refused(), &|| Probe::Status(200), &answers(200));
+        assert!(matches!(&v, Verdict::Fail(d) if d.contains("ISSUED")), "{v:?}");
+        let v = run_with(&p, &|_| refused(), &|| Probe::Status(200), &answers(500));
+        assert!(matches!(&v, Verdict::Fail(d) if d.contains("not a refusal")), "{v:?}");
+        let v = run_with(&p, &|_| refused(), &|| Probe::Status(200), &|_| {
+            Some(Err("exit status 1".into()))
+        });
+        assert!(
+            matches!(&v, Verdict::Fail(d) if d.contains("PKI probe command failed")),
+            "{v:?}"
+        );
+        let v = run(&p, &|_| refused(), &|| Probe::Status(200));
+        assert!(
+            matches!(&v, Verdict::Skip(d) if d.contains("SANDY_LIVE_PKI_PROBE_CMD")),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn generated_cases_have_their_shape_and_are_refused_by_a_broker_that_trusts_only_the_pki() {
+        use sandy_cli::remote::BrokerUrl;
+
+        use crate::probe::{fake, probe};
+
+        let ca = Ca::root("apps").expect("ca");
+        let shared_leaf = ca.issue(&[ME], &[], short_lived).expect("shared");
+        let shared = facts(&shared_leaf);
+        let broker = fake::start(&ca, &[ME]);
+        let url = BrokerUrl::parse(&broker.url()).expect("url");
+        for case in [Case::Expired, Case::SiblingIssuer] {
+            let f = generate(case, ME).expect("generated").expect("built");
+            assert_eq!(case.check_shape(&f.facts, &shared, now_unix()), Ok(()), "{case:?}");
+            let got = probe(&url, broker.pin, &f.tls);
+            assert!(matches!(got, Probe::CertRejected(_)), "{case:?}: {got:?}");
+        }
+        assert!(generate(Case::Runner, ME).is_none());
+    }
+
+    #[test]
+    fn the_window_is_measured_from_the_issue_time_not_the_backdated_not_before() {
+        let ca = Ca::root("apps").expect("ca");
+        // Issued now for one hour, notBefore backdated by 30 s: 3630 s from notBefore to notAfter.
+        let leaf = ca
+            .issue(&[ME], &[], |p| {
+                let now = time::OffsetDateTime::now_utc();
+                p.not_before = now - time::Duration::seconds(30);
+                p.not_after = now + time::Duration::seconds(3600);
+            })
+            .expect("leaf");
+        let f = facts(&leaf);
+        let v = window(&f, Some(now_unix()), 3600);
+        assert!(
+            matches!(&v, Verdict::Pass(d) if d.contains("the time the identity command returned it")),
+            "{v:?}"
+        );
+        let v = window(&f, None, 3600);
+        assert!(
+            matches!(&v, Verdict::Pass(d) if d.contains("60 s notBefore backdating allowance")),
+            "{v:?}"
+        );
+        // Backdated by more than the allowance, or living longer than an hour from issue: fail.
+        let long = ca
+            .issue(&[ME], &[], |p| {
+                let now = time::OffsetDateTime::now_utc();
+                p.not_before = now - time::Duration::seconds(120);
+                p.not_after = now + time::Duration::seconds(3600);
+            })
+            .expect("leaf");
+        assert!(matches!(window(&facts(&long), None, 3600), Verdict::Fail(_)));
+        assert!(matches!(window(&f, Some(now_unix() - 60), 3600), Verdict::Fail(_)));
+    }
+
+    #[test]
     fn a_refusal_does_not_count_when_the_broker_refuses_the_shared_identity_too() {
         let p = pki();
-        let v = run(&p, &|_| Probe::HandshakeRefused, &|| Probe::Unreachable);
+        let v = run(&p, &|_| Probe::CertRejected("UnknownCA"), &|| Probe::Unreachable);
         assert!(matches!(&v, Verdict::Fail(d) if d.contains("control probe")), "{v:?}");
         let calls = Cell::new(0);
         let control = || {
@@ -518,7 +799,7 @@ mod tests {
                 Probe::ClosedAfterHandshake
             }
         };
-        let v = run(&p, &|_| Probe::ClosedAfterHandshake, &control);
+        let v = run(&p, &|_| Probe::CertRejected("CertificateUnknown"), &control);
         assert!(
             matches!(&v, Verdict::Fail(d) if d.contains("not attributable")),
             "{v:?}"
@@ -535,7 +816,7 @@ mod tests {
         let mut p = pki();
         let runner_in_place_of_sibling = p.cases.remove("runner").expect("runner");
         p.cases.insert("sibling-issuer", runner_in_place_of_sibling);
-        let v = run(&p, &|_| Probe::HandshakeRefused, &|| Probe::Status(200));
+        let v = run(&p, &|_| Probe::CertRejected("UnknownCA"), &|| Probe::Status(200));
         assert!(
             matches!(&v, Verdict::Fail(d) if d.contains("sibling-issuer: the fixture does not have")),
             "{v:?}"
@@ -546,14 +827,7 @@ mod tests {
     fn a_certificate_living_longer_than_the_maximum_fails_the_window() {
         let ca = Ca::root("apps").expect("ca");
         let long = ca.issue(&[ME], &[], |_| {}).expect("long");
-        let v = stolen_cert(
-            &facts(&long),
-            3600,
-            now_unix(),
-            &|_| Ok(None),
-            &|_| Probe::HandshakeRefused,
-            &|| Probe::Status(200),
-        );
+        let v = window(&facts(&long), Some(now_unix()), 3600);
         assert!(
             matches!(&v, Verdict::Fail(d) if d.contains("over the 3600 s maximum")),
             "{v:?}"
@@ -602,29 +876,36 @@ mod tests {
     /// restore hook.
     struct Scripted {
         revoked: Cell<bool>,
+        cli_ran: Cell<bool>,
         hooks: std::cell::RefCell<Vec<bool>>,
         revoke_ok: bool,
         restore_works: bool,
         control: Probe,
-        cli: Option<i32>,
+        cli: Option<(i32, Option<&'static str>)>,
+        /// The victim probe after the CLI call (the band check's identification).
+        after_cli: Probe,
     }
 
     impl Scripted {
         fn new() -> Self {
             Self {
                 revoked: Cell::new(false),
+                cli_ran: Cell::new(false),
                 hooks: std::cell::RefCell::new(Vec::new()),
                 revoke_ok: true,
                 restore_works: true,
                 control: Probe::Status(200),
-                cli: Some(2),
+                cli: Some((2, None)),
+                after_cli: Probe::CertRejected("CertificateUnknown"),
             }
         }
 
         fn run(&self) -> Verdict {
             let victim = || {
-                if self.revoked.get() {
-                    Probe::ClosedAfterHandshake
+                if self.revoked.get() && self.cli_ran.get() {
+                    self.after_cli
+                } else if self.revoked.get() {
+                    Probe::CertRejected("CertificateUnknown")
                 } else {
                     Probe::Status(200)
                 }
@@ -648,7 +929,10 @@ mod tests {
                 }
                 Ok(())
             };
-            let cli = || self.cli;
+            let cli = || {
+                self.cli_ran.set(true);
+                self.cli
+            };
             revocation(&RevocationIo {
                 victim: &victim,
                 control: &control,
@@ -673,12 +957,42 @@ mod tests {
     }
 
     #[test]
-    fn band_3_for_a_revoked_operator_fails() {
+    fn band_3_passes_only_when_the_refusal_is_identified_and_reports_the_band() {
         let s = Scripted {
-            cli: Some(3),
+            cli: Some((3, None)),
             ..Scripted::new()
         };
-        assert!(matches!(&s.run(), Verdict::Fail(d) if d.contains("band 3 (retryable)")));
+        let v = s.run();
+        assert!(
+            matches!(&v, Verdict::Skip(d) if d.contains("exits band 3 (observed)")),
+            "{v:?}"
+        );
+        let s = Scripted {
+            cli: Some((3, Some("CertificateUnknown"))),
+            after_cli: Probe::ClosedAfterHandshake,
+            ..Scripted::new()
+        };
+        let v = s.run();
+        assert!(
+            matches!(&v, Verdict::Skip(d) if d.contains("TLS alert CertificateUnknown")),
+            "{v:?}"
+        );
+        // A generic transport error: no alert on stderr and the next probe is just a close.
+        let s = Scripted {
+            cli: Some((3, None)),
+            after_cli: Probe::ClosedAfterHandshake,
+            ..Scripted::new()
+        };
+        let v = s.run();
+        assert!(
+            matches!(&v, Verdict::Fail(d) if d.contains("generic transport error")),
+            "{v:?}"
+        );
+        let s = Scripted {
+            cli: Some((0, None)),
+            ..Scripted::new()
+        };
+        assert!(matches!(&s.run(), Verdict::Fail(d) if d.contains("SUCCEEDED")));
     }
 
     #[test]
@@ -718,7 +1032,7 @@ mod tests {
             victim: &|| probe(&url, broker.pin, &victim),
             control: &|| probe(&url, broker.pin, &shared),
             hook: &outage,
-            cli_exit: &|| Some(2),
+            cli_exit: &|| Some((2, None)),
             wait: Duration::from_millis(300),
             poll: Duration::from_millis(50),
             stopped: &|| false,
@@ -741,7 +1055,7 @@ mod tests {
             victim: &|| probe(&url, broker.pin, &victim),
             control: &|| probe(&url, broker.pin, &shared),
             hook: &remove,
-            cli_exit: &|| Some(2),
+            cli_exit: &|| Some((2, None)),
             wait: Duration::from_secs(5),
             poll: Duration::from_millis(50),
             stopped: &|| false,

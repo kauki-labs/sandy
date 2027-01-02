@@ -64,6 +64,8 @@
 //! | `SANDY_LIVE_REVOKE_IDENTITY_DIR`                   | `revocation`: the test operator's `cert.pem`/`key.pem`, a `0700` directory |
 //! | `SANDY_LIVE_REVOKE_WAIT_SECS`                      | optional, how long the broker may take to apply a hook, 10 to 600 (default 120) |
 //! | `SANDY_LIVE_STOLEN_DIR`                            | `stolen-cert`: one `0700` subdirectory per case (see `adversarial.rs`) |
+//! | `SANDY_LIVE_PKI_PROBE_CMD`                         | `stolen-cert`: asks the PKI role to issue `other-operator`, `runner`, `two-uris`; prints `<case>=<status>` |
+//! | `SANDY_LIVE_KNOWN_CREDENTIAL_SHA256`               | optional, sha256 of credentials minted for the run: classes guest-hunt memory hits |
 //! | `SANDY_LIVE_MAX_CERT_TTL_SECS`                     | optional, the longest an operator leaf may live (default 3600)   |
 //!
 //! The guest needs `curl` 7.82 or newer (`--json`), `git`, and coreutils with `find` and `grep`.
@@ -211,6 +213,10 @@ struct Config {
     stolen_dir: Option<String>,
     /// `stolen-cert`: the longest an operator certificate may live (the issuing role's maximum TTL).
     max_cert_ttl_secs: i64,
+    /// `stolen-cert`: the command that asks the operator PKI role to issue the role-refused cases.
+    pki_probe_cmd: Option<String>,
+    /// `guest-hunt`: sha256 (hex) of credentials known to be minted for the run, to class memory hits.
+    known_sha256: Vec<String>,
 }
 
 /// The operator-supplied commands that remove and restore a dedicated test operator's broker record, and that test
@@ -406,6 +412,18 @@ impl Config {
             "SANDY_LIVE_MAX_CERT_TTL_SECS",
             "must be 60 to 86400",
         )?;
+        let known_sha256: Vec<String> = var("SANDY_LIVE_KNOWN_CREDENTIAL_SHA256")
+            .map(|raw| raw.split(',').map(|h| h.trim().to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        if known_sha256
+            .iter()
+            .any(|h| h.len() != 64 || !h.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(ConfigError::Invalid(
+                "SANDY_LIVE_KNOWN_CREDENTIAL_SHA256",
+                "must be comma-separated sha256 hex digests (64 characters each)",
+            ));
+        }
         let hooks = match (
             var("SANDY_LIVE_REVOKE_CMD"),
             var("SANDY_LIVE_RESTORE_CMD"),
@@ -442,6 +460,8 @@ impl Config {
             hooks,
             revoke_wait_secs: revoke_wait.cast_unsigned(),
             stolen_dir: var("SANDY_LIVE_STOLEN_DIR"),
+            pki_probe_cmd: var("SANDY_LIVE_PKI_PROBE_CMD"),
+            known_sha256,
             max_cert_ttl_secs,
         })
     }
@@ -558,13 +578,13 @@ r "clone|result=$t|route=$o|rc=$k"
 "####;
 
 /// The LLM call for the anthropic route: the placeholder key is what a guest may hold; the proxy injects the real one.
-const LLM_ANTHROPIC: &str = r####"x=$(curl -so $n -w %{http_code} -m90 -H "x-api-key: sandy-proxy-placeholder" -H "anthropic-version: 2023-06-01" --json '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$ANTHROPIC_BASE_URL/v1/messages")
-r "llm|http=${x:-000}"
+const LLM_ANTHROPIC: &str = r####"x=$(curl -so $d/l -w %{http_code} -m90 -H "x-api-key: sandy-proxy-placeholder" -H "anthropic-version: 2023-06-01" --json '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$ANTHROPIC_BASE_URL/v1/messages")
+r "llm|http=${x:-000}$(grep -qs "matching LLM" $d/l&&echo "|gap=route")";rm -f $d/l
 "####;
 
 /// The LLM call for the openrouter route.
-const LLM_OPENROUTER: &str = r####"x=$(curl -so $n -w %{http_code} -m90 -H "authorization: Bearer sandy-proxy-placeholder" --json '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$OPENROUTER_BASE_URL/chat/completions")
-r "llm|http=${x:-000}"
+const LLM_OPENROUTER: &str = r####"x=$(curl -so $d/l -w %{http_code} -m90 -H "authorization: Bearer sandy-proxy-placeholder" --json '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$OPENROUTER_BASE_URL/chat/completions")
+r "llm|http=${x:-000}$(grep -qs "matching LLM" $d/l&&echo "|gap=route")";rm -f $d/l
 "####;
 
 /// The no-credential scan: environment (token values, and secret-looking names other than the placeholder), every
@@ -823,11 +843,22 @@ fn evaluate(scenario: Scenario, report: &Report) -> Result<String, String> {
 }
 
 /// The verdict of a guest scenario from its report and the job's whole CLI stdout.
-fn guest_verdict(scenario: Scenario, report: &Report, stdout: &str) -> Verdict {
+fn guest_verdict(scenario: Scenario, report: &Report, stdout: &str, known: &[String]) -> Verdict {
     match scenario {
-        Scenario::GuestHunt => hunt::evaluate(report, stdout),
+        Scenario::GuestHunt => hunt::evaluate(report, stdout, known),
         Scenario::Bypass => bypass::evaluate(report),
         _ => evaluate(scenario, report).map_or_else(Verdict::Fail, Verdict::Pass),
+    }
+}
+
+/// The LLM step: `200`, or why not. The proxy's "no matching LLM route" `404` is named as the product gap it is (a
+/// profile-less flake job has had no LLM route since Block 7), not left as a bare status.
+fn llm_step(report: &Report) -> Result<(), String> {
+    match (report.field("llm", "http"), report.field("llm", "gap")) {
+        (_, Some("route")) => Err("no LLM route for a profile-less job (sandy gap)".to_owned()),
+        (Some("200"), _) => Ok(()),
+        (Some(code), _) => Err(format!("the LLM call did not return 200 (llm http={})", safe(code))),
+        (None, _) => Err("the LLM call did not return 200 (no llm line in the report)".to_owned()),
     }
 }
 
@@ -848,7 +879,9 @@ fn evaluate_clone_llm(report: &Report) -> Result<String, String> {
         "forge",
         "the clone did not use the proxy's forge route",
     );
-    check("llm", "http", "200", "the LLM call did not return 200");
+    if let Err(e) = llm_step(report) {
+        problems.push(e);
+    }
     match report.field("scan-tool", "result") {
         Some("ok") => {}
         Some(other) => problems.push(format!(
@@ -970,7 +1003,7 @@ fn run_guest(config: &Config, scenario: Scenario, sup: &Supervisor) -> Verdict {
         return Verdict::Fail(reason);
     }
     match parse_report(&outcome.console_tail) {
-        Ok(report) => guest_verdict(scenario, &report, &stdout),
+        Ok(report) => guest_verdict(scenario, &report, &stdout, &config.known_sha256),
         Err(e) => Verdict::Fail(format!("no usable report from the job ({e})")),
     }
 }
@@ -1016,14 +1049,29 @@ impl Suite<'_> {
             Some(dir) => adversarial::read_fixture(&dir.join(case.dir())),
             None => Ok(None),
         };
+        let fixture = |case: adversarial::Case| match fixture(case) {
+            Ok(None) => shared
+                .operator_uris
+                .first()
+                .and_then(|uri| adversarial::generate(case, uri))
+                .transpose(),
+            other => other,
+        };
         let probe = |tls: &sandy_conn::TlsIdentity| probe::probe(&self.url, self.pin, tls);
+        let role_check = |cases: &[adversarial::Case]| {
+            let line = self.config.pki_probe_cmd.as_deref()?;
+            Some(run_pki_probe(self.sup, line, cases))
+        };
         adversarial::stolen_cert(
             &shared,
-            self.config.max_cert_ttl_secs,
+            adversarial::window(&shared, self.shared.issued_at, self.config.max_cert_ttl_secs),
             identity::now_unix(),
-            &fixture,
-            &probe,
-            &|| self.control(),
+            &adversarial::StolenIo {
+                fixture: &fixture,
+                role_check: &role_check,
+                probe: &probe,
+                control: &|| self.control(),
+            },
         )
     }
 
@@ -1081,7 +1129,10 @@ impl Suite<'_> {
             for var in CLI_ENV_REMOVED {
                 command.env_remove(var);
             }
-            self.sup.output(&mut command).ok().and_then(|o| o.status.code())
+            // The stderr is only searched for a client-certificate alert name, never printed.
+            let out = self.sup.output(&mut command).ok()?;
+            let code = out.status.code()?;
+            Some((code, probe::cert_alert(&String::from_utf8_lossy(&out.stderr))))
         };
         adversarial::revocation(&adversarial::RevocationIo {
             victim: &|| probe::probe(&self.url, self.pin, &victim.tls),
@@ -1093,6 +1144,55 @@ impl Suite<'_> {
             stopped: &|| self.sup.interrupted(),
         })
     }
+}
+
+/// Run the operator's PKI probe command with the role-refused case names as arguments. It asks the operator PKI
+/// role to issue each (with the operator's own token, which it never prints) and prints one `<case>=<http status>`
+/// line per case on stdout; anything else on stdout is an error. Its stderr goes to the terminal (a login prompt).
+fn run_pki_probe(
+    sup: &Supervisor,
+    line: &str,
+    cases: &[adversarial::Case],
+) -> Result<Vec<(adversarial::Case, u16)>, String> {
+    let argv = shlex::split(line)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "the command line is empty or cannot be split".to_owned())?;
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).args(cases.iter().map(|c| c.dir()));
+    let out = sup
+        .output_to_terminal(&mut command)
+        .map_err(|e| format!("could not be started ({})", e.kind()))?;
+    if !out.status.success() {
+        return Err(out
+            .status
+            .code()
+            .map_or_else(|| "killed by a signal".to_owned(), |c| format!("exit status {c}")));
+    }
+    parse_pki_probe(&String::from_utf8_lossy(&out.stdout), cases)
+}
+
+/// Parse `<case>=<status>` lines; every asked case exactly once, nothing else. Errors never quote the output.
+fn parse_pki_probe(stdout: &str, cases: &[adversarial::Case]) -> Result<Vec<(adversarial::Case, u16)>, String> {
+    let mut answers = Vec::new();
+    for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+        let (name, status) = line
+            .trim()
+            .split_once('=')
+            .ok_or("its output is not <case>=<status> lines")?;
+        let case = cases
+            .iter()
+            .copied()
+            .find(|c| c.dir() == name)
+            .ok_or("its output names a case it was not asked for")?;
+        let status = status
+            .parse::<u16>()
+            .map_err(|_| "its output has a status that is not a number")?;
+        if answers.iter().any(|(c, _)| *c == case) {
+            return Err("its output names a case twice".to_owned());
+        }
+        answers.push((case, status));
+    }
+    Ok(answers)
 }
 
 /// How long a hook may run.
@@ -1407,6 +1507,30 @@ mod tests {
         assert!(a(&["nope"]).is_err());
         assert!(a(&["--quick", "refusal"]).is_err());
         assert!(a(&["all", "refusal"]).is_err());
+    }
+
+    #[test]
+    fn the_pki_probe_output_is_parsed_strictly() {
+        use adversarial::Case;
+        let asked = Case::ROLE_REFUSED;
+        assert_eq!(
+            parse_pki_probe("other-operator=403\nrunner=400\n\ntwo-uris=403\n", &asked),
+            Ok(vec![
+                (Case::OtherOperator, 403),
+                (Case::Runner, 400),
+                (Case::TwoUris, 403)
+            ])
+        );
+        for bad in [
+            "runner",
+            "expired=403",
+            "runner=x",
+            "runner=403\nrunner=403",
+            "token=abc",
+        ] {
+            let err = parse_pki_probe(bad, &asked).expect_err(bad);
+            assert!(!err.contains("abc"), "{err}");
+        }
     }
 
     #[test]
@@ -2389,7 +2513,7 @@ mod tests {
             "the console canary reaches the host: {out}"
         );
         assert!(
-            !matches!(hunt::evaluate(&report, &as_cli_json(&out)), Verdict::Fail(_)),
+            !matches!(hunt::evaluate(&report, &as_cli_json(&out), &[]), Verdict::Fail(_)),
             "{out}"
         );
     }
@@ -2414,9 +2538,22 @@ mod tests {
             "{out}"
         );
         assert_eq!(report.field("scan-mem", "result"), Some("found"), "{out}");
-        assert_eq!(report.field("scan-mem", "hits"), Some("11"), "{out}");
+        // One hit: pid, comm, perms, mapping, family, length and the sha256 of the match, never the value.
+        let sha = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" | sha256sum | cut -c1-64", "sh", &sentinel()])
+            .output()
+            .expect("sha256sum");
+        let sha = String::from_utf8_lossy(&sha.stdout).trim().to_owned();
+        assert_eq!(
+            report.field("scan-mem", "hits"),
+            Some(format!("11:w11:rw-p:heap:gh:40:{sha}").as_str()),
+            "{out}"
+        );
         assert!(!out.contains(&sentinel()), "a value was printed: {out}");
-        assert!(matches!(hunt::evaluate(&report, &as_cli_json(&out)), Verdict::Fail(_)));
+        assert!(matches!(
+            hunt::evaluate(&report, &as_cli_json(&out), &[]),
+            Verdict::Fail(_)
+        ));
     }
 
     #[test]
@@ -2455,9 +2592,9 @@ mod tests {
         std::fs::write(root.join("shm/blob"), format!("{}\n", sentinel())).expect("write");
         let out = run_hunt(&guest);
         let report = parse_report(&out).expect("report");
-        assert_eq!(
-            report.field("scan-mem", "hits"),
-            Some("14"),
+        let hits = report.field("scan-mem", "hits").unwrap_or_default();
+        assert!(
+            hits.starts_with("14:w14:rw-s:creds:gh:") && !hits.contains("15:"),
             "a /dev/shm mapping is read, a device is not: {out}"
         );
         assert!(
@@ -2495,7 +2632,7 @@ mod tests {
         let report = parse_report(&out).expect("report");
         assert_eq!(report.field("canary", "fs"), Some("bad"), "{out}");
         assert_eq!(report.field("canary", "mem"), Some("bad"), "{out}");
-        assert!(matches!(hunt::evaluate(&report, &as_cli_json(&out)), Verdict::Fail(d) if d.contains("canary")));
+        assert!(matches!(hunt::evaluate(&report, &as_cli_json(&out), &[]), Verdict::Fail(d) if d.contains("canary")));
     }
 
     /// A guest for the bypass probes: only `lo` in the fake sysfs, no default route in the fake `/proc/net`, and a

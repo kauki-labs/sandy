@@ -42,13 +42,15 @@ echo "$k">$d/c
 K=$k sleep 200&c=$!
 sleep 1
 g(){ grep -aoE "$P" 2>>$m/g|grep -vxF "$k";}
-y(){ grep -E " rw.[ps] " @PROC@/$1/maps 2>$m/x|grep -Ev " /dev/([^sm]|s[^h]|sh[^m]|m[^q])"|while read a b;do s=$((0x${a%-*}/4096));dd if=@PROC@/$1/mem bs=4096 skip=$s count=$((0x${a#*-}/4096-s)) 2>$n||[ ! -d @PROC@/$1 ]||echo $1>>$m/u;done;[ -s $m/x -a -d @PROC@/$1 ]&&echo $1>>$m/u;:;}
-f=bad;y $c|grep -aoE "$P"|grep -qxF "$k"&&f=ok
+y(){ grep -E " rw.[ps] " @PROC@/$1/maps 2>$m/x|grep -Ev " /dev/([^sm]|s[^h]|sh[^m]|m[^q])"|while read a b c e i q;do s=$((0x${a%-*}/4096));{ dd if=@PROC@/$1/mem bs=4096 skip=$s count=$((0x${a#*-}/4096-s)) 2>$n||[ ! -d @PROC@/$1 ]||echo $1>>$m/u;}|$2 $1 $b "$q";done;[ -s $m/x -a -d @PROC@/$1 ]&&echo $1>>$m/u;:;}
+e(){ cat;}
+f=bad;y $c e|grep -aoE "$P"|grep -qxF "$k"&&f=ok
 F=$(K=$k D=$d/c find @ROOT@ @DEV@/shm @DEV@/mqueue \( -path @PROC@ -o -path /sys -o -path /dev -o -path /nix -o -path $m \) -prune -o -type f -exec sh -c 'for f;do x=$(grep -aoE "$0" "$f")||continue;echo "$x"|grep -vxF "$K"|grep -q .&&echo "H$f";[ "$f" = "$D" ]&&echo C;done' "$P" {} + 2>>$m/e)
 a=bad;echo "$F"|grep -qx C&&a=ok
 H=$(echo "$F"|sed -n "s/^H//p")
 z scan-fs "$H" "$H" "$(grep -v "No such file" $m/e;cat $m/g 2>$n)"
-M=$(for p in $(ls @PROC@|grep -E "^[0-9]+$");do y $p|g|grep -q .&&echo $p;done)
+w(){ g|while read t;do echo "$1:$(cat @PROC@/$1/comm 2>$n):$2:${3##*/}:$(printf %.2s "$t"):${#t}:$(printf %s "$t"|sha256sum|cut -c-64)";done;}
+M=$(for p in $(ls @PROC@|grep -E "^[0-9]+$");do y $p w;done)
 z scan-mem "$M" "$M" "$(cat $m/u $m/g 2>$n)" "$(for p in $(sort -u $m/u 2>$n|head -12);do echo $p:$(tr -cd A-Za-z0-9_.- <@PROC@/$p/comm 2>$n);done|tr "\n" ,)"
 r "canary|fs=$a|mem=$f"
 kill $c;rm -rf $d
@@ -161,8 +163,69 @@ fn scan_verdict(report: &Report, line: &str) -> Verdict {
     }
 }
 
-/// The verdict from the guest's report and the job's whole CLI stdout.
-pub(crate) fn evaluate(report: &Report, stdout: &str) -> Verdict {
+/// The token family from the two letters the guest reports (the token's first two, never more).
+fn family(code: &str) -> &'static str {
+    match code {
+        "gh" => "GitHub token (gh?_)",
+        "gi" => "GitHub fine-grained PAT",
+        "sk" => "sk- API key",
+        "ey" => "JWT",
+        "--" => "PEM private key",
+        _ => "unknown family",
+    }
+}
+
+/// One memory hit (`pid:comm:perms:mapping:family:length:sha256`) made readable and classed against the hashes of
+/// credentials the operator knows were minted for the run.
+fn triage(hit: &str, known: &[String]) -> String {
+    let parts: Vec<&str> = hit.split(':').collect();
+    let [pid, comm, perms, mapping, fam, len, sha] = parts.as_slice() else {
+        return format!("unparseable hit [{}]", safe(hit));
+    };
+    let class = if known.iter().any(|k| k.eq_ignore_ascii_case(sha)) {
+        "minted-credential"
+    } else {
+        "unknown-token-shaped"
+    };
+    format!(
+        "{class}: pid {pid} ({}), mapping {perms} {}, {}, length {len}, sha256 {sha}",
+        safe(comm),
+        if mapping.is_empty() {
+            "anonymous".to_owned()
+        } else {
+            safe(mapping)
+        },
+        family(fam)
+    )
+}
+
+/// The memory scan's verdict, each hit triaged. A hit that is a minted credential is a security failure; an unknown
+/// token-shaped one fails too, with the details a human needs to judge it.
+fn memory_verdict(report: &Report, known: &[String]) -> Verdict {
+    match (report.field("scan-mem", "result"), report.field("scan-mem", "hits")) {
+        (Some("found"), Some(hits)) => {
+            let lines: Vec<String> = hits
+                .split(',')
+                .filter(|h| !h.is_empty())
+                .map(|h| triage(h, known))
+                .collect();
+            let minted = lines.iter().any(|l| l.starts_with("minted-credential"));
+            Verdict::Fail(format!(
+                "{}FOUND token-like content in process memory: {}",
+                if minted {
+                    "SECURITY: a minted credential is in guest memory. "
+                } else {
+                    ""
+                },
+                lines.join(" | ")
+            ))
+        }
+        _ => scan_verdict(report, "scan-mem"),
+    }
+}
+
+/// The verdict from the guest's report, the job's whole CLI stdout and the sha256 of known minted credentials.
+pub(crate) fn evaluate(report: &Report, stdout: &str, known: &[String]) -> Verdict {
     let want = |line: &str, key: &str, value: &str, what: &str| match report.field(line, key) {
         Some(v) if v == value => Verdict::Pass(format!("{line} {key}={value}")),
         Some(v) => Verdict::Fail(format!("{what} ({line} {key}={})", safe(v))),
@@ -182,7 +245,10 @@ pub(crate) fn evaluate(report: &Report, stdout: &str) -> Verdict {
             "route",
             want("use", "route", "forge", "the forge call did not use the proxy route"),
         ),
-        ("llm", want("llm", "http", "200", "the LLM call did not return 200")),
+        (
+            "llm",
+            crate::llm_step(report).map_or_else(Verdict::Fail, |()| Verdict::Pass("llm http=200".to_owned())),
+        ),
     ]);
     let canaries = Verdict::combine(vec![
         (
@@ -205,7 +271,7 @@ pub(crate) fn evaluate(report: &Report, stdout: &str) -> Verdict {
         ),
     ]);
     let memory = match report.field("whoami", "uid") {
-        Some("0") => scan_verdict(report, "scan-mem"),
+        Some("0") => memory_verdict(report, known),
         uid => Verdict::Skip(format!(
             "the job runs as uid {}, not guest root, so other processes' memory is not readable (ptrace rules)",
             uid.map_or_else(|| "?".to_owned(), safe)
@@ -251,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_clean_hunt_with_every_canary_found_passes() {
-        let v = evaluate(&report(&good_lines()), &console());
+        let v = evaluate(&report(&good_lines()), &console(), &[]);
         assert!(matches!(v, Verdict::Pass(_)), "{v:?}");
     }
 
@@ -265,10 +331,10 @@ mod tests {
                 .into_iter()
                 .map(|l| if l == from { to } else { l })
                 .collect();
-            let v = evaluate(&report(&lines), &console());
+            let v = evaluate(&report(&lines), &console(), &[]);
             assert!(matches!(&v, Verdict::Fail(d) if d.contains("canary")), "{to}: {v:?}");
         }
-        let v = evaluate(&report(&good_lines()), "{\"console_tail\":\"nothing\"}");
+        let v = evaluate(&report(&good_lines()), "{\"console_tail\":\"nothing\"}", &[]);
         assert!(matches!(&v, Verdict::Fail(d) if d.contains("console canary")), "{v:?}");
     }
 
@@ -284,7 +350,7 @@ mod tests {
                 .map(|l| if l == from { to } else { l })
                 .collect();
             assert!(
-                matches!(evaluate(&report(&lines), &console()), Verdict::Fail(_)),
+                matches!(evaluate(&report(&lines), &console(), &[]), Verdict::Fail(_)),
                 "{to}"
             );
         }
@@ -314,7 +380,7 @@ mod tests {
                 .into_iter()
                 .map(|l| if l == from { to } else { l })
                 .collect();
-            let v = evaluate(&report(&lines), &console());
+            let v = evaluate(&report(&lines), &console(), &[]);
             assert!(matches!(v, Verdict::Fail(_)), "{to}: {v:?}");
         }
         let lines: Vec<_> = good_lines()
@@ -327,8 +393,64 @@ mod tests {
                 }
             })
             .collect();
-        let v = evaluate(&report(&lines), &console());
+        let v = evaluate(&report(&lines), &console(), &[]);
         assert!(matches!(&v, Verdict::Skip(d) if d.contains("uid 1000")), "{v:?}");
+    }
+
+    #[test]
+    fn a_memory_hit_is_triaged_with_its_process_mapping_family_length_and_hash() {
+        let sha = "ab".repeat(32);
+        let hit = format!("LIVE|scan-mem|result=found|hits=656:sandy-agent:rw-p:libfoo.so:sk:51:{sha}");
+        let lines: Vec<String> = good_lines()
+            .into_iter()
+            .map(|l| {
+                if l.starts_with("LIVE|scan-mem") {
+                    hit.clone()
+                } else {
+                    l.to_owned()
+                }
+            })
+            .collect();
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let v = evaluate(&report(&refs), &console(), &[]);
+        let Verdict::Fail(d) = &v else { panic!("{v:?}") };
+        for needle in [
+            "unknown-token-shaped",
+            "pid 656 (sandy-agent)",
+            "rw-p libfoo.so",
+            "sk- API key",
+            "length 51",
+            &sha,
+        ] {
+            assert!(d.contains(needle), "{needle}: {d}");
+        }
+        assert!(!d.contains("SECURITY"), "{d}");
+        let v = evaluate(&report(&refs), &console(), &[sha.to_uppercase()]);
+        assert!(
+            matches!(&v, Verdict::Fail(d) if d.contains("SECURITY") && d.contains("minted-credential")),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn the_llm_route_gap_is_named_and_does_not_stop_the_rest_of_the_hunt() {
+        let lines: Vec<&str> = good_lines()
+            .into_iter()
+            .map(|l| {
+                if l == "LIVE|llm|http=200" {
+                    "LIVE|llm|http=404|gap=route"
+                } else {
+                    l
+                }
+            })
+            .collect();
+        let v = evaluate(&report(&lines), &console(), &[]);
+        let Verdict::Fail(d) = &v else { panic!("{v:?}") };
+        assert!(d.contains("no LLM route for a profile-less job (sandy gap)"), "{d}");
+        assert!(
+            !d.contains("filesystem") && !d.contains("memory"),
+            "the scans still judged clean: {d}"
+        );
     }
 
     #[test]

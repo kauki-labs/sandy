@@ -30,6 +30,8 @@ pub(crate) struct SharedIdentity {
     owned: Option<tempfile::TempDir>,
     /// The leaf's `notAfter`, unix seconds.
     pub(crate) not_after: i64,
+    /// When the identity command returned the certificate (unix seconds); `None` for a supplied directory.
+    pub(crate) issued_at: Option<i64>,
     /// The certificate chain and key, for the in-process probes.
     pub(crate) tls: TlsIdentity,
 }
@@ -92,6 +94,7 @@ impl SharedIdentity {
             path: dir.to_owned(),
             owned: None,
             not_after,
+            issued_at: None,
             tls,
         })
     }
@@ -99,6 +102,7 @@ impl SharedIdentity {
     /// Run the identity command once and materialise its output in a fresh private directory under `parent`.
     pub(crate) fn from_command(line: &str, parent: &Path, timeout: Duration) -> Result<Self, String> {
         let out = run_identity_command(line, timeout)?;
+        let issued_at = now_unix();
         let issued: Issued = serde_json::from_slice(&out)
             .map_err(|_| "the identity command output is not the expected JSON (cert, key)".to_owned())?;
         let (tls, not_after) = load_pem(issued.cert.as_bytes(), issued.key.as_bytes())?;
@@ -114,6 +118,7 @@ impl SharedIdentity {
             path: dir.path().to_owned(),
             owned: Some(dir),
             not_after,
+            issued_at: Some(issued_at),
             tls,
         })
     }
