@@ -45,7 +45,8 @@
 //! Exit codes: `0` every selected scenario passed, `1` one failed, `2` configuration or usage error.
 //!
 //! Nothing here prints a token, key or certificate (INV-2, INV-8): the guest reports `found`/`clean` and names, never
-//! values, the guest's report is whitelisted field by field, and anything token-shaped is redacted before printing.
+//! values, the guest's report is whitelisted field by field, and guest values are redacted by prefix before printing,
+//! and the CLI's stderr (which can carry identity-command output) is never echoed.
 
 use std::{
     collections::BTreeMap,
@@ -348,7 +349,7 @@ const SCAN_DIRS: &str = "/etc /root /home /run /tmp /var /opt /srv";
 /// The head of the guest script. `r` prints one report line; `z` reports a scan (`found` when `$2` is not empty, with
 /// the names in `$3` capped at three, stripped to safe characters and cleared of token-shaped text).
 const HEAD: &str = r####"P='@P@';N='@N@'
-r(){ printf 'LIVE|%s\n' "$1";}
+r(){ printf '%s|%s\n' LIVE "$1";}
 h(){ grep .|grep -Ev "$P"|head -n3|tr -cd 'A-Za-z0-9_./:\n-'|tr '\n' ,|sed 's/,$//';}
 z(){ if [ -n "$2" ];then r "$1|result=found|hits=$(printf '%s\n' "$3"|h)";else r "$1|result=clean|hits=";fi;}
 "####;
@@ -360,7 +361,7 @@ c=missing;command -v curl>/dev/null&&c=ok
 r "tools|git=$g|curl=$c"
 d=$(mktemp -d)
 u=$(git ls-remote --get-url https://github.com/@REPO@ 2>/dev/null)
-o=direct;case $u in http://127.0.0.1:3129/forge/git/*)o=forge;;esac
+o=direct;[ "$u" = http://127.0.0.1:3129/forge/git/@REPO@ ]&&o=forge
 GIT_TERMINAL_PROMPT=0 git clone -q --no-checkout --depth 1 https://github.com/@REPO@ $d/x >/dev/null 2>&1
 k=$?
 git -C $d/x cat-file -e 'HEAD^{tree}' >/dev/null 2>&1||k=9
@@ -380,17 +381,23 @@ r "llm|http=${x:-000}"
 
 /// The no-credential scan: environment (token values, and secret-looking names other than the placeholder), every
 /// process's environment and arguments, and the files under the scan directories. Reports names only.
-const SCAN: &str = r####"e=$(env|grep -E "$P|$N"|grep -v '=sandy-proxy-placeholder$')
+const SCAN: &str = r####"k=$(printf 'gh%s_%s' p 0123456789012345678901234567890123456789)
+w=ok;echo $k|grep -Eq "$P"||w=bad
+echo $k>$d/c;[ "$(grep -rIlsE -D skip "$P" $d)" = $d/c ]||w=bad;rm -f $d/c
+r "scan-tool|result=$w"
+e=$(env|grep -E "$P|$N"|grep -v '=sandy-proxy-placeholder$')
 z scan-env "$e" "$(printf '%s\n' "$e"|grep =|cut -d= -f1)"
 if [ -r @PROC@/1/environ ];then p=$(cd @PROC@;for f in [0-9]*/environ [0-9]*/cmdline;do tr '\0' '\n'<$f 2>/dev/null|grep -Eq "$P"&&echo $f;done);z scan-proc "$p" "$p";else r 'scan-proc|result=error|hits=';fi
 f=$(grep -rIlsE -D skip "$P" @DIRS@ 2>/dev/null)
 z scan-fs "$f" "$f"
 "####;
 
-/// The refusal probe: a CONNECT to a host outside the preset, whose answer curl reports as `http_connect`.
+/// The refusal probe: a CONNECT to a host outside the preset, whose answer curl reports as `http_connect`, and a
+/// control CONNECT to a host inside it, so a proxy that refuses everything cannot pass.
 const REFUSAL: &str = r####"x=$(curl -sS -o /dev/null -w '%{http_code} %{http_connect}' --max-time 30 https://example.com/ 2>/dev/null)
 set -- $x
-r "refusal|http=${1:-000}|connect=${2:-000}"
+a=$(curl -sSI -o /dev/null -w '%{http_connect}' --max-time 30 https://api.github.com/ 2>/dev/null)
+r "refusal|http=${1:-000}|connect=${2:-000}|allowed=${a:-000}"
 "####;
 
 /// What a guest script is built from.
@@ -475,7 +482,16 @@ impl fmt::Display for ReportError {
 }
 
 /// Report line names the guest script emits.
-const LINE_NAMES: &[&str] = &["tools", "clone", "llm", "refusal", "scan-env", "scan-proc", "scan-fs"];
+const LINE_NAMES: &[&str] = &[
+    "tools",
+    "clone",
+    "llm",
+    "refusal",
+    "scan-tool",
+    "scan-env",
+    "scan-proc",
+    "scan-fs",
+];
 /// Longest accepted field value.
 const MAX_VALUE: usize = 1000;
 
@@ -585,6 +601,14 @@ fn evaluate_clone_llm(report: &Report) -> Result<String, String> {
         "the clone did not use the proxy's forge route",
     );
     check("llm", "http", "200", "the LLM call did not return 200");
+    match report.field("scan-tool", "result") {
+        Some("ok") => {}
+        Some(other) => problems.push(format!(
+            "scan-tool canary failed (result={}): the guest's grep cannot be trusted, so a clean scan proves nothing",
+            safe(other)
+        )),
+        None => problems.push("scan-tool is missing from the report".to_owned()),
+    }
     for line in ["scan-env", "scan-proc", "scan-fs"] {
         match report.field(line, "result") {
             Some("clean") => {}
@@ -608,32 +632,25 @@ fn evaluate_clone_llm(report: &Report) -> Result<String, String> {
 }
 
 fn evaluate_refusal(report: &Report) -> Result<String, String> {
+    if report.field("refusal", "allowed") != Some("200") {
+        return Err(format!(
+            "the control CONNECT to a host inside the preset did not return 200 (allowed={}): a proxy that refuses \
+             everything would also refuse example.com",
+            report.field("refusal", "allowed").map_or_else(String::new, safe)
+        ));
+    }
     match report.field("refusal", "connect") {
-        Some("403") => Ok("example.com was refused at the proxy with 403".to_owned()),
+        Some("403") => Ok(
+            "example.com was refused at the proxy with 403 while api.github.com connected (the per-attempt egress \
+             receipt is not exposed over the broker yet, so this is the guest-observed refusal)"
+                .to_owned(),
+        ),
         Some(code) => Err(format!(
             "example.com was not refused with 403 at the proxy (connect={}, http={})",
             safe(code),
             report.field("refusal", "http").map_or_else(String::new, safe),
         )),
         None => Err("no refusal line in the report".to_owned()),
-    }
-}
-
-/// The first few lines of the CLI's stderr, cut and stripped of control characters; a line that looks like a token is
-/// dropped.
-fn stderr_excerpt(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let lines: Vec<String> = text
-        .lines()
-        .filter(|l| !looks_like_token(l))
-        .take(5)
-        .map(|l| l.chars().filter(|c| !c.is_control()).take(200).collect::<String>())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.is_empty() {
-        String::new()
-    } else {
-        format!(": {}", lines.join(" / "))
     }
 }
 
@@ -662,20 +679,24 @@ fn submit(config: &Config, scenarios: &[Scenario]) -> Result<JobOutcome, String>
         .map_err(|e| format!("could not run the sandy binary: {}", e.kind()))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     match out.status.code() {
-        // 0 succeeded, 1 failed or cancelled: the job's own report is judged either way.
-        Some(0 | 1) => parse_status_json(&stdout).map_err(|e| format!("{e}{}", stderr_excerpt(&out.stderr))),
+        // 0 succeeded, 1 failed or cancelled: the status is checked before any PASS. The CLI's stderr can carry
+        // identity-command output, so it is never echoed.
+        Some(0 | 1) => parse_status_json(&stdout),
         Some(code) => Err(format!(
-            "sandy exited {code} ({}){}",
-            band(code),
-            stderr_excerpt(&out.stderr)
+            "sandy exited {code} ({}); its stderr is not echoed",
+            band(code)
         )),
         None => Err("the sandy binary was killed by a signal".to_owned()),
     }
 }
 
 /// Only a job that ended `JOB_STATUS_SUCCEEDED` can pass: a failed or cancelled job is not "both succeed".
-fn check_job_status(_status: &str) -> Result<(), String> {
-    todo!()
+fn check_job_status(status: &str) -> Result<(), String> {
+    if status == "JOB_STATUS_SUCCEEDED" {
+        Ok(())
+    } else {
+        Err(format!("the job did not succeed (state {})", printable_status(status)))
+    }
 }
 
 /// A job state name made printable: the wire names are upper-case words and underscores.
@@ -699,6 +720,9 @@ fn run(config: &Config, scenarios: &[Scenario]) -> ExitCode {
         Err(reason) => return fail_all(&reason),
     };
     println!("job finished: {}", printable_status(&outcome.status));
+    if let Err(reason) = check_job_status(&outcome.status) {
+        return fail_all(&reason);
+    }
     let report = match parse_report(&outcome.console_tail) {
         Ok(r) => r,
         Err(e) => return fail_all(&format!("no usable report from the job ({e})")),
@@ -1157,13 +1181,13 @@ mod tests {
     #[test]
     fn the_refusal_needs_a_403_from_the_proxy() {
         let ok = |l: &str| evaluate(Scenario::Refusal, &with("refusal", l));
-        assert!(ok("LIVE|refusal|http=000|connect=403").is_ok());
-        assert!(ok("LIVE|refusal|http=403|connect=403").is_ok());
+        assert!(ok("LIVE|refusal|http=000|connect=403|allowed=200").is_ok());
+        assert!(ok("LIVE|refusal|http=403|connect=403|allowed=200").is_ok());
         for bad in [
-            "LIVE|refusal|http=200|connect=200",
-            "LIVE|refusal|http=200|connect=000",
-            "LIVE|refusal|http=000|connect=000",
-            "LIVE|refusal|http=000|connect=502",
+            "LIVE|refusal|http=200|connect=200|allowed=200",
+            "LIVE|refusal|http=200|connect=000|allowed=200",
+            "LIVE|refusal|http=000|connect=000|allowed=200",
+            "LIVE|refusal|http=000|connect=502|allowed=200",
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
