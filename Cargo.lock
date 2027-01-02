@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "sandy-agent"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "sandy-cli"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "sandyd"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "fs2",
