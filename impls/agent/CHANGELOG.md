@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- *(agent)* export ANTHROPIC_AUTH_TOKEN placeholder instead of ANTHROPIC_API_KEY ([#1016](https://github.com/kauki-labs/sandy/pull/1016))
+- _(agent)_ export ANTHROPIC_AUTH_TOKEN placeholder instead of ANTHROPIC_API_KEY ([#1016](https://github.com/kauki-labs/sandy/pull/1016))
 
 ## [0.2.7](https://github.com/kauki-labs/sandy/compare/sandy-agent-v0.2.6...sandy-agent-v0.2.7) - 2027-01-02
 

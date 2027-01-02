@@ -11,11 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- *(executor)* broker LLM routes for profile-less flake jobs ([#1015](https://github.com/kauki-labs/sandy/pull/1015))
+- _(executor)_ broker LLM routes for profile-less flake jobs ([#1015](https://github.com/kauki-labs/sandy/pull/1015))
 
 ### Other
 
-- *(cli)* end-to-end acceptance suite for the proxy credential chain ([#1013](https://github.com/kauki-labs/sandy/pull/1013))
+- _(cli)_ end-to-end acceptance suite for the proxy credential chain ([#1013](https://github.com/kauki-labs/sandy/pull/1013))
 
 ## [0.2.8](https://github.com/kauki-labs/sandy/compare/sandy-cli-v0.2.7...sandy-cli-v0.2.8) - 2027-01-02
 

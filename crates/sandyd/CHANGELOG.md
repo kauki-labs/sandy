@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- *(executor)* broker LLM routes for profile-less flake jobs ([#1015](https://github.com/kauki-labs/sandy/pull/1015))
+- _(executor)_ broker LLM routes for profile-less flake jobs ([#1015](https://github.com/kauki-labs/sandy/pull/1015))
 
 ## [0.2.7](https://github.com/kauki-labs/sandy/compare/sandyd-v0.2.6...sandyd-v0.2.7) - 2027-01-02
 
