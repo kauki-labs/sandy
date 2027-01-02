@@ -268,11 +268,11 @@ fn validate_broker_target(profile_name: &str, target: &str) -> Result<(), Profil
     }
     if !target
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
     {
         return Err(ProfileError::Parse(format!(
-            "profile {profile_name:?}: brokerTargets entry {target:?} contains invalid characters (expected \
-             [A-Za-z0-9.-])"
+            "profile {profile_name:?}: brokerTargets entry {target:?} contains invalid characters (expected lowercase \
+             [a-z0-9.-])"
         )));
     }
     Ok(())
@@ -1159,9 +1159,13 @@ mod agent_profile_catalog_tests {
             Err(ProfileError::Parse(msg)) if msg.contains("must not be empty")
         ));
 
-        // Whitespace / invalid chars
+        // Whitespace / invalid chars / uppercase
         assert!(matches!(
             AgentProfileCatalog::from_json(&make_catalog(&["api anthropic com"])),
+            Err(ProfileError::Parse(msg)) if msg.contains("invalid characters")
+        ));
+        assert!(matches!(
+            AgentProfileCatalog::from_json(&make_catalog(&["API.ANTHROPIC.COM"])),
             Err(ProfileError::Parse(msg)) if msg.contains("invalid characters")
         ));
 
