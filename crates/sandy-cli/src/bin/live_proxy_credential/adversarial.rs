@@ -1145,4 +1145,12 @@ mod tests {
             "{v:?}"
         );
     }
+
+    #[test]
+    fn an_identity_must_outlive_both_hooks_and_the_cli_call_not_just_the_polls() {
+        let wait = Duration::from_secs(10);
+        // 141 s passed the old check (2 x 10 + 120) but cannot cover two 120 s hooks.
+        assert!(!outlives(now_unix() + 141, wait));
+        assert!(outlives(now_unix() + 3000, wait));
+    }
 }

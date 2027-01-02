@@ -1160,8 +1160,9 @@ fn run_pki_probe(
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).args(cases.iter().map(|c| c.dir()));
     let out = sup
-        .output_to_terminal(&mut command)
-        .map_err(|e| format!("could not be started ({})", e.kind()))?;
+        .output_to_terminal(&mut command, PKI_PROBE_TIMEOUT)
+        .map_err(|e| format!("could not be started ({})", e.kind()))?
+        .ok_or_else(|| format!("did not finish within {} s", PKI_PROBE_TIMEOUT.as_secs()))?;
     if !out.status.success() {
         return Err(out
             .status
@@ -1193,6 +1194,15 @@ fn parse_pki_probe(stdout: &str, cases: &[adversarial::Case]) -> Result<Vec<(adv
         answers.push((case, status));
     }
     Ok(answers)
+}
+
+/// How long the PKI probe command may run (it may include a browser login).
+const PKI_PROBE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Whether the shared identity outlives one more guest job's wait; checked before each submit, because with
+/// `SANDY_LIVE_PARALLEL` below the number of guest scenarios the jobs run in waves (stub).
+fn guest_identity_left(_config: &Config, _now: i64, _not_after: i64) -> Result<(), String> {
+    Ok(())
 }
 
 /// How long a hook may run.
@@ -2651,6 +2661,45 @@ mod tests {
         failing_ls(&guest, &proc_dir);
         let out = run_hunt(&guest);
         assert!(out.contains("LIVE|scan-mem|result=incomplete"), "{out}");
+    }
+
+    #[test]
+    fn an_unreadable_ipv6_route_table_fails_the_route_check() {
+        let guest = bypass_guest("", &["lo"]);
+        let route = guest.proc_dir.path().join("net/ipv6_route");
+        std::fs::remove_file(&route).expect("rm");
+        std::fs::create_dir(&route).expect("a directory where the table should be");
+        let out = guest.run(&[Scenario::Bypass], &[]);
+        let v = bypass::evaluate(&parse_report(&out).expect("report"));
+        assert!(matches!(&v, Verdict::Fail(d) if d.contains("rt_six=x")), "{v:?} {out}");
+    }
+
+    #[test]
+    fn a_key_after_a_separator_is_hashed_without_the_separator() {
+        let key = format!("sk-ant-{}", "k".repeat(30));
+        let sha = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" | sha256sum | cut -c1-64", "sh", &key])
+            .output()
+            .expect("sha256sum");
+        let sha = String::from_utf8_lossy(&sha.stdout).trim().to_owned();
+        let guest = hunt_guest();
+        fake_mem(guest.proc_dir.path(), "17", Some(format!("KEY={key}").as_bytes()));
+        let out = run_hunt(&guest);
+        let report = parse_report(&out).expect("report");
+        assert_eq!(
+            report.field("scan-mem", "hits"),
+            Some(format!("17:w17:rw-p:heap:sk:{}:{sha}", key.len()).as_str()),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_guest_job_is_not_submitted_when_the_identity_cannot_outlive_its_wait() {
+        let c = config();
+        let need = i64::from(c.timeout_secs) + WAIT_SLACK_SECS.cast_signed();
+        assert!(guest_identity_left(&c, 1_000, 1_000 + need + 120).is_ok());
+        let err = guest_identity_left(&c, 1_000, 1_000 + need).expect_err("too close");
+        assert!(err.contains("too close to expiry"), "{err}");
     }
 
     #[test]

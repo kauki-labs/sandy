@@ -372,4 +372,16 @@ mod tests {
         };
         assert!(!err.contains("PRIVATE KEY") && !err.contains("BEGIN"), "{err}");
     }
+
+    #[test]
+    fn the_identity_directory_is_registered_for_the_second_interrupt_as_soon_as_it_exists() {
+        let ca = Ca::root("test root").expect("ca");
+        let leaf = ca.operator(OPERATOR).expect("leaf");
+        let work = tempfile::tempdir().expect("tempdir");
+        let script = identity_script(work.path(), &leaf);
+        let parent = tempfile::tempdir().expect("parent");
+        let sup = Supervisor::default();
+        let shared = SharedIdentity::from_command(&script, parent.path(), Duration::from_secs(10), &sup).expect("id");
+        assert_eq!(sup.identity_dir().as_deref(), Some(shared.path()));
+    }
 }

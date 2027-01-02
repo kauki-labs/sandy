@@ -232,6 +232,12 @@ impl Supervisor {
         !self.pids.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
     }
 
+    /// The registered identity directory.
+    #[cfg(test)]
+    pub(crate) fn identity_dir(&self) -> Option<PathBuf> {
+        self.identity_dir.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub(crate) fn interrupted(&self) -> bool {
         self.interrupted.load(Ordering::SeqCst)
     }
@@ -244,6 +250,11 @@ impl Supervisor {
     /// First interrupt: SIGTERM every live scenario child once; cleanup children (the restore hook) are spared. Later
     /// ones: remove the identity directory and exit.
     pub(crate) fn on_signal(&self, code: i32) {
+        self.on_signal_to(code, &mut io::stderr());
+    }
+
+    /// [`Self::on_signal`] with its messages to `out` (stub: not yet used).
+    pub(crate) fn on_signal_to(&self, code: i32, _out: &mut dyn io::Write) {
         if self.interrupted.swap(true, Ordering::SeqCst) {
             if let Some(dir) = self.identity_dir.lock().unwrap_or_else(PoisonError::into_inner).take() {
                 let _ = std::fs::remove_dir_all(dir);
@@ -294,7 +305,7 @@ impl Supervisor {
     }
 
     /// Run `command` to completion and collect its stdout; its stderr goes to the terminal (a login prompt).
-    pub(crate) fn output_to_terminal(&self, command: &mut Command) -> io::Result<Output> {
+    pub(crate) fn output_to_terminal(&self, command: &mut Command, _timeout: Duration) -> io::Result<Option<Output>> {
         let child = self.spawn(
             command
                 .stdin(Stdio::null())
@@ -307,7 +318,7 @@ impl Supervisor {
         let out = child.wait_with_output();
         reap_group(pid);
         self.release(pid);
-        out
+        out.map(Some)
     }
 
     /// Run `command` to completion and collect its output.
@@ -565,5 +576,52 @@ mod tests {
             .expect("spawn");
         assert_eq!(status, None);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_interrupt_still_signals_the_children_when_the_message_cannot_be_written() {
+        struct Broken;
+        impl io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
+        let sup = Arc::new(Supervisor::default());
+        let worker = {
+            let sup = Arc::clone(&sup);
+            std::thread::spawn(move || sup.output(Command::new("sh").args(["-c", "sleep 30"])))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sup.has_children() {
+            assert!(Instant::now() < deadline, "the child never registered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sup.on_signal_to(130, &mut Broken);
+        let out = worker.join().expect("join").expect("output");
+        assert!(!out.status.success(), "the child was terminated");
+    }
+
+    #[test]
+    fn a_probe_whose_child_keeps_stdout_open_returns_once_the_probe_exits() {
+        let sup = Supervisor::default();
+        let started = Instant::now();
+        let out = sup
+            .output_to_terminal(
+                Command::new("sh").args(["-c", "echo runner=403; sleep 30 & exit 0"]),
+                Duration::from_secs(20),
+            )
+            .expect("spawn")
+            .expect("finished");
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "runner=403");
+        let started = Instant::now();
+        let hung = sup
+            .output_to_terminal(Command::new("sh").args(["-c", "sleep 30"]), Duration::from_millis(300))
+            .expect("spawn");
+        assert!(hung.is_none(), "a hanging probe is a timeout");
+        assert!(started.elapsed() < Duration::from_secs(8));
     }
 }
