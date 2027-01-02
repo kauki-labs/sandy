@@ -193,6 +193,11 @@ pub(crate) enum AfterInterrupt {
 }
 
 impl Supervisor {
+    /// True while any tracked child runs.
+    pub(crate) fn has_children(&self) -> bool {
+        !self.pids.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
     pub(crate) fn interrupted(&self) -> bool {
         self.interrupted.load(Ordering::SeqCst)
     }
@@ -467,6 +472,27 @@ mod tests {
         assert!(
             status.is_some_and(|s| s.success()),
             "the restore hook was terminated: {status:?}"
+        );
+    }
+
+    #[test]
+    fn a_hook_that_leaves_a_child_behind_has_its_whole_group_ended_before_returning() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mark = dir.path().join("late");
+        let sup = Supervisor::default();
+        let script = format!("(sleep 1; touch '{}') & exit 0", mark.display());
+        let status = sup
+            .status_within(
+                Command::new("sh").args(["-c", &script]),
+                Duration::from_secs(10),
+                AfterInterrupt::Run,
+            )
+            .expect("spawn");
+        assert!(status.is_some_and(|s| s.success()));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !mark.exists(),
+            "a child of the hook outlived it and acted after it returned"
         );
     }
 

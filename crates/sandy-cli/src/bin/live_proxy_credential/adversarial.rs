@@ -742,13 +742,55 @@ mod tests {
         let shared = facts(&shared_leaf);
         let broker = fake::start(&ca, &[ME]);
         let url = BrokerUrl::parse(&broker.url()).expect("url");
-        for case in [Case::Expired, Case::SiblingIssuer] {
-            let f = generate(case, ME).expect("generated").expect("built");
-            assert_eq!(case.check_shape(&f.facts, &shared, now_unix()), Ok(()), "{case:?}");
-            let got = probe(&url, broker.pin, &f.tls);
-            assert!(matches!(got, Probe::CertRejected(_)), "{case:?}: {got:?}");
-        }
+        let f = generate(Case::SiblingIssuer, ME).expect("generated").expect("built");
+        assert_eq!(Case::SiblingIssuer.check_shape(&f.facts, &shared, now_unix()), Ok(()));
+        let got = probe(&url, broker.pin, &f.tls);
+        assert!(matches!(got, Probe::CertRejected(_)), "{got:?}");
+        // An expired leaf from an untrusted CA would be refused for its issuer, proving nothing about expiry: none is
+        // generated, and the trusted-PKI fixture is the only way to show the expiry check.
+        assert!(generate(Case::Expired, ME).is_none());
         assert!(generate(Case::Runner, ME).is_none());
+    }
+
+    #[test]
+    fn a_fixture_refused_for_the_wrong_reason_has_the_wrong_shape() {
+        let p = pki();
+        let shared = facts(&p.shared);
+        let now = now_unix();
+        let sibling = Ca::root("sibling").expect("sibling");
+        // Expired, but from a CA the broker does not trust: the broker refuses it for the issuer.
+        let foreign_expired = sibling
+            .issue(&[ME], &[], |p| {
+                p.not_before = rcgen::date_time_ymd(2020, 1, 1);
+                p.not_after = rcgen::date_time_ymd(2021, 1, 1);
+            })
+            .expect("leaf");
+        assert!(
+            Case::Expired
+                .check_shape(&facts(&foreign_expired), &shared, now)
+                .is_err()
+        );
+        // A runner leaf without the client-auth EKU: refused for the EKU, not for the runner URI.
+        let ca = Ca::root("apps").expect("ca");
+        let no_eku = ca
+            .issue(&["spiffe://kauki.xyz/runner/r1"], &[], |p| {
+                short_lived(p);
+                p.extended_key_usages = Vec::new();
+            })
+            .expect("leaf");
+        let shared_same_ca = facts(&ca.issue(&[ME], &[], short_lived).expect("shared"));
+        assert!(Case::Runner.check_shape(&facts(&no_eku), &shared_same_ca, now).is_err());
+        // The no-eku case itself needs the missing EKU, from the trusted issuer.
+        let me_no_eku = ca
+            .issue(&[ME], &[], |p| {
+                short_lived(p);
+                p.extended_key_usages = Vec::new();
+            })
+            .expect("leaf");
+        assert_eq!(
+            Case::NoEku.check_shape(&facts(&me_no_eku), &shared_same_ca, now),
+            Ok(())
+        );
     }
 
     #[test]

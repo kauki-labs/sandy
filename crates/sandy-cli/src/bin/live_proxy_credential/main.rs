@@ -1298,7 +1298,7 @@ fn main() -> ExitCode {
     }
     let shared = match &config.identity {
         Identity::Dir(dir) => SharedIdentity::from_dir(Path::new(dir)),
-        Identity::Cmd(cmd) => SharedIdentity::from_command(cmd, &std::env::temp_dir(), identity::COMMAND_TIMEOUT),
+        Identity::Cmd(cmd) => SharedIdentity::from_command(cmd, &std::env::temp_dir(), identity::COMMAND_TIMEOUT, &sup),
     };
     let shared = match shared {
         Ok(s) => s,
@@ -2613,6 +2613,40 @@ mod tests {
             assert!(out.contains("LIVE|scan-fs|result=found"), "{name:?}: {out}");
             assert!(!out.contains(&sentinel()), "{out}");
         }
+    }
+
+    /// A stub `ls` on the guest's PATH that fails (exit 2, no output) for any argument ending in `suffix`.
+    fn failing_ls(guest: &Guest, suffix: &str) {
+        let real = Command::new("sh")
+            .args(["-c", "command -v ls"])
+            .output()
+            .expect("find ls");
+        let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+        let p = guest.stub.path().join("ls");
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\ncase \"$*\" in *{suffix}) exit 2;; esac\nexec {real} \"$@\"\n"),
+        )
+        .expect("write");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[test]
+    fn the_bypass_interface_check_fails_when_the_listing_fails_even_with_lo_present() {
+        let guest = bypass_guest("", &["lo", "eth0"]);
+        failing_ls(&guest, "class/net");
+        let out = guest.run(&[Scenario::Bypass], &[]);
+        let v = bypass::evaluate(&parse_report(&out).expect("report"));
+        assert!(matches!(&v, Verdict::Fail(d) if d.contains("ifaces=")), "{v:?} {out}");
+    }
+
+    #[test]
+    fn a_failed_process_enumeration_makes_the_memory_scan_incomplete() {
+        let guest = hunt_guest();
+        let proc_dir = guest.proc_dir.path().display().to_string();
+        failing_ls(&guest, &proc_dir);
+        let out = run_hunt(&guest);
+        assert!(out.contains("LIVE|scan-mem|result=incomplete"), "{out}");
     }
 
     #[test]

@@ -15,6 +15,8 @@ use std::{
 };
 
 use sandy_conn::TlsIdentity;
+
+use crate::runner::Supervisor;
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -100,8 +102,8 @@ impl SharedIdentity {
     }
 
     /// Run the identity command once and materialise its output in a fresh private directory under `parent`.
-    pub(crate) fn from_command(line: &str, parent: &Path, timeout: Duration) -> Result<Self, String> {
-        let out = run_identity_command(line, timeout)?;
+    pub(crate) fn from_command(line: &str, parent: &Path, timeout: Duration, sup: &Supervisor) -> Result<Self, String> {
+        let out = run_identity_command(line, timeout, sup)?;
         let issued_at = now_unix();
         let issued: Issued = serde_json::from_slice(&out)
             .map_err(|_| "the identity command output is not the expected JSON (cert, key)".to_owned())?;
@@ -164,7 +166,7 @@ fn read_capped(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 
 /// Run the command (split without a shell) with its stderr on the terminal for the login prompt, and return its
 /// stdout. The process group is killed on a timeout or once it exits.
-fn run_identity_command(line: &str, timeout: Duration) -> Result<Zeroizing<Vec<u8>>, String> {
+fn run_identity_command(line: &str, timeout: Duration, _sup: &Supervisor) -> Result<Zeroizing<Vec<u8>>, String> {
     use std::os::unix::process::CommandExt as _;
     let argv = shlex::split(line)
         .filter(|a| !a.is_empty())
@@ -248,7 +250,9 @@ mod tests {
         let work = tempfile::tempdir().expect("tempdir");
         let script = identity_script(work.path(), &leaf);
         let parent = tempfile::tempdir().expect("parent");
-        let shared = SharedIdentity::from_command(&script, parent.path(), Duration::from_secs(10)).expect("identity");
+        let shared =
+            SharedIdentity::from_command(&script, parent.path(), Duration::from_secs(10), &Supervisor::default())
+                .expect("identity");
         assert!(shared.owned());
         let dir = shared.path().to_owned();
         assert_eq!(std::fs::metadata(&dir).expect("dir").mode() & 0o777, 0o700);
@@ -272,7 +276,9 @@ mod tests {
             ("/nonexistent/identity-cmd", "could not be started"),
             ("", "empty"),
         ] {
-            let err = SharedIdentity::from_command(line, parent.path(), Duration::from_secs(10)).expect_err(line);
+            let err =
+                SharedIdentity::from_command(line, parent.path(), Duration::from_secs(10), &Supervisor::default())
+                    .expect_err(line);
             assert!(err.contains(want), "{line}: {err}");
         }
         assert_eq!(
@@ -286,10 +292,50 @@ mod tests {
     fn an_identity_command_that_hangs_is_killed_at_the_timeout() {
         let parent = tempfile::tempdir().expect("parent");
         let started = std::time::Instant::now();
-        let err =
-            SharedIdentity::from_command("sleep 30", parent.path(), Duration::from_millis(300)).expect_err("hang");
+        let err = SharedIdentity::from_command(
+            "sleep 30",
+            parent.path(),
+            Duration::from_millis(300),
+            &Supervisor::default(),
+        )
+        .expect_err("hang");
         assert!(err.contains("did not finish"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_identity_command_that_closes_stdout_and_keeps_running_is_killed_at_the_timeout() {
+        let parent = tempfile::tempdir().expect("parent");
+        let started = std::time::Instant::now();
+        let err = SharedIdentity::from_command(
+            "sh -c 'exec 1>&-; sleep 30'",
+            parent.path(),
+            Duration::from_millis(500),
+            &Supervisor::default(),
+        )
+        .expect_err("hang");
+        assert!(err.contains("did not finish"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn an_interrupt_reaches_the_identity_command() {
+        let sup = std::sync::Arc::new(Supervisor::default());
+        let parent = tempfile::tempdir().expect("parent");
+        let dir = parent.path().to_owned();
+        let worker = {
+            let sup = std::sync::Arc::clone(&sup);
+            std::thread::spawn(move || SharedIdentity::from_command("sleep 30", &dir, Duration::from_secs(30), &sup))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !sup.has_children() {
+            assert!(std::time::Instant::now() < deadline, "the login never registered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = std::time::Instant::now();
+        sup.on_signal(130);
+        assert!(worker.join().expect("join").is_err());
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub(crate) enum Probe {
     HandshakeRefused,
     /// The handshake completed on our side, then the connection ended without an HTTP response or such an alert.
     ClosedAfterHandshake,
+    /// An answer came back that is not HTTP.
+    Malformed,
     /// No TCP connection (resolution or connect failed).
     Unreachable,
     /// No answer within the probe's deadline.
@@ -50,6 +52,7 @@ impl Probe {
             Self::CertRejected(alert) => format!("client certificate rejected (TLS alert {alert})"),
             Self::HandshakeRefused => "handshake refused".to_owned(),
             Self::ClosedAfterHandshake => "closed after the handshake".to_owned(),
+            Self::Malformed => "malformed response".to_owned(),
             Self::Unreachable => "unreachable".to_owned(),
             Self::TimedOut => "timed out".to_owned(),
         }
@@ -179,6 +182,8 @@ pub(crate) mod fake {
         pub(crate) admitted: Arc<Mutex<HashSet<String>>>,
         /// While false, the listener closes every connection at once (a broker restarting or down).
         pub(crate) up: Arc<std::sync::atomic::AtomicBool>,
+        /// While true, the broker answers every request with bytes that are not HTTP.
+        pub(crate) garbage: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl FakeBroker {
@@ -210,6 +215,8 @@ pub(crate) mod fake {
             admitted.iter().map(|s| (*s).to_owned()).collect::<HashSet<_>>(),
         ));
         let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let garbage = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bad = Arc::clone(&garbage);
         let (tx, rx) = std::sync::mpsc::channel();
         let (list, live) = (Arc::clone(&admitted), Arc::clone(&up));
         std::thread::spawn(move || {
@@ -244,6 +251,7 @@ pub(crate) mod fake {
                         drop(raw);
                         continue;
                     }
+                    let bad = bad.load(std::sync::atomic::Ordering::SeqCst);
                     tokio::spawn(async move {
                         let Ok((mut conn, _peer, leaf)) = raw.handshake_with_leaf().await else {
                             return;
@@ -263,7 +271,9 @@ pub(crate) mod fake {
                                     .map(|(_, c)| c.validity().not_after.timestamp())
                             })
                             .is_some_and(|t| t < crate::identity::now_unix());
-                        let reply: &[u8] = if expired {
+                        let reply: &[u8] = if bad {
+                            b"GARBAGE \x01\x02 not http at all\r\n\r\n"
+                        } else if expired {
                             b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         } else {
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
@@ -282,6 +292,7 @@ pub(crate) mod fake {
             pin,
             admitted,
             up,
+            garbage,
         }
     }
 }
@@ -353,6 +364,18 @@ mod tests {
             probe(&dead, broker.pin, &tls(&ca.operator(&alice).expect("leaf"))),
             Probe::Unreachable
         );
+    }
+
+    #[test]
+    fn a_malformed_reply_is_not_a_refusal() {
+        let ca = Ca::root("apps").expect("ca");
+        let alice = format!("{PREFIX}alice");
+        let broker = fake::start(&ca, &[&alice]);
+        broker.garbage.store(true, std::sync::atomic::Ordering::SeqCst);
+        let url = BrokerUrl::parse(&broker.url()).expect("url");
+        let got = probe(&url, broker.pin, &tls(&ca.operator(&alice).expect("leaf")));
+        assert_eq!(got, Probe::Malformed);
+        assert!(!got.is_refusal());
     }
 
     #[test]
