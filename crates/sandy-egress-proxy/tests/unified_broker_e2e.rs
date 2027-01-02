@@ -24,6 +24,7 @@ use sandy_broker_client::{BrokerError, DeliveryMode, InjectionSpec, Lease, Lease
 use sandy_egress_proxy::{
     LlmAuthHeader, LlmProxy, LlmRoute, LlmSourceRoute, RouteSource,
     credential::{Clock, CredentialRoute, CredentialScope, CredentialSource, CredentialsConfig, LeaseBroker},
+    forge::{self, ForgeConfig, ForgeProxy},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -174,15 +175,24 @@ async fn start_echo_upstream() -> Result<(String, Arc<Mutex<HashMap<String, Stri
     Ok((format!("http://127.0.0.1:{port}"), captured))
 }
 
-async fn serve_proxy(proxy: Arc<LlmProxy>, sock: &Path) -> Result<()> {
+async fn serve_proxy(llm: Arc<LlmProxy>, forge: Arc<ForgeProxy>, sock: &Path) -> Result<()> {
     let listener = UnixListener::bind(sock)?;
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let proxy = Arc::clone(&proxy);
+            let llm = Arc::clone(&llm);
+            let forge = Arc::clone(&forge);
             tokio::spawn(async move {
-                let service = service_fn(move |req| {
-                    let proxy = Arc::clone(&proxy);
-                    async move { Ok::<_, std::convert::Infallible>(proxy.handle_request(req).await) }
+                let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let llm = Arc::clone(&llm);
+                    let forge = Arc::clone(&forge);
+                    async move {
+                        let resp = if forge::claims(req.uri().path()) {
+                            forge.handle_request(req).await
+                        } else {
+                            llm.handle_request(req).await
+                        };
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
                 });
                 let _ = http1::Builder::new()
                     .serve_connection(TokioIo::new(stream), service)
@@ -193,10 +203,10 @@ async fn serve_proxy(proxy: Arc<LlmProxy>, sock: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn post_request(sock: &Path, path: &str, extra_headers: &[(&str, &str)]) -> Result<String> {
+async fn send_request(sock: &Path, method: &str, path: &str, extra_headers: &[(&str, &str)]) -> Result<String> {
     let mut client = UnixStream::connect(sock).await?;
     let mut req_bytes =
-        format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n");
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n");
     for (k, v) in extra_headers {
         req_bytes.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -206,6 +216,10 @@ async fn post_request(sock: &Path, path: &str, extra_headers: &[(&str, &str)]) -
     let mut resp = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut resp)).await??;
     Ok(String::from_utf8_lossy(&resp).into_owned())
+}
+
+async fn post_request(sock: &Path, path: &str, extra_headers: &[(&str, &str)]) -> Result<String> {
+    send_request(sock, "POST", path, extra_headers).await
 }
 
 #[tokio::test]
@@ -222,12 +236,16 @@ async fn unified_broker_e2e_should_serve_all_llm_routes_inject_tokens_and_releas
     upstreams.insert("api.openai.com".to_string(), openai_url);
     upstreams.insert("generativelanguage.googleapis.com".to_string(), gemini_url);
     upstreams.insert("openrouter.ai".to_string(), openrouter_url);
-    upstreams.insert("github-main".to_string(), forge_url);
+    upstreams.insert("github-main".to_string(), forge_url.clone());
 
     let clock = Arc::new(FakeClock::new());
     let broker = Arc::new(MultiRouteMockBroker::new(Arc::clone(&clock), upstreams));
 
     // 2. Build CredentialsConfig containing forge + all LLM routes
+    let forge_scope = CredentialScope {
+        repositories: Some(vec!["widget".into()]),
+        permissions: Some(HashMap::from([("metadata".into(), "read".into())])),
+    };
     let config = CredentialsConfig {
         broker_url: "https://broker.example:8443".into(),
         ca_path: "/etc/sandy/broker-ca.pem".into(),
@@ -241,7 +259,7 @@ async fn unified_broker_e2e_should_serve_all_llm_routes_inject_tokens_and_releas
                 prefix: "/forge".into(),
                 source: "forge".into(),
                 target: "github-main".into(),
-                scope: CredentialScope::default(),
+                scope: forge_scope.clone(),
             },
             CredentialRoute {
                 prefix: "/anthropic".into(),
@@ -299,18 +317,22 @@ async fn unified_broker_e2e_should_serve_all_llm_routes_inject_tokens_and_releas
             auth_header: LlmAuthHeader::AuthorizationBearer,
             source: RouteSource::Broker,
         }),
-        LlmRoute::Source(LlmSourceRoute {
-            prefix: "/forge".into(),
-            upstream: "http://127.0.0.1:9".into(),
-            auth_header: LlmAuthHeader::AuthorizationBearer,
-            source: RouteSource::Broker,
-        }),
     ];
 
     let proxy = Arc::new(LlmProxy::with_credentials(&routes, Some(source.credentials()), true)?);
+    let forge = Arc::new(ForgeProxy::new(
+        &ForgeConfig {
+            targets: vec!["acme/widget".into()],
+            git_upstream: None,
+            api_upstream: Some(forge_url),
+        },
+        &forge_scope,
+        source.credentials(),
+        true,
+    )?);
     let dir = tempfile::tempdir()?;
     let sock = dir.path().join("unified_proxy.sock");
-    serve_proxy(proxy, &sock).await?;
+    serve_proxy(proxy, forge, &sock).await?;
 
     // 4. Test Anthropic route: strips guest headers, injects Authorization: Bearer and anthropic-beta
     let resp = post_request(
@@ -377,10 +399,11 @@ async fn unified_broker_e2e_should_serve_all_llm_routes_inject_tokens_and_releas
         Some("Bearer openrouter-broker-secret")
     );
 
-    // 8. Test Forge route
-    let resp = post_request(
+    // 8. Test scoped ForgeProxy route (in-scope allowed, out-of-scope refused)
+    let resp = send_request(
         &sock,
-        "/forge/repos/acme/widget",
+        "GET",
+        "/forge/api/repos/acme/widget",
         &[("Authorization", "Bearer spoofed-forge-token")],
     )
     .await?;
@@ -389,6 +412,11 @@ async fn unified_broker_e2e_should_serve_all_llm_routes_inject_tokens_and_releas
     assert_eq!(
         headers.get("authorization").map(String::as_str),
         Some("Bearer forge-broker-secret")
+    );
+    let denied = send_request(&sock, "GET", "/forge/api/repos/other/repo", &[]).await?;
+    assert!(
+        denied.starts_with("HTTP/1.1 403"),
+        "out-of-scope forge refused: {denied}"
     );
 
     // 9. Shutdown & Lease Release: release_all releases all 5 leases on broker

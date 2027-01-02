@@ -529,10 +529,9 @@ pub fn stage_profile_ro_auth_dir(
 /// Resolve LLM routes and merge broker LLM credentials into `Option<ProxyCredentials>`.
 pub fn resolve_llm_routes_and_credentials(
     selected_profile: Option<&sandy_guest_template::agent_profiles::AgentProfile>,
-    allow_active: bool,
+    allow: Option<&sandy_api::egress::AllowList>,
     staged_secret_names: &[String],
     existing_credentials: Option<ProxyCredentials>,
-    timeout_secs: u32,
     job_id: &str,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<(Vec<sandy_egress_proxy::LlmRoute>, Option<ProxyCredentials>), DispatchError> {
@@ -553,11 +552,11 @@ pub fn resolve_llm_routes_and_credentials(
         }
     }
 
-    if !allow_active {
+    let Some(allow_list) = allow else {
         sandy_egress_proxy::validate_llm_routes_from_env(staged_secret_names)
             .map_err(|e| DispatchError::LlmRoutes(format!("host LLM proxy routes: {e}")))?;
         return Ok((Vec::new(), existing_credentials));
-    }
+    };
 
     let memory_target =
         get("SANDY_MEMORY_BROKER_TARGET").unwrap_or_else(|| "memory-sandbox.apps.int.kauki.xyz".to_string());
@@ -583,17 +582,50 @@ pub fn resolve_llm_routes_and_credentials(
                 )
             })?;
 
+        // Fail-closed INV-2 enforcement: every broker LLM target must be permitted by the effective egress allow-list
+        // even when a broker lease omits RouteSpec (token-only lease).
+        let egress_policy = sandy_egress_proxy::Policy::from_allow_list(allow_list)
+            .map_err(|e| DispatchError::LlmRoutes(format!("invalid egress allow-list: {e}")))?;
+        for target in &non_memory_broker_targets {
+            let host = sandy_egress_proxy::classify_host(target)
+                .ok_or_else(|| DispatchError::LlmRoutes(format!("invalid broker target host: {target:?}")))?;
+            if egress_policy
+                .check(&sandy_egress_proxy::Target { host, port: 443 })
+                .is_err()
+            {
+                return Err(DispatchError::LlmRoutes(format!(
+                    "broker target {target}:443 is not permitted by the active egress allow-list"
+                )));
+            }
+        }
+
         let mut llm_routes = Vec::new();
         let mut credential_routes = Vec::new();
         let mut seen_prefixes = std::collections::HashSet::new();
 
-        let has_direct_anthropic = non_memory_broker_targets.iter().any(|t| t == "api.anthropic.com");
+        // Process known direct provider targets first so custom gateways only fill unclaimed prefixes regardless of
+        // alphabetical host ordering.
+        let is_direct_provider = |t: &str| {
+            matches!(
+                t,
+                "api.anthropic.com" | "api.openai.com" | "generativelanguage.googleapis.com" | "openrouter.ai"
+            )
+        };
+        let mut direct_targets: Vec<&str> = non_memory_broker_targets
+            .iter()
+            .map(String::as_str)
+            .filter(|t| is_direct_provider(t))
+            .collect();
+        direct_targets.sort_unstable();
+        let mut gateway_targets: Vec<&str> = non_memory_broker_targets
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !is_direct_provider(t))
+            .collect();
+        gateway_targets.sort_unstable();
 
-        let mut sorted_targets = non_memory_broker_targets;
-        sorted_targets.sort();
-
-        for target in &sorted_targets {
-            match target.as_str() {
+        for target in direct_targets.into_iter().chain(gateway_targets) {
+            match target {
                 "api.anthropic.com" => {
                     if seen_prefixes.insert("/anthropic") {
                         llm_routes.push(LlmRoute::Source(LlmSourceRoute {
@@ -656,6 +688,7 @@ pub fn resolve_llm_routes_and_credentials(
                 }
                 custom_gateway => {
                     let gw_routes = [
+                        ("/anthropic", LlmAuthHeader::AuthorizationBearer, "kv"),
                         ("/openai", LlmAuthHeader::AuthorizationBearer, "kv"),
                         ("/gemini", LlmAuthHeader::XGoogApiKey, "kv"),
                         ("/openrouter/api", LlmAuthHeader::AuthorizationBearer, "kv"),
@@ -674,19 +707,6 @@ pub fn resolve_llm_routes_and_credentials(
                                 target: custom_gateway.to_string(),
                             });
                         }
-                    }
-                    if !has_direct_anthropic && seen_prefixes.insert("/anthropic") {
-                        llm_routes.push(LlmRoute::Source(LlmSourceRoute {
-                            prefix: "/anthropic".to_string(),
-                            upstream: format!("https://{custom_gateway}"),
-                            auth_header: LlmAuthHeader::AuthorizationBearer,
-                            source: RouteSource::Broker,
-                        }));
-                        credential_routes.push(BrokerCredentialRoute {
-                            prefix: "/anthropic".to_string(),
-                            source: "kv".to_string(),
-                            target: custom_gateway.to_string(),
-                        });
                     }
                 }
             }
@@ -708,7 +728,9 @@ pub fn resolve_llm_routes_and_credentials(
                 profile: selected_profile.map(|p| p.name.clone()),
                 forge: None,
                 llm_routes: credential_routes,
-                max_run_secs: Some(timeout_secs.into()),
+                // Matches `proxy_credentials_from`: a dispatched job can be attached and suspend its initial timeout;
+                // the proxy's parent-death exit and backend teardown bound lease lifetime instead.
+                max_run_secs: None,
             });
         }
 
@@ -2151,10 +2173,9 @@ pub fn handle_dispatch(
             };
             let (llm_routes, proxy_credentials) = resolve_llm_routes_and_credentials(
                 selected_profile.as_ref(),
-                allow.is_some(),
+                allow.as_ref(),
                 &staged_secret_names,
                 initial_proxy_credentials,
-                timeout_secs,
                 &dispatch.job_id,
                 |k| std::env::var(k).ok(),
             )?;
@@ -4703,6 +4724,18 @@ mod tests {
         .expect("valid profile json")
     }
 
+    fn allow_hosts(hosts: &[&str]) -> sandy_api::egress::AllowList {
+        sandy_api::egress::AllowList {
+            rules: hosts
+                .iter()
+                .map(|host| sandy_api::egress::EgressRule {
+                    host: (*host).to_string(),
+                    port: 443,
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn resolve_llm_routes_and_credentials_should_map_claude_profile_to_broker_anthropic_route() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -4713,9 +4746,10 @@ mod tests {
             "none",
             "",
         );
+        let allow = allow_hosts(&["api.anthropic.com"]);
 
         let (routes, creds) =
-            resolve_llm_routes_and_credentials(Some(&profile), true, &[], None, 300, "job-claude-1", |k| {
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-claude-1", |k| {
                 env.get(k).cloned()
             })?;
 
@@ -4738,7 +4772,7 @@ mod tests {
         assert_eq!(creds.llm_routes[0].target, "api.anthropic.com");
         assert_eq!(creds.run_id, "job-claude-1");
         assert_eq!(creds.profile.as_deref(), Some("claude"));
-        assert_eq!(creds.max_run_secs, Some(300));
+        assert_eq!(creds.max_run_secs, None);
 
         Ok(())
     }
@@ -4753,9 +4787,10 @@ mod tests {
             "ro-input-dir",
             "agy-auth",
         );
+        let allow = allow_hosts(&["llm.apps.int.kauki.xyz"]);
 
         let (routes, creds) =
-            resolve_llm_routes_and_credentials(Some(&profile), true, &[], None, 600, "job-agy-1", |k| {
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-agy-1", |k| {
                 env.get(k).cloned()
             })?;
 
@@ -4780,6 +4815,7 @@ mod tests {
 
         let creds = creds.expect("proxy credentials present");
         assert!(creds.forge.is_none());
+        assert_eq!(creds.max_run_secs, None);
         assert_eq!(creds.llm_routes.len(), 4);
         for cr in &creds.llm_routes {
             assert_eq!(cr.source, "kv");
@@ -4790,10 +4826,94 @@ mod tests {
     }
 
     #[test]
+    fn resolve_llm_routes_and_credentials_should_give_direct_providers_precedence_over_gateway() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        // Gateway hostname sorts alphabetically before both `api.openai.com` and `generativelanguage.googleapis.com`.
+        let profile = sample_test_profile(
+            "mixed",
+            &[
+                "ai-gateway.example.com",
+                "api.openai.com",
+                "generativelanguage.googleapis.com",
+            ],
+            "none",
+            "",
+        );
+        let allow = allow_hosts(&[
+            "ai-gateway.example.com",
+            "api.openai.com",
+            "generativelanguage.googleapis.com",
+        ]);
+
+        let (routes, creds) =
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-prec-1", |k| {
+                env.get(k).cloned()
+            })?;
+
+        let by_prefix: std::collections::BTreeMap<&str, &str> = routes
+            .iter()
+            .map(|r| match r {
+                LlmRoute::Source(s) => (s.prefix.as_str(), s.upstream.as_str()),
+                LlmRoute::SecretFile(_) => panic!("expected broker route"),
+            })
+            .collect();
+        assert_eq!(by_prefix.get("/openai"), Some(&"https://api.openai.com"));
+        assert_eq!(
+            by_prefix.get("/gemini"),
+            Some(&"https://generativelanguage.googleapis.com")
+        );
+        assert_eq!(by_prefix.get("/anthropic"), Some(&"https://ai-gateway.example.com"));
+        assert_eq!(
+            by_prefix.get("/openrouter/api"),
+            Some(&"https://ai-gateway.example.com")
+        );
+        let creds = creds.expect("proxy credentials present");
+        let target_by_prefix: std::collections::BTreeMap<&str, &str> = creds
+            .llm_routes
+            .iter()
+            .map(|r| (r.prefix.as_str(), r.target.as_str()))
+            .collect();
+        assert_eq!(target_by_prefix.get("/openai"), Some(&"api.openai.com"));
+        assert_eq!(
+            target_by_prefix.get("/gemini"),
+            Some(&"generativelanguage.googleapis.com")
+        );
+        assert_eq!(target_by_prefix.get("/anthropic"), Some(&"ai-gateway.example.com"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_llm_routes_and_credentials_should_refuse_broker_target_denied_by_egress_allow_list() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let env = broker_env(dir.path())?;
+        let profile = sample_test_profile("claude", &["api.anthropic.com"], "none", "");
+
+        // Deny-all allow-list must refuse broker targets fail-closed (INV-2).
+        let deny_all = allow_hosts(&[]);
+        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&deny_all), &[], None, "job-deny-1", |k| {
+            env.get(k).cloned()
+        });
+        assert!(matches!(err, Err(DispatchError::LlmRoutes(msg)) if msg.contains("not permitted")));
+
+        // Allow-list permitting a different host must also refuse api.anthropic.com.
+        let other = allow_hosts(&["example.com"]);
+        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&other), &[], None, "job-deny-2", |k| {
+            env.get(k).cloned()
+        });
+        assert!(matches!(err, Err(DispatchError::LlmRoutes(msg)) if msg.contains("api.anthropic.com:443")));
+
+        Ok(())
+    }
+
+    #[test]
     fn resolve_llm_routes_and_credentials_should_combine_forge_and_broker_llm_routes() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let env = broker_env(dir.path())?;
         let profile = sample_test_profile("coder", &["api.anthropic.com"], "proxy", "github");
+        let allow = allow_hosts(&["api.anthropic.com", "api.github.com"]);
 
         let existing_forge = ProxyCredentials {
             broker_url: "https://broker.example:8443".to_string(),
@@ -4813,10 +4933,9 @@ mod tests {
 
         let (routes, creds) = resolve_llm_routes_and_credentials(
             Some(&profile),
-            true,
+            Some(&allow),
             &[],
             Some(existing_forge),
-            300,
             "job-combined-1",
             |k| env.get(k).cloned(),
         )?;
@@ -4834,6 +4953,7 @@ mod tests {
     #[test]
     fn resolve_llm_routes_and_credentials_should_fallback_to_legacy_when_broker_unconfigured() -> anyhow::Result<()> {
         let profile = sample_test_profile("claude", &["api.anthropic.com"], "none", "");
+        let allow = allow_hosts(&["api.anthropic.com"]);
         let dir = tempfile::tempdir()?;
         let oauth_file = dir.path().join("claude.oauth");
         std::fs::write(&oauth_file, "oauth-test-token")?;
@@ -4850,7 +4970,7 @@ mod tests {
         );
 
         // Broker URL missing, legacy secrets disabled -> fail closed
-        let err = resolve_llm_routes_and_credentials(Some(&profile), true, &[], None, 300, "job-fallback-1", |k| {
+        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-fallback-1", |k| {
             env.get(k).cloned()
         });
         assert!(err.is_err(), "fails closed when legacy host secrets forbidden");
@@ -4858,7 +4978,7 @@ mod tests {
         // Allow legacy host secrets and verify legacy route loads
         env.insert("SANDY_ALLOW_LEGACY_HOST_SECRETS".to_string(), "1".to_string());
         let (routes, creds) =
-            resolve_llm_routes_and_credentials(Some(&profile), true, &[], None, 300, "job-fallback-2", |k| {
+            resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-fallback-2", |k| {
                 env.get(k).cloned()
             })?;
 
@@ -4875,13 +4995,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let env = broker_env(dir.path())?;
         let profile = sample_test_profile("claude", &["api.anthropic.com"], "none", "");
+        let allow = allow_hosts(&["api.anthropic.com"]);
 
         let err = resolve_llm_routes_and_credentials(
             Some(&profile),
-            true,
+            Some(&allow),
             &["secrets/ANTHROPIC_API_KEY".to_string()],
             None,
-            300,
             "job-inv1",
             |k| env.get(k).cloned(),
         );
@@ -4896,8 +5016,9 @@ mod tests {
         let mut env = broker_env(dir.path())?;
         env.remove("SANDY_CRED_CA");
         let profile = sample_test_profile("claude", &["api.anthropic.com"], "none", "");
+        let allow = allow_hosts(&["api.anthropic.com"]);
 
-        let err = resolve_llm_routes_and_credentials(Some(&profile), true, &[], None, 300, "job-ca-missing", |k| {
+        let err = resolve_llm_routes_and_credentials(Some(&profile), Some(&allow), &[], None, "job-ca-missing", |k| {
             env.get(k).cloned()
         });
         assert!(matches!(
