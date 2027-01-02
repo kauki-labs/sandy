@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7](https://github.com/kauki-labs/sandy/compare/sandy-agent-v0.2.6...sandy-agent-v0.2.7) - 2027-01-02
+
+### Added
+
+- _(cli)_ every broker job route over the remote transport ([#1006](https://github.com/kauki-labs/sandy/pull/1006))
+- _(cli)_ remote transport over mTLS (--broker, --identity-cmd) ([#1002](https://github.com/kauki-labs/sandy/pull/1002))
+
 ## [0.2.6](https://github.com/kauki-labs/sandy/compare/sandy-agent-v0.2.5...sandy-agent-v0.2.6) - 2026-12-31
 
 ### Added
