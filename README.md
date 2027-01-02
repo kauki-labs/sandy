@@ -185,6 +185,14 @@ Known limits:
 - The broker sends no result envelope, so a failed job over `--wait` exits `1` (the local path can exit `3` for a
   retryable failure) and `-o json` shows `"result": null`.
 - `attach` is read-only: no stdin, no terminal mode, no cap, no `attached` JSON line and no transcript archive.
+- Plain `attach` writes the job's raw output bytes to your terminal, as the local `attach` does (stripping escape
+  codes would break colour). A job's own escape sequences therefore reach your terminal: attach only to jobs you
+  trust, or use `-o json`, which carries the bytes base64-encoded.
+- The attach stream has no idle timeout: the broker sends only `output` and `exit` lines, no keepalive, so a quiet job
+  is indistinguishable from a stalled connection. Ctrl-C drops the stream.
+- A second Ctrl-C (or SIGTERM) while the submit request of `submit --wait`, or the cancel request after a first
+  signal, is in flight exits at once (130 or 143) instead of waiting out the 60 s request timeout. The job may
+  already exist or still be running; for `submit --wait` its id is unknown until the reply.
 - A job the broker no longer knows (older than its restart) is `404`. A short-lived identity certificate that expires
   during a long wait ends the wait with exit 3 (a poll error is a fault, as locally).
 
