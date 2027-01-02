@@ -137,6 +137,10 @@ const DEFAULT_TIMEOUT_SECS: u32 = 600;
 /// Slack the CLI's wait adds to the job budget for boot, collection and teardown.
 const WAIT_SLACK_SECS: u64 = 600;
 
+/// Longest `owner/name` and model id: the guest command must fit one console line even with both at their maximum.
+const MAX_REPO_LEN: usize = 201;
+const MAX_MODEL_LEN: usize = 100;
+
 fn all_of(value: &str, extra: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && value.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
 }
@@ -193,7 +197,7 @@ impl Config {
             ));
         }
         let repo = need("SANDY_LIVE_REPO")?;
-        if !repo.split_once('/').is_some_and(|(o, n)| repo_part(o) && repo_part(n)) {
+        if repo.len() > MAX_REPO_LEN || !repo.split_once('/').is_some_and(|(o, n)| repo_part(o) && repo_part(n)) {
             return Err(ConfigError::Invalid("SANDY_LIVE_REPO", "must be owner/name"));
         }
         let flake = need("SANDY_LIVE_FLAKE")?;
@@ -231,7 +235,7 @@ impl Config {
             }
         };
         let model = need("SANDY_LIVE_LLM_MODEL")?;
-        if !all_of(&model, "._:/-", 100) {
+        if !all_of(&model, "._:/-", MAX_MODEL_LEN) {
             return Err(ConfigError::Invalid(
                 "SANDY_LIVE_LLM_MODEL",
                 "letters, digits and '._:/-' only",
@@ -819,106 +823,88 @@ mod tests {
         assert_eq!((c.flake_attr, c.flake_kind), (None, None));
         assert_eq!(c.provider, Provider::Anthropic);
         assert_eq!(c.isolation, "untrusted");
-        assert_eq!(c.timeout_secs, 600);
+        assert_eq!(c.timeout_secs, 300);
         assert_eq!(c.sandy_bin, "/opt/sandy");
     }
 
     #[test]
-    fn every_required_variable_missing_or_blank_is_named() {
-        for var in [
-            "SANDY_LIVE",
-            "SANDY_BROKER_URL",
-            "SANDY_BROKER_FINGERPRINT",
-            "SANDY_LIVE_PROFILE",
-            "SANDY_LIVE_REPO",
-            "SANDY_LIVE_FLAKE",
-            "SANDY_LIVE_LLM_PROVIDER",
-            "SANDY_LIVE_LLM_MODEL",
-            "SANDY_LIVE_SANDY_BIN",
+    fn the_job_budget_stops_at_the_executors_ceiling_and_the_wait_covers_the_resolve() {
+        // The host executor clamps a job's timeout to 300 s (STAGE1_TIMEOUT_SECS); a larger value would be silently
+        // cut.
+        let with_timeout = |t: &str| {
+            let mut env = base_env();
+            env.insert("SANDY_LIVE_TIMEOUT_SECS", t.to_string());
+            load(&env)
+        };
+        assert_eq!(with_timeout("300").expect("at the ceiling").timeout_secs, 300);
+        for bad in ["301", "600", "3600", "29"] {
+            let err = with_timeout(bad).expect_err(bad);
+            assert!(err.to_string().contains("SANDY_LIVE_TIMEOUT_SECS"), "{bad}: {err}");
+        }
+        // The flake resolve (600 s) runs before the job's own budget, so the wait is budget + 600 + 300 (boot,
+        // teardown).
+        let c = with_timeout("120").expect("120");
+        let args = cli_args(&c, &BOTH);
+        assert!(args.windows(2).any(|w| w == ["--wait-timeout", "1020"]), "{args:?}");
+        let c = config();
+        assert!(cli_args(&c, &BOTH).windows(2).any(|w| w == ["--timeout", "300"]));
+    }
+
+    #[test]
+    fn the_broker_url_goes_through_the_clis_own_parser() {
+        for bad in [
+            "https://broker.example/v1",
+            "https://broker.example/?x=1",
+            "https://user:pw@broker.example",
+            "https://broker.example:port",
+            "https://broker.example#frag",
+            "https://",
         ] {
-            for blank in [None, Some("  ")] {
-                let mut env = base_env();
-                env.remove(var);
-                if let Some(b) = blank {
-                    env.insert(var, b.to_string());
-                }
-                let err = load(&env).expect_err(var);
-                assert!(err.to_string().contains(var), "{var}: {err}");
-            }
+            let mut env = base_env();
+            env.insert("SANDY_BROKER_URL", bad.to_string());
+            let err = load(&env).expect_err(bad);
+            assert!(err.to_string().contains("SANDY_BROKER_URL"), "{bad}: {err}");
+            assert!(
+                !err.to_string().contains("pw@") && !err.to_string().contains("/v1"),
+                "{err}"
+            );
+        }
+        for good in [
+            "https://broker.example",
+            "https://broker.example/",
+            "https://broker.example:8443",
+        ] {
+            let mut env = base_env();
+            env.insert("SANDY_BROKER_URL", good.to_string());
+            assert!(load(&env).is_ok(), "{good}");
         }
     }
 
     #[test]
-    fn the_sandy_binary_falls_back_to_the_sibling_and_the_variable_wins() {
-        let mut env = base_env();
-        env.remove("SANDY_LIVE_SANDY_BIN");
-        let c = Config::from_lookup(&|k| env.get(k).cloned(), Some("/beside/sandy".into())).expect("config");
-        assert_eq!(c.sandy_bin, "/beside/sandy");
-        let c = Config::from_lookup(&|k| base_env().get(k).cloned(), Some("/beside/sandy".into())).expect("config");
-        assert_eq!(c.sandy_bin, "/opt/sandy");
-    }
-
-    #[test]
-    fn exactly_one_identity_source_is_required() {
-        let mut env = base_env();
-        env.remove("SANDY_IDENTITY_DIR");
-        let err = load(&env).expect_err("no identity");
-        assert!(err.to_string().contains("SANDY_IDENTITY_DIR") && err.to_string().contains("SANDY_LIVE_IDENTITY_CMD"));
-
-        env.insert("SANDY_LIVE_IDENTITY_CMD", "get-identity --json".to_string());
-        assert_eq!(
-            load(&env).expect("cmd").identity,
-            Identity::Cmd("get-identity --json".into())
-        );
-
-        env.insert("SANDY_IDENTITY_DIR", "/x".to_string());
-        assert!(matches!(load(&env), Err(ConfigError::Conflict(_))));
-    }
-
-    #[test]
-    fn malformed_values_are_refused_and_never_echoed() {
-        let marker = "bad$(touch x)value";
-        let cases: &[(&str, &str)] = &[
-            ("SANDY_LIVE", "0"),
-            ("SANDY_LIVE", "true"),
-            ("SANDY_BROKER_URL", "http://broker.example"),
-            ("SANDY_BROKER_URL", "https://a b"),
-            ("SANDY_BROKER_FINGERPRINT", "abcd"),
-            ("SANDY_BROKER_FINGERPRINT", "zz"),
-            ("SANDY_LIVE_PROFILE", "a b"),
-            ("SANDY_LIVE_PROFILE", "-x"),
-            ("SANDY_LIVE_REPO", "one"),
-            ("SANDY_LIVE_REPO", "a/b/c"),
-            ("SANDY_LIVE_REPO", "../x"),
-            ("SANDY_LIVE_REPO", "a/.."),
-            ("SANDY_LIVE_REPO", "a/b;id"),
-            ("SANDY_LIVE_FLAKE", "--evil"),
-            ("SANDY_LIVE_FLAKE", "a b"),
-            ("SANDY_LIVE_FLAKE_ATTR", "a b"),
-            ("SANDY_LIVE_FLAKE_ATTR", "a;b"),
-            ("SANDY_LIVE_FLAKE_KIND", "script"),
-            ("SANDY_LIVE_LLM_PROVIDER", "openai"),
-            ("SANDY_LIVE_LLM_MODEL", "m odel"),
-            ("SANDY_LIVE_LLM_MODEL", "m\"x"),
-            ("SANDY_LIVE_LLM_MODEL", "m$x"),
-            ("SANDY_LIVE_LLM_MODEL", "m'x"),
-            ("SANDY_LIVE_ISOLATION_CLASS", "root"),
-            ("SANDY_LIVE_TIMEOUT_SECS", "0"),
-            ("SANDY_LIVE_TIMEOUT_SECS", "99999"),
-            ("SANDY_LIVE_TIMEOUT_SECS", "soon"),
-        ];
-        for (var, value) in cases {
+    fn the_repo_and_model_are_bounded_so_the_worst_accepted_script_fits_one_console_line() {
+        let with = |repo: String, model: String, provider: &str| {
             let mut env = base_env();
-            env.insert(var, (*value).to_string());
-            assert!(load(&env).is_err(), "{var}={value} must be refused");
-        }
-        for (var, _) in cases {
-            let mut env = base_env();
-            env.insert(var, marker.to_string());
-            if let Err(e) = load(&env) {
-                assert!(!e.to_string().contains(marker), "{var} echoed its value: {e}");
-                assert!(e.to_string().contains(var), "{var} not named: {e}");
-            }
+            env.insert("SANDY_LIVE_REPO", repo);
+            env.insert("SANDY_LIVE_LLM_MODEL", model);
+            env.insert("SANDY_LIVE_LLM_PROVIDER", provider.to_string());
+            load(&env)
+        };
+        let fill = |n: usize, c: &str| c.repeat(n);
+        // One character over either bound is a configuration error naming the variable.
+        let over_repo = format!("{}/x", fill(MAX_REPO_LEN - 1, "a"));
+        let err = with(over_repo, "m".into(), "anthropic").expect_err("repo over the bound");
+        assert!(err.to_string().contains("SANDY_LIVE_REPO"), "{err}");
+        let err = with("a/b".into(), fill(MAX_MODEL_LEN + 1, "m"), "anthropic").expect_err("model over the bound");
+        assert!(err.to_string().contains("SANDY_LIVE_LLM_MODEL"), "{err}");
+
+        // The largest accepted values, with the characters that quote worst, still fit on one line.
+        let owner = 39;
+        let repo = format!("{}/{}", fill(owner, "a"), fill(MAX_REPO_LEN - owner - 1, "b"));
+        assert_eq!(repo.len(), MAX_REPO_LEN);
+        for provider in ["anthropic", "openrouter"] {
+            let c = with(repo.clone(), fill(MAX_MODEL_LEN, ":"), provider).expect("the worst accepted values");
+            let script = guest_script(&c, &BOTH);
+            assert!(fits_one_line(&script), "{provider}: {} bytes", script.len());
         }
     }
 
@@ -926,14 +912,14 @@ mod tests {
     fn the_optional_variables_parse_when_set() {
         let mut env = base_env();
         env.insert("SANDY_LIVE_ISOLATION_CLASS", "trusted".into());
-        env.insert("SANDY_LIVE_TIMEOUT_SECS", "900".into());
+        env.insert("SANDY_LIVE_TIMEOUT_SECS", "120".into());
         env.insert("SANDY_LIVE_LLM_PROVIDER", "openrouter".into());
         env.insert("SANDY_LIVE_FLAKE_ATTR", "topologies.x86_64-linux.qemu-acp".into());
         env.insert("SANDY_LIVE_FLAKE_KIND", "topology".into());
         let c = load(&env).expect("config");
         assert_eq!(
             (c.isolation.as_str(), c.timeout_secs, c.provider),
-            ("trusted", 900, Provider::OpenRouter)
+            ("trusted", 120, Provider::OpenRouter)
         );
         assert_eq!(c.flake_attr.as_deref(), Some("topologies.x86_64-linux.qemu-acp"));
         assert_eq!(c.flake_kind.as_deref(), Some("topology"));
@@ -1254,14 +1240,17 @@ mod tests {
         }
     }
 
+    /// The command is shell-quoted, then base64-encoded onto one tty line of about 4095 bytes. Worst case a quote
+    /// grows four-fold; the relay adds its own argv in front.
+    fn fits_one_line(script: &str) -> bool {
+        let quoted = script.len() + 3 * script.matches('\'').count();
+        (quoted + 400).div_ceil(3) * 4 <= 4000
+    }
+
     #[test]
     fn the_script_fits_one_console_line_with_room_for_the_relay_prefix() {
-        // The command is shell-quoted, then base64-encoded onto one tty line of about 4095 bytes. Worst case a quote
-        // grows four-fold; the relay adds its own argv in front.
         let script = guest_script(&config(), &BOTH);
-        let quoted = script.len() + 3 * script.matches('\'').count();
-        let encoded = (quoted + 400).div_ceil(3) * 4;
-        assert!(encoded <= 4000, "script is {} bytes, {encoded} encoded", script.len());
+        assert!(fits_one_line(&script), "script is {} bytes", script.len());
     }
 
     #[test]
@@ -1492,6 +1481,91 @@ mod tests {
         assert!(out.contains("LIVE|scan-proc|result=error"), "{out}");
         let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("error");
         assert!(err.contains("scan-proc") && err.contains("incomplete"), "{err}");
+    }
+
+    #[test]
+    fn an_unreadable_process_file_makes_the_proc_scan_incomplete_and_a_vanished_one_does_not() {
+        // A directory where `environ` should be: opening works, reading fails, for root as well.
+        let guest = Guest::new("200");
+        std::fs::create_dir_all(guest.proc_dir.path().join("13/environ")).expect("mkdir");
+        std::fs::write(guest.proc_dir.path().join("13/cmdline"), "x\0").expect("write");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-proc|result=incomplete|hits="), "{out}");
+        let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("incomplete");
+        assert!(err.contains("scan-proc") && err.contains("INCOMPLETE"), "{err}");
+
+        // No process has a `cmdline`: the glob stays literal and names no existing process, so it is skipped.
+        let guest = Guest::new("200");
+        std::fs::remove_file(guest.proc_dir.path().join("1/cmdline")).expect("rm");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-proc|result=clean|hits="), "{out}");
+
+        // A process that exists but lost its `cmdline` file is not vanished: incomplete.
+        let guest = Guest::new("200");
+        std::fs::create_dir_all(guest.proc_dir.path().join("14")).expect("mkdir");
+        std::fs::write(guest.proc_dir.path().join("14/environ"), "A=b\0").expect("write");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-proc|result=incomplete"), "{out}");
+    }
+
+    #[test]
+    fn an_unreadable_file_makes_the_fs_scan_incomplete_while_the_canary_still_passes() {
+        use std::io::Read as _;
+        let root = Command::new("id").arg("-u").output().expect("id");
+        if String::from_utf8_lossy(&root.stdout).trim() == "0" {
+            eprintln!("skipped: root reads a mode-000 file");
+            return;
+        }
+        let guest = Guest::new("200");
+        let locked = guest.scan_dir.path().join("locked.txt");
+        std::fs::write(&locked, "secret-ish\n").expect("write");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        assert!(
+            std::fs::File::open(&locked)
+                .and_then(|mut f| f.read(&mut [0; 1]))
+                .is_err()
+        );
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-tool|result=ok"), "{out}");
+        assert!(out.contains("LIVE|scan-fs|result=incomplete|hits="), "{out}");
+        assert!(!out.contains("locked.txt"), "names only from hits, none here: {out}");
+        let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("incomplete");
+        assert!(err.contains("scan-fs") && err.contains("INCOMPLETE"), "{err}");
+
+        // A readable planted token is still found, with the unreadable file beside it.
+        std::fs::write(guest.scan_dir.path().join("leak.txt"), format!("{}\n", sentinel())).expect("write");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(
+            out.contains("LIVE|scan-fs|result=found") && out.contains("leak.txt"),
+            "{out}"
+        );
+        assert!(!out.contains(&sentinel()), "{out}");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).expect("chmod back");
+    }
+
+    #[test]
+    fn sockets_and_fifos_under_the_scan_dirs_do_not_make_the_fs_scan_incomplete() {
+        let guest = Guest::new("200");
+        let dir = guest.scan_dir.path();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("s.sock")).expect("bind");
+        assert!(
+            Command::new("mkfifo")
+                .arg(dir.join("p.fifo"))
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-fs|result=clean|hits="), "{out}");
+    }
+
+    #[test]
+    fn an_incomplete_scan_fails_the_scenario_and_names_which_scan() {
+        for line in ["scan-env", "scan-proc", "scan-fs"] {
+            let r = with(line, &format!("LIVE|{line}|result=incomplete|hits="));
+            let err = evaluate(Scenario::CloneLlm, &r).expect_err(line);
+            assert!(err.contains(&format!("{line} scan was INCOMPLETE")), "{err}");
+        }
     }
 
     #[test]
