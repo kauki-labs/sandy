@@ -1323,7 +1323,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
 
     // `daemon wait`, and `daemon submit --wait` after its Submit: poll Status to a terminal state within this bound.
     // The interrupt handlers go in first, so a Ctrl-C during the Submit still cancels the job it creates.
-    let interrupts = if wait_bound_of(&op).is_some() {
+    let interrupts = if wait_bound_of(&op).is_some() && !over_broker {
         match Interrupts::install() {
             Ok(i) => Some(i),
             Err(e) => {

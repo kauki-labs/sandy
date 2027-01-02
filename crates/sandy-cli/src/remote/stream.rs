@@ -43,6 +43,9 @@ impl Lines {
         loop {
             if let Some(at) = self.buf[self.scanned..].iter().position(|b| *b == b'\n') {
                 let end = self.scanned + at;
+                if end > MAX_LINE {
+                    return Err(RemoteError::Stream("a line is longer than the limit"));
+                }
                 let mut line: Vec<u8> = self.buf.drain(..=end).collect();
                 line.pop();
                 self.scanned = 0;
@@ -81,6 +84,9 @@ pub enum Event {
 /// # Errors
 /// [`RemoteError::Stream`] for a line that is not JSON, or an `output` or `exit` line without a valid payload.
 pub fn parse_line(line: &[u8]) -> Result<Option<Event>, RemoteError> {
+    if line.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
     let value: Value = serde_json::from_slice(line).map_err(|_| RemoteError::Stream("a line is not JSON"))?;
     match value["type"].as_str() {
         Some("output") => {
@@ -132,6 +138,8 @@ mod tests {
             Some(Event::Exit("closed".to_owned()))
         );
         assert_eq!(parse_line(br#"{"type":"heartbeat"}"#)?, None);
+        assert_eq!(parse_line(b"")?, None);
+        assert_eq!(parse_line(b"\r")?, None);
         Ok(())
     }
 

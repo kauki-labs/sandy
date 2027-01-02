@@ -186,7 +186,7 @@ Known limits:
   retryable failure) and `-o json` shows `"result": null`.
 - `attach` is read-only: no stdin, no terminal mode, no cap, no `attached` JSON line and no transcript archive.
 - A job the broker no longer knows (older than its restart) is `404`. A short-lived identity certificate that expires
-  during a long wait gives `401`, exit 2.
+  during a long wait ends the wait with exit 3 (a poll error is a fault, as locally).
 
 ### Running `sandyd` across multiple hosts
 

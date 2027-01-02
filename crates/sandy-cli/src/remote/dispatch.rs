@@ -146,7 +146,13 @@ async fn submit(
 }
 
 async fn fetch_status(client: &RemoteClient, job_id: &str) -> Result<sandy_control_proto::StatusResponse, RemoteError> {
-    jobs::status_response(&client.job_status(job_id).await?)
+    let status = jobs::status_response(&client.job_status(job_id).await?)?;
+    // A reply about another job is a broker fault, not this job's state.
+    if status.job_id == job_id {
+        Ok(status)
+    } else {
+        Err(RemoteError::Shape)
+    }
 }
 
 async fn status(
@@ -159,13 +165,21 @@ async fn status(
     if !is_token(job_id) {
         return fail(&RemoteError::BadJobId);
     }
+    // An interrupt before the wait starts stops it with exit 1, as during the wait.
+    let stopped = |code: i32| {
+        if wait.is_some() && matches!(code, 130 | 143) {
+            ProcessExit::TaskFailure.code()
+        } else {
+            code
+        }
+    };
     let client = match guarded(open(config), signals).await {
         Ok(client) => client,
-        Err(code) => return code,
+        Err(code) => return stopped(code),
     };
     let first = match guarded(fetch_status(&client, job_id), signals).await {
         Ok(status) => status,
-        Err(code) => return code,
+        Err(code) => return stopped(code),
     };
     match wait {
         // `daemon wait` on a job already over reports it; an unknown job was refused above (band 2).
