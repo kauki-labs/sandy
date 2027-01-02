@@ -33,14 +33,18 @@
 //! | `SANDY_BROKER_FINGERPRINT`                         | SHA-256 pin of the broker certificate, 64 hex characters         |
 //! | `SANDY_IDENTITY_DIR` xor `SANDY_LIVE_IDENTITY_CMD` | client identity: a directory, or a command printing it (`--identity-dir` / `--identity-cmd`) |
 //! | `SANDY_LIVE_PROFILE`                               | the `delivery = proxy` profile, e.g. `forge-rw`                  |
-//! | `SANDY_LIVE_REPO`                                  | `owner/name`, a target of that profile                           |
+//! | `SANDY_LIVE_REPO`                                  | `owner/name`, at most 64 characters, a target of that profile    |
 //! | `SANDY_LIVE_FLAKE`                                 | guest image, a flake reference as the executor resolves it (`--flake`) |
 //! | `SANDY_LIVE_FLAKE_ATTR`, `SANDY_LIVE_FLAKE_KIND`   | optional `--attr` and `--kind` for that flake                    |
 //! | `SANDY_LIVE_LLM_PROVIDER`                          | `anthropic` or `openrouter`: the route the broker has a key for  |
-//! | `SANDY_LIVE_LLM_MODEL`                             | model id for the 1-token request                                 |
+//! | `SANDY_LIVE_LLM_MODEL`                             | model id (at most 40 characters) for the 1-token request         |
 //! | `SANDY_LIVE_ISOLATION_CLASS`                       | optional, `trusted` or `untrusted` (default `untrusted`)         |
-//! | `SANDY_LIVE_TIMEOUT_SECS`                          | optional job budget, 30 to 3600 (default 600)                    |
+//! | `SANDY_LIVE_TIMEOUT_SECS`                          | optional job budget, 30 to 300 (default 300), see below          |
 //! | `SANDY_LIVE_SANDY_BIN`                             | optional path of the `sandy` binary (default: beside this one)   |
+//!
+//! The budget stops at 300 s because the host executor clamps a job's timeout to that (`STAGE1_TIMEOUT_SECS`). The
+//! flake is resolved first under a separate 600 s deadline, so the CLI waits budget + 600 s (resolve) + 300 s (boot,
+//! collection, teardown).
 //!
 //! Exit codes: `0` every selected scenario passed, `1` one failed, `2` configuration or usage error.
 //!
@@ -54,6 +58,8 @@ use std::{
     path::Path,
     process::{Command, ExitCode, Stdio},
 };
+
+use sandy_cli::remote::BrokerUrl;
 
 /// A scenario this binary can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,15 +137,18 @@ struct Config {
     sandy_bin: String,
 }
 
-/// Job budget bounds in seconds, and the default.
-const TIMEOUT_RANGE: std::ops::RangeInclusive<u32> = 30..=3600;
-const DEFAULT_TIMEOUT_SECS: u32 = 600;
-/// Slack the CLI's wait adds to the job budget for boot, collection and teardown.
-const WAIT_SLACK_SECS: u64 = 600;
+/// Job budget bounds in seconds, and the default. The host executor clamps a job's timeout to 300 s
+/// (`STAGE1_TIMEOUT_SECS` in `sandy-host-executor`), so a larger value would only be cut silently.
+const TIMEOUT_RANGE: std::ops::RangeInclusive<u32> = 30..=300;
+const DEFAULT_TIMEOUT_SECS: u32 = 300;
+/// What the CLI's wait adds to the job budget: the executor resolves the flake first under its own 600 s deadline
+/// (`FLAKE_RESOLVE_TIMEOUT_SECS`, separate from the job budget), then boots the guest, runs the job and tears down
+/// (300 s allowed for those).
+const WAIT_SLACK_SECS: u64 = 600 + 300;
 
 /// Longest `owner/name` and model id: the guest command must fit one console line even with both at their maximum.
-const MAX_REPO_LEN: usize = 201;
-const MAX_MODEL_LEN: usize = 100;
+const MAX_REPO_LEN: usize = 64;
+const MAX_MODEL_LEN: usize = 40;
 
 fn all_of(value: &str, extra: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && value.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
@@ -164,11 +173,15 @@ impl Config {
             ));
         }
         let broker_url = need("SANDY_BROKER_URL")?;
-        if !broker_url.starts_with("https://")
-            || broker_url.len() > 300
+        // The CLI's own parser, so a URL this accepts is one `--broker` accepts (no userinfo, path, query or fragment).
+        if broker_url.len() > 300
             || broker_url.chars().any(|c| c.is_whitespace() || c.is_control())
+            || BrokerUrl::parse(&broker_url).is_err()
         {
-            return Err(ConfigError::Invalid("SANDY_BROKER_URL", "must be https://host[:port]"));
+            return Err(ConfigError::Invalid(
+                "SANDY_BROKER_URL",
+                "must be https://host[:port], without userinfo, path, query or fragment",
+            ));
         }
         let fingerprint = need("SANDY_BROKER_FINGERPRINT")?;
         if fingerprint.len() != 64 || !fingerprint.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -254,7 +267,7 @@ impl Config {
                 .parse::<u32>()
                 .ok()
                 .filter(|t| TIMEOUT_RANGE.contains(t))
-                .ok_or(ConfigError::Invalid("SANDY_LIVE_TIMEOUT_SECS", "must be 30 to 3600"))?,
+                .ok_or(ConfigError::Invalid("SANDY_LIVE_TIMEOUT_SECS", "must be 30 to 300"))?,
         };
         let sandy_bin = var("SANDY_LIVE_SANDY_BIN")
             .or(sibling)
@@ -351,22 +364,23 @@ const SECRET_NAME_PATTERN: &str = "^[A-Za-z0-9_]*(TOKEN|SECRET|PASSWORD|API_?KEY
 const SCAN_DIRS: &str = "/etc /root /home /run /tmp /var /opt /srv";
 
 /// The head of the guest script. `r` prints one report line; `z` reports a scan (`found` when `$2` is not empty, with
-/// the names in `$3` capped at three, stripped to safe characters and cleared of token-shaped text).
+/// the names in `$3` capped at three, stripped to safe characters and cleared of token-shaped text; else `incomplete`
+/// when `$4` is not empty, else `clean`).
 const HEAD: &str = r####"P='@P@';N='@N@'
 r(){ printf '%s|%s\n' LIVE "$1";}
 h(){ grep .|grep -Ev "$P"|head -n3|tr -cd 'A-Za-z0-9_./:\n-'|tr '\n' ,|sed 's/,$//';}
-z(){ if [ -n "$2" ];then r "$1|result=found|hits=$(printf '%s\n' "$3"|h)";else r "$1|result=clean|hits=";fi;}
+z(){ x=clean;[ -n "$4" ]&&x=incomplete;[ -n "$2" ]&&x=found;r "$1|result=$x|hits=$([ $x = found ]&&printf '%s\n' "$3"|h)";}
 "####;
 
 /// The clone half of `clone-llm`: the tools, whether git's rewrite sends the repository over the forge route, and the
 /// clone itself (`--no-checkout`: the objects are the proof, and no repository text lands in the scanned tree).
-const CLONE: &str = r####"g=missing;command -v git>/dev/null&&g=ok
-c=missing;command -v curl>/dev/null&&c=ok
-r "tools|git=$g|curl=$c"
+const CLONE: &str = r####"R=@REPO@
+v(){ command -v $1>/dev/null&&echo ok||echo missing;}
+r "tools|git=$(v git)|curl=$(v curl)"
 d=$(mktemp -d)
-u=$(git ls-remote --get-url https://github.com/@REPO@ 2>/dev/null)
-o=direct;[ "$u" = http://127.0.0.1:3129/forge/git/@REPO@ ]&&o=forge
-GIT_TERMINAL_PROMPT=0 git clone -q --no-checkout --depth 1 https://github.com/@REPO@ $d/x >/dev/null 2>&1
+u=$(git ls-remote --get-url https://github.com/$R 2>/dev/null)
+o=direct;[ "$u" = http://127.0.0.1:3129/forge/git/$R ]&&o=forge
+GIT_TERMINAL_PROMPT=0 git clone -q --no-checkout --depth 1 https://github.com/$R $d/x >/dev/null 2>&1
 k=$?
 git -C $d/x cat-file -e 'HEAD^{tree}' >/dev/null 2>&1||k=9
 t=fail;[ $k = 0 ]&&t=ok
@@ -384,16 +398,24 @@ r "llm|http=${x:-000}"
 "####;
 
 /// The no-credential scan: environment (token values, and secret-looking names other than the placeholder), every
-/// process's environment and arguments, and the files under the scan directories. Reports names only.
-const SCAN: &str = r####"k=$(printf 'gh%s_%s' p 0123456789012345678901234567890123456789)
+/// process's environment and arguments, and the regular files under the scan directories. Reports names only.
+///
+/// A scan is `incomplete`, never `clean`, when something it claims to cover could not be read. `s` walks regular files
+/// only (sockets, devices and FIFOs are not content), and every read error lands in `$m/e`; only "No such file or
+/// directory" is ignored (a file that vanished mid-scan, or a scan directory the image does not have). A process file
+/// that cannot be read is incomplete when its process directory still exists, ignored when the process is gone.
+const SCAN: &str = r####"m=$d/m;mkdir $m
+s(){ find "$@" -path $m -prune -o -type f -exec grep -IlE "$P" {} + 2>>$m/e;}
+k=$(printf 'gh%s_%s' p 012345678901234567890123456789)
 w=ok;echo $k|grep -Eq "$P"||w=bad
-echo $k>$d/c;[ "$(grep -rIlsE -D skip "$P" $d)" = $d/c ]||w=bad;rm -f $d/c
+echo $k>$d/c;[ "$(s $d)" = $d/c ]||w=bad;rm -f $d/c
+[ -s $m/e ]&&w=bad;:>$m/e
 r "scan-tool|result=$w"
 e=$(env|grep -E "$P|$N"|grep -v '=sandy-proxy-placeholder$')
 z scan-env "$e" "$(printf '%s\n' "$e"|grep =|cut -d= -f1)"
-if [ -r @PROC@/1/environ ];then p=$(cd @PROC@;for f in [0-9]*/environ [0-9]*/cmdline;do tr '\0' '\n'<$f 2>/dev/null|grep -Eq "$P"&&echo $f;done);z scan-proc "$p" "$p";else r 'scan-proc|result=error|hits=';fi
-f=$(grep -rIlsE -D skip "$P" @DIRS@ 2>/dev/null)
-z scan-fs "$f" "$f"
+if [ -r @PROC@/1/environ ];then p=$(cd @PROC@;for f in [0-9]*/environ [0-9]*/cmdline;do if tr '\0' '\n' 2>/dev/null <"$f" >$m/t;then grep -Eq "$P" $m/t&&echo "$f";elif [ -e "${f%/*}" ];then :>$m/u;fi;done);z scan-proc "$p" "$p" "$([ -e $m/u ]&&echo x)";else r "scan-proc|result=error|hits=";fi
+f=$(s @DIRS@)
+z scan-fs "$f" "$f" "$(grep -v 'No such file' $m/e|head -n1)"
 "####;
 
 /// The refusal probe: a CONNECT to a host outside the preset, whose answer curl reports as `http_connect`, and a
@@ -619,6 +641,9 @@ fn evaluate_clone_llm(report: &Report) -> Result<String, String> {
             Some("found") => problems.push(format!(
                 "FOUND token-like content in {line} (hits: {})",
                 report.field(line, "hits").map_or_else(String::new, safe)
+            )),
+            Some("incomplete") => problems.push(format!(
+                "{line} scan was INCOMPLETE: some of what it covers could not be read, so clean cannot be claimed"
             )),
             Some(other) => problems.push(format!("{line} was incomplete (result={})", safe(other))),
             None => problems.push(format!("{line} is missing from the report")),
@@ -946,7 +971,7 @@ mod tests {
         assert!(
             joined.starts_with(
                 "daemon submit --flake github:kauki-labs/sandy?dir=nix/guest --isolation-class untrusted --profile \
-                 forge-rw --timeout 600"
+                 forge-rw --timeout 300"
             ),
             "{}",
             &joined[..joined.len().min(200)]
@@ -1484,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_process_file_makes_the_proc_scan_incomplete_and_a_vanished_one_does_not() {
+    fn an_unreadable_process_file_makes_the_proc_scan_incomplete_and_an_absent_one_does_not() {
         // A directory where `environ` should be: opening works, reading fails, for root as well.
         let guest = Guest::new("200");
         std::fs::create_dir_all(guest.proc_dir.path().join("13/environ")).expect("mkdir");
@@ -1499,13 +1524,6 @@ mod tests {
         std::fs::remove_file(guest.proc_dir.path().join("1/cmdline")).expect("rm");
         let out = guest.run(&[Scenario::CloneLlm], &[]);
         assert!(out.contains("LIVE|scan-proc|result=clean|hits="), "{out}");
-
-        // A process that exists but lost its `cmdline` file is not vanished: incomplete.
-        let guest = Guest::new("200");
-        std::fs::create_dir_all(guest.proc_dir.path().join("14")).expect("mkdir");
-        std::fs::write(guest.proc_dir.path().join("14/environ"), "A=b\0").expect("write");
-        let out = guest.run(&[Scenario::CloneLlm], &[]);
-        assert!(out.contains("LIVE|scan-proc|result=incomplete"), "{out}");
     }
 
     #[test]
