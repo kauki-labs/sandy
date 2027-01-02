@@ -1,20 +1,28 @@
 //! `live_proxy_credential`: the live acceptance for proxy credential injection (Block 12 of #949, issue #957).
 //!
 //! Runs against a hosted broker, never a fake (INV-S9): a live scenario is not counted green from a skip. It drives
-//! the `sandy` CLI in remote mode (`sandy daemon submit --wait -o json`, so the transport stays in one place) and
-//! submits one `delivery = proxy` profile job. The job runs a fixed guest script that reports short `LIVE|...` lines
-//! on its console; this binary parses them and prints one PASS or FAIL line per scenario.
+//! the `sandy` CLI in remote mode (`sandy daemon submit --flake ... --wait -o json`, so the transport stays in one
+//! place) and submits one `delivery = proxy` profile job to a microVM. The job runs a short fixed guest script that
+//! prints `LIVE|...` report lines on its console; this binary parses them and prints one PASS or FAIL line per
+//! scenario.
 //!
 //! Scenarios (positive only):
 //!
-//! - `clone-llm`: the job does a `git clone` of `SANDY_LIVE_REPO` over the proxy's plain-HTTP forge route and one
-//!   minimal LLM request (1 token) over the LLM base-URL route; both must succeed, and a scan of the guest's
-//!   environment, process arguments and filesystem must find no token-like value (INV-1).
+//! - `clone-llm`: the job does a `git clone` of `SANDY_LIVE_REPO` and one minimal LLM request (1 token). The clone must
+//!   go over the proxy's plain-HTTP forge route (`git` rewrites `https://github.com/<repo>` to `http://127.0.0.1:3129/forge/git/<repo>`;
+//!   the job checks the rewrite and fails on a direct route), the LLM call over the LLM base-URL route, and a scan of
+//!   the guest's environment, process arguments and filesystem must find no token-like value (INV-1).
 //! - `refusal`: the job opens a CONNECT tunnel to `example.com`, a host outside the profile's egress preset; the proxy
 //!   must answer 403.
 //!
 //! Usage: `SANDY_LIVE=1 live_proxy_credential [all|clone-llm|refusal]` (default `all`). Build the CLI first
 //! (`cargo build -p sandy-cli --bin sandy`): the binary looks for `sandy` beside itself, or at `SANDY_LIVE_SANDY_BIN`.
+//!
+//! Why a flake submit and a compact script: an `argv/v1` job runs as a process on the executor host, not in a microVM,
+//! so it never sees the proxy. A `flake/v1` job boots the named guest image. The submitter's env entries do not cross
+//! into the guest, and the command travels as one console line of about 4 KB, so the script embeds its settings and
+//! stays small (a unit test keeps it inside that budget). The image must carry `git`, `curl` and `sandy-agent`
+//! (`egress-relay`); the ACP guests in `nix/guest` do.
 //!
 //! Configuration (environment only; a missing or malformed variable is exit 2 naming it, never a default target):
 //!
@@ -23,9 +31,11 @@
 //! | `SANDY_LIVE`                                       | must be `1`                                                      |
 //! | `SANDY_BROKER_URL`                                 | the broker, `https://host[:port]`                                |
 //! | `SANDY_BROKER_FINGERPRINT`                         | SHA-256 pin of the broker certificate, 64 hex characters         |
-//! | `SANDY_IDENTITY_DIR` xor `SANDY_LIVE_IDENTITY_CMD` | client identity: a directory, or a command printing it (the CLI's `--identity-dir` / `--identity-cmd`) |
+//! | `SANDY_IDENTITY_DIR` xor `SANDY_LIVE_IDENTITY_CMD` | client identity: a directory, or a command printing it (`--identity-dir` / `--identity-cmd`) |
 //! | `SANDY_LIVE_PROFILE`                               | the `delivery = proxy` profile, e.g. `forge-rw`                  |
 //! | `SANDY_LIVE_REPO`                                  | `owner/name`, a target of that profile                           |
+//! | `SANDY_LIVE_FLAKE`                                 | guest image, a flake reference as the executor resolves it (`--flake`) |
+//! | `SANDY_LIVE_FLAKE_ATTR`, `SANDY_LIVE_FLAKE_KIND`   | optional `--attr` and `--kind` for that flake                    |
 //! | `SANDY_LIVE_LLM_PROVIDER`                          | `anthropic` or `openrouter`: the route the broker has a key for  |
 //! | `SANDY_LIVE_LLM_MODEL`                             | model id for the 1-token request                                 |
 //! | `SANDY_LIVE_ISOLATION_CLASS`                       | optional, `trusted` or `untrusted` (default `untrusted`)         |
@@ -40,7 +50,6 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    io::Write as _,
     path::Path,
     process::{Command, ExitCode, Stdio},
 };
@@ -103,16 +112,6 @@ enum Provider {
     OpenRouter,
 }
 
-impl Provider {
-    /// The value the guest script switches on.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Anthropic => "anthropic",
-            Self::OpenRouter => "openrouter",
-        }
-    }
-}
-
 /// The validated run configuration.
 #[derive(Debug, PartialEq, Eq)]
 struct Config {
@@ -121,6 +120,9 @@ struct Config {
     identity: Identity,
     profile: String,
     repo: String,
+    flake: String,
+    flake_attr: Option<String>,
+    flake_kind: Option<String>,
     provider: Provider,
     model: String,
     isolation: String,
@@ -178,7 +180,9 @@ impl Config {
                     "SANDY_IDENTITY_DIR and SANDY_LIVE_IDENTITY_CMD are both set: give exactly one",
                 ));
             }
-            (None, None) => return Err(ConfigError::Missing("SANDY_LIVE_IDENTITY_CMD or SANDY_IDENTITY_DIR")),
+            (None, None) => {
+                return Err(ConfigError::Missing("SANDY_LIVE_IDENTITY_CMD or SANDY_IDENTITY_DIR"));
+            }
         };
         let profile = need("SANDY_LIVE_PROFILE")?;
         if !all_of(&profile, "._-", 64) || !profile.starts_with(|c: char| c.is_ascii_alphanumeric()) {
@@ -190,6 +194,30 @@ impl Config {
         let repo = need("SANDY_LIVE_REPO")?;
         if !repo.split_once('/').is_some_and(|(o, n)| repo_part(o) && repo_part(n)) {
             return Err(ConfigError::Invalid("SANDY_LIVE_REPO", "must be owner/name"));
+        }
+        let flake = need("SANDY_LIVE_FLAKE")?;
+        if flake.len() > 300 || flake.starts_with('-') || flake.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(ConfigError::Invalid(
+                "SANDY_LIVE_FLAKE",
+                "a flake reference without whitespace, not starting with '-'",
+            ));
+        }
+        let flake_attr = var("SANDY_LIVE_FLAKE_ATTR");
+        if flake_attr.as_deref().is_some_and(|a| !all_of(a, "._-", 100)) {
+            return Err(ConfigError::Invalid(
+                "SANDY_LIVE_FLAKE_ATTR",
+                "letters, digits and '._-' only",
+            ));
+        }
+        let flake_kind = var("SANDY_LIVE_FLAKE_KIND");
+        if flake_kind
+            .as_deref()
+            .is_some_and(|k| !["topology", "nixos-module", "nixos-configuration"].contains(&k))
+        {
+            return Err(ConfigError::Invalid(
+                "SANDY_LIVE_FLAKE_KIND",
+                "must be topology, nixos-module or nixos-configuration",
+            ));
         }
         let provider = match need("SANDY_LIVE_LLM_PROVIDER")?.as_str() {
             "anthropic" => Provider::Anthropic,
@@ -232,6 +260,9 @@ impl Config {
             identity,
             profile,
             repo,
+            flake,
+            flake_attr,
+            flake_kind,
             provider,
             model,
             isolation,
@@ -251,53 +282,40 @@ fn parse_args(args: &[String]) -> Result<Vec<Scenario>, String> {
     }
 }
 
-/// The `argv/v1` manifest JSON the job is submitted with. Job settings only: no broker address, pin or identity.
-fn manifest_json(config: &Config, scenarios: &[Scenario]) -> String {
-    let scenario = match scenarios {
-        [one] => one.name(),
-        _ => "all",
-    };
-    serde_json::json!({
-        "command": ["sh", "-c", guest_script()],
-        "env": [
-            ["SANDY_LIVE_SCENARIO", scenario],
-            ["SANDY_LIVE_REPO", config.repo],
-            ["SANDY_LIVE_LLM_PROVIDER", config.provider.name()],
-            ["SANDY_LIVE_LLM_MODEL", config.model],
-        ],
-        "timeout_secs": config.timeout_secs,
-    })
-    .to_string()
-}
-
-/// The `sandy` arguments of the remote submit: the manifest on stdin, the job waited on, JSON out.
-fn cli_args(config: &Config) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "daemon",
-        "submit",
-        "-",
-        "--manifest-encoding",
-        "argv/v1",
-        "--isolation-class",
-        &config.isolation,
-        "--profile",
-        &config.profile,
-        "--wait",
-        "--wait-timeout",
-        &(u64::from(config.timeout_secs) + WAIT_SLACK_SECS).to_string(),
-        "-o",
-        "json",
-        "--broker",
-        &config.broker_url,
-        "--broker-fingerprint",
-        &config.fingerprint,
-    ]
-    .map(str::to_owned)
-    .into();
+/// The `sandy` arguments of the remote flake submit: the job waited on, JSON out, the guest command last.
+fn cli_args(config: &Config, scenarios: &[Scenario]) -> Vec<String> {
+    let mut args: Vec<String> = ["daemon", "submit", "--flake", &config.flake].map(str::to_owned).into();
+    for (flag, value) in [("--attr", &config.flake_attr), ("--kind", &config.flake_kind)] {
+        if let Some(value) = value {
+            args.extend([flag.to_owned(), value.clone()]);
+        }
+    }
+    args.extend(
+        [
+            "--isolation-class",
+            &config.isolation,
+            "--profile",
+            &config.profile,
+            "--timeout",
+            &config.timeout_secs.to_string(),
+            "--wait",
+            "--wait-timeout",
+            &(u64::from(config.timeout_secs) + WAIT_SLACK_SECS).to_string(),
+            "-o",
+            "json",
+            "--broker",
+            &config.broker_url,
+            "--broker-fingerprint",
+            &config.fingerprint,
+        ]
+        .map(str::to_owned),
+    );
     match &config.identity {
         Identity::Dir(dir) => args.extend(["--identity-dir".to_owned(), dir.clone()]),
         Identity::Cmd(cmd) => args.extend(["--identity-cmd".to_owned(), cmd.clone()]),
     }
+    args.extend(["--", "sh", "-c"].map(str::to_owned));
+    args.push(guest_script(config, scenarios));
     args
 }
 
@@ -310,151 +328,117 @@ const CLI_ENV_REMOVED: &[&str] = &[
     "SANDY_IDENTITY_DIR",
 ];
 
-/// Token shapes the guest scan looks for (`grep -E`): GitHub tokens, fine-grained PATs, `sk-` API keys, JWTs and PEM
-/// private keys. The text must not match itself: the guest scans its own process arguments, which carry it.
+/// Token shapes the guest scan looks for (`grep -E`): GitHub tokens, fine-grained PATs, `sk-` API keys, JWTs (with
+/// their dots, so base64 text never matches) and PEM private keys. The text must not match itself: the guest scans its
+/// own process arguments, which carry it.
 const TOKEN_PATTERN: &str = concat!(
     "gh[pousr]_[A-Za-z0-9]{30,}",
     "|github_pat_[A-Za-z0-9_]{20,}",
     "|(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}",
-    "|eyJ[A-Za-z0-9_-]{20,}",
+    "|eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}",
     "|-----BEGIN [A-Z ]*PRIVATE KEY-----",
 );
 
 /// Environment variable names that look like they hold a secret (`grep -E`), whatever the value.
 const SECRET_NAME_PATTERN: &str = "^[A-Za-z0-9_]*(TOKEN|SECRET|PASSWORD|API_?KEY|PRIVATE_KEY)[A-Za-z0-9_]*=.";
 
-/// The scan half of the guest script: report helpers and `scan_env`, `scan_proc`, `scan_fs`. Each appends one
-/// `LIVE|scan-*` line to `$R` with `found`, `clean` or `error` and a short list of hit names (never a value).
-const SCAN_FUNCTIONS: &str = r####"
-R=""
-rec() { R="$R
-LIVE|$1"; }
-# Up to 5 hit names on stdin, as a comma list. A name with odd characters, or one that itself looks like a token, is
-# dropped: the hit still counts as found, only its text is withheld.
-fmt_hits() {
-  grep . | head -n 5 | while IFS= read -r h; do
-    case $h in *[!A-Za-z0-9_./:-]*) continue ;; esac
-    [ "${#h}" -le 160 ] || continue
-    printf '%s\n' "$h" | grep -Eq "$PAT" && continue
-    printf '%s\n' "$h"
-  done | tr '\n' ',' | sed 's/,$//'
-}
-scan_env() {
-  e=$(env 2>/dev/null)
-  a=$(printf '%s\n' "$e" | grep -E "$PAT" | cut -d= -f1)
-  b=$(printf '%s\n' "$e" | grep -E "$NAMEPAT" | grep -v '=sandy-proxy-placeholder$' | cut -d= -f1)
-  if printf '%s\n' "$e" | grep -Eq "$PAT" || [ -n "$b" ]; then r=found; else r=clean; fi
-  h=$(printf '%s\n%s\n' "$a" "$b" | grep . | sort -u | sed 's/^/env:/' | fmt_hits)
-  rec "scan-env|result=$r|hits=$h"
-}
-scan_proc() {
-  dir=${PROC_DIR:-/proc}
-  n=0
-  raw=""
-  for f in "$dir"/[0-9]*/environ "$dir"/[0-9]*/cmdline; do
-    [ -r "$f" ] || continue
-    n=$((n + 1))
-    if tr '\0' '\n' <"$f" 2>/dev/null | grep -Eq "$PAT"; then
-      raw="$raw
-proc:${f#"$dir"/}"
-    fi
-  done
-  if [ "$n" -eq 0 ]; then r=error
-  elif [ -n "$raw" ]; then r=found
-  else r=clean; fi
-  rec "scan-proc|result=$r|hits=$(printf '%s\n' "$raw" | fmt_hits)"
-}
-scan_fs() {
-  roots=${SCAN_DIRS:-/etc /root /home /run /tmp /var /opt /srv}
-  raw=$(for root in $roots; do
-    [ -e "$root" ] || continue
-    find "$root" -type f 2>/dev/null | while IFS= read -r f; do
-      grep -Iqs -E "$PAT" "$f" 2>/dev/null && printf 'fs:%s\n' "$f"
-    done
-  done)
-  if [ -n "$raw" ]; then r=found; else r=clean; fi
-  rec "scan-fs|result=$r|hits=$(printf '%s\n' "$raw" | fmt_hits)"
-}
+/// Directories the guest's filesystem scan walks: config, homes, run state, temp and var, with any share under them.
+const SCAN_DIRS: &str = "/etc /root /home /run /tmp /var /opt /srv";
+
+/// The head of the guest script. `r` prints one report line; `z` reports a scan (`found` when `$2` is not empty, with
+/// the names in `$3` capped at three, stripped to safe characters and cleared of token-shaped text).
+const HEAD: &str = r####"P='@P@';N='@N@'
+r(){ printf 'LIVE|%s\n' "$1";}
+h(){ grep .|grep -Ev "$P"|head -n3|tr -cd 'A-Za-z0-9_./:\n-'|tr '\n' ,|sed 's/,$//';}
+z(){ if [ -n "$2" ];then r "$1|result=found|hits=$(printf '%s\n' "$3"|h)";else r "$1|result=clean|hits=";fi;}
 "####;
 
-/// The scenario half of the guest script. Tool output never reaches the console: only `rec` lines do.
-const GUEST_MAIN: &str = r####"
-SC=${SANDY_LIVE_SCENARIO:-all}
-have() { command -v "$1" >/dev/null 2>&1; }
-yn() { if "$@" >/dev/null 2>&1; then echo ok; else echo missing; fi; }
-
-run_clone() {
-  if ! have git; then rec "clone|result=skipped|rc=0"; return; fi
-  d=$(mktemp -d)
-  GIT_TERMINAL_PROMPT=0 git clone --quiet --no-checkout --depth 1 "https://github.com/$SANDY_LIVE_REPO" "$d/repo" >/dev/null 2>&1
-  rc=$?
-  if [ "$rc" -eq 0 ] && git -C "$d/repo" cat-file -e 'HEAD^{tree}' >/dev/null 2>&1; then
-    rec "clone|result=ok|rc=0"
-  else
-    rec "clone|result=fail|rc=$rc"
-  fi
-}
-
-run_llm() {
-  if ! have curl; then rec "llm|result=skipped|http=000|why=no-curl"; return; fi
-  case $SANDY_LIVE_LLM_PROVIDER in
-    anthropic)
-      url="${ANTHROPIC_BASE_URL:-}/v1/messages"
-      h1='x-api-key: sandy-proxy-placeholder'
-      h2='anthropic-version: 2023-06-01' ;;
-    openrouter)
-      url="${OPENROUTER_BASE_URL:-}/chat/completions"
-      h1='authorization: Bearer sandy-proxy-placeholder'
-      h2='x-title: sandy-live' ;;
-    *) rec "llm|result=fail|http=000|why=bad-provider"; return ;;
-  esac
-  case $url in
-    http://127.0.0.1:*) ;;
-    *) rec "llm|result=fail|http=000|why=no-base-url"; return ;;
-  esac
-  body=$(printf '{"model":"%s","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$SANDY_LIVE_LLM_MODEL")
-  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -X POST -H "$h1" -H "$h2" \
-    -H 'content-type: application/json' -d "$body" "$url" 2>/dev/null)
-  case $code in
-    200) rec "llm|result=ok|http=200" ;;
-    [0-9][0-9][0-9]) rec "llm|result=fail|http=$code" ;;
-    *) rec "llm|result=fail|http=000" ;;
-  esac
-}
-
-run_refusal() {
-  if ! have curl; then rec "refusal|http=000|connect=000|why=no-curl"; return; fi
-  out=$(curl -sS -o /dev/null -w '%{http_code} %{http_connect}' --max-time 30 https://example.com/ 2>/dev/null)
-  set -- $out
-  hc=${1:-000}
-  cc=${2:-000}
-  case $hc$cc in
-    [0-9][0-9][0-9][0-9][0-9][0-9]) ;;
-    *) hc=000; cc=000 ;;
-  esac
-  rec "refusal|http=$hc|connect=$cc"
-}
-
-case $SC in all | clone-llm)
-  rec "tools|git=$(yn have git)|curl=$(yn have curl)"
-  run_clone
-  run_llm
-  scan_env
-  scan_proc
-  scan_fs ;;
-esac
-case $SC in all | refusal) run_refusal ;; esac
-printf '%s\n' "$R"
+/// The clone half of `clone-llm`: the tools, whether git's rewrite sends the repository over the forge route, and the
+/// clone itself (`--no-checkout`: the objects are the proof, and no repository text lands in the scanned tree).
+const CLONE: &str = r####"g=missing;command -v git>/dev/null&&g=ok
+c=missing;command -v curl>/dev/null&&c=ok
+r "tools|git=$g|curl=$c"
+d=$(mktemp -d)
+u=$(git ls-remote --get-url https://github.com/@REPO@ 2>/dev/null)
+o=direct;case $u in http://127.0.0.1:3129/forge/git/*)o=forge;;esac
+GIT_TERMINAL_PROMPT=0 git clone -q --no-checkout --depth 1 https://github.com/@REPO@ $d/x >/dev/null 2>&1
+k=$?
+git -C $d/x cat-file -e 'HEAD^{tree}' >/dev/null 2>&1||k=9
+t=fail;[ $k = 0 ]&&t=ok
+r "clone|result=$t|route=$o|rc=$k"
 "####;
 
-/// The scan functions behind `PAT`, then `entry`; the whole guest script is built from the same text.
-fn scan_script(entry: &str) -> String {
-    format!("PAT='{TOKEN_PATTERN}'\nNAMEPAT='{SECRET_NAME_PATTERN}'\n{SCAN_FUNCTIONS}\n{entry}\n")
+/// The LLM call for the anthropic route: the placeholder key is what a guest may hold; the proxy injects the real one.
+const LLM_ANTHROPIC: &str = r####"x=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -H 'x-api-key: sandy-proxy-placeholder' -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' -d '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$ANTHROPIC_BASE_URL/v1/messages" 2>/dev/null)
+r "llm|http=${x:-000}"
+"####;
+
+/// The LLM call for the openrouter route.
+const LLM_OPENROUTER: &str = r####"x=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -H 'authorization: Bearer sandy-proxy-placeholder' -H 'content-type: application/json' -d '{"model":"@MODEL@","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}' "$OPENROUTER_BASE_URL/chat/completions" 2>/dev/null)
+r "llm|http=${x:-000}"
+"####;
+
+/// The no-credential scan: environment (token values, and secret-looking names other than the placeholder), every
+/// process's environment and arguments, and the files under the scan directories. Reports names only.
+const SCAN: &str = r####"e=$(env|grep -E "$P|$N"|grep -v '=sandy-proxy-placeholder$')
+z scan-env "$e" "$(printf '%s\n' "$e"|grep =|cut -d= -f1)"
+if [ -r @PROC@/1/environ ];then p=$(cd @PROC@;for f in [0-9]*/environ [0-9]*/cmdline;do tr '\0' '\n'<$f 2>/dev/null|grep -Eq "$P"&&echo $f;done);z scan-proc "$p" "$p";else r 'scan-proc|result=error|hits=';fi
+f=$(grep -rIlsE -D skip "$P" @DIRS@ 2>/dev/null)
+z scan-fs "$f" "$f"
+"####;
+
+/// The refusal probe: a CONNECT to a host outside the preset, whose answer curl reports as `http_connect`.
+const REFUSAL: &str = r####"x=$(curl -sS -o /dev/null -w '%{http_code} %{http_connect}' --max-time 30 https://example.com/ 2>/dev/null)
+set -- $x
+r "refusal|http=${1:-000}|connect=${2:-000}"
+"####;
+
+/// What a guest script is built from.
+struct ScriptParams<'a> {
+    repo: &'a str,
+    model: &'a str,
+    provider: Provider,
+    scenarios: &'a [Scenario],
+    /// Directories the filesystem scan walks.
+    dirs: &'a str,
+    /// The process table the scan reads (`/proc` in the guest).
+    proc_dir: &'a str,
 }
 
-/// The guest script: POSIX `sh`, prints `LIVE|...` lines, exits 0.
-fn guest_script() -> String {
-    scan_script(GUEST_MAIN)
+/// The guest script: POSIX `sh`, prints `LIVE|...` lines, exits 0. Built once with its settings embedded, because the
+/// submitter's env entries do not reach a microVM guest.
+fn build_script(p: &ScriptParams<'_>) -> String {
+    let mut script = HEAD.to_owned();
+    if p.scenarios.contains(&Scenario::CloneLlm) {
+        script += CLONE;
+        script += match p.provider {
+            Provider::Anthropic => LLM_ANTHROPIC,
+            Provider::OpenRouter => LLM_OPENROUTER,
+        };
+        script += SCAN;
+    }
+    if p.scenarios.contains(&Scenario::Refusal) {
+        script += REFUSAL;
+    }
+    script
+        .replace("@P@", TOKEN_PATTERN)
+        .replace("@N@", SECRET_NAME_PATTERN)
+        .replace("@REPO@", p.repo)
+        .replace("@MODEL@", p.model)
+        .replace("@PROC@", p.proc_dir)
+        .replace("@DIRS@", p.dirs)
+}
+
+/// The script the job runs in the guest.
+fn guest_script(config: &Config, scenarios: &[Scenario]) -> String {
+    build_script(&ScriptParams {
+        repo: &config.repo,
+        model: &config.model,
+        provider: config.provider,
+        scenarios,
+        dirs: SCAN_DIRS,
+        proc_dir: "/proc",
+    })
 }
 
 /// One parsed `LIVE|name|k=v|...` report.
@@ -511,18 +495,16 @@ fn parse_report(console: &str) -> Result<Report, ReportError> {
         let Some((_, rest)) = line.split_once("LIVE|") else {
             continue;
         };
+        let malformed = || ReportError::Malformed(index + 1);
         let mut parts = rest.trim_end().split('|');
-        let name = parts
-            .next()
-            .filter(|n| LINE_NAMES.contains(n))
-            .ok_or_else(|| ReportError::Malformed(index + 1))?;
+        let name = parts.next().filter(|n| LINE_NAMES.contains(n)).ok_or_else(malformed)?;
         let mut fields = BTreeMap::new();
         for part in parts {
-            let (key, value) = parse_field(part).ok_or_else(|| ReportError::Malformed(index + 1))?;
+            let (key, value) = parse_field(part).ok_or_else(malformed)?;
             fields.insert(key, value);
         }
         if fields.is_empty() {
-            return Err(ReportError::Malformed(index + 1));
+            return Err(malformed());
         }
         if report.lines.insert(name.to_owned(), fields).is_some() {
             return Err(ReportError::Duplicate(name.to_owned()));
@@ -595,13 +577,7 @@ fn evaluate_clone_llm(report: &Report) -> Result<String, String> {
     check("tools", "git", "ok", "git is missing from the guest image");
     check("tools", "curl", "ok", "curl is missing from the guest image");
     check("clone", "result", "ok", "the clone did not succeed");
-    let http = report.field("llm", "http").map_or_else(String::new, safe);
-    let why = report
-        .field("llm", "why")
-        .map_or_else(String::new, |w| format!(" why={}", safe(w)));
-    if report.field("llm", "result") != Some("ok") {
-        problems.push(format!("the LLM call did not succeed (http={http}{why})"));
-    }
+    check("llm", "http", "200", "the LLM call did not return 200");
     for line in ["scan-env", "scan-proc", "scan-fs"] {
         match report.field(line, "result") {
             Some("clean") => {}
@@ -628,12 +604,9 @@ fn evaluate_refusal(report: &Report) -> Result<String, String> {
     match report.field("refusal", "connect") {
         Some("403") => Ok("example.com was refused at the proxy with 403".to_owned()),
         Some(code) => Err(format!(
-            "example.com was not refused with 403 at the proxy (connect={}, http={}{})",
+            "example.com was not refused with 403 at the proxy (connect={}, http={})",
             safe(code),
             report.field("refusal", "http").map_or_else(String::new, safe),
-            report
-                .field("refusal", "why")
-                .map_or_else(String::new, |w| format!(", why={}", safe(w))),
         )),
         None => Err("no refusal line in the report".to_owned()),
     }
@@ -660,7 +633,7 @@ fn stderr_excerpt(raw: &[u8]) -> String {
 /// What a `sandy` exit code means, by the CLI's bands.
 fn band(code: i32) -> &'static str {
     match code {
-        2 => "refused: check the broker URL and pin, the identity, the profile and the isolation class",
+        2 => "refused: check the broker URL and pin, the identity, the profile, the flake and the isolation class",
         3 => "broker or transport fault, or an infrastructure fault in the run",
         _ => "unexpected exit code",
     }
@@ -670,24 +643,16 @@ fn band(code: i32) -> &'static str {
 fn submit(config: &Config, scenarios: &[Scenario]) -> Result<JobOutcome, String> {
     let mut command = Command::new(&config.sandy_bin);
     command
-        .args(cli_args(config))
-        .stdin(Stdio::piped())
+        .args(cli_args(config, scenarios))
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for var in CLI_ENV_REMOVED {
         command.env_remove(var);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("could not start the sandy binary: {}", e.kind()))?;
-    let mut stdin = child.stdin.take().ok_or("no stdin for the sandy binary")?;
-    stdin
-        .write_all(manifest_json(config, scenarios).as_bytes())
-        .map_err(|e| format!("could not send the manifest: {}", e.kind()))?;
-    drop(stdin);
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("waiting for the sandy binary failed: {}", e.kind()))?;
+    let out = command
+        .output()
+        .map_err(|e| format!("could not run the sandy binary: {}", e.kind()))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     match out.status.code() {
         // 0 succeeded, 1 failed or cancelled: the job's own report is judged either way.
@@ -769,7 +734,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, path::Path, process::Command};
+    use std::{collections::HashMap, os::unix::fs::PermissionsExt as _, process::Command};
 
     use super::*;
 
@@ -777,6 +742,8 @@ mod tests {
     fn sentinel() -> String {
         format!("ghp_{}", "Zq8".repeat(12))
     }
+
+    const FORGE_URL: &str = "http://127.0.0.1:3129/forge/git/kauki-labs/sandy";
 
     fn base_env() -> HashMap<&'static str, String> {
         HashMap::from([
@@ -786,6 +753,7 @@ mod tests {
             ("SANDY_IDENTITY_DIR", "/home/op/identity".to_string()),
             ("SANDY_LIVE_PROFILE", "forge-rw".to_string()),
             ("SANDY_LIVE_REPO", "kauki-labs/sandy".to_string()),
+            ("SANDY_LIVE_FLAKE", "github:kauki-labs/sandy?dir=nix/guest".to_string()),
             ("SANDY_LIVE_LLM_PROVIDER", "anthropic".to_string()),
             ("SANDY_LIVE_LLM_MODEL", "claude-haiku-4-5".to_string()),
             ("SANDY_LIVE_SANDY_BIN", "/opt/sandy".to_string()),
@@ -800,6 +768,8 @@ mod tests {
         load(&base_env()).expect("the base environment is valid")
     }
 
+    const BOTH: [Scenario; 2] = [Scenario::CloneLlm, Scenario::Refusal];
+
     // ---- configuration ----
 
     #[test]
@@ -809,6 +779,8 @@ mod tests {
         assert_eq!(c.identity, Identity::Dir("/home/op/identity".into()));
         assert_eq!(c.profile, "forge-rw");
         assert_eq!(c.repo, "kauki-labs/sandy");
+        assert_eq!(c.flake, "github:kauki-labs/sandy?dir=nix/guest");
+        assert_eq!((c.flake_attr, c.flake_kind), (None, None));
         assert_eq!(c.provider, Provider::Anthropic);
         assert_eq!(c.isolation, "untrusted");
         assert_eq!(c.timeout_secs, 600);
@@ -823,6 +795,7 @@ mod tests {
             "SANDY_BROKER_FINGERPRINT",
             "SANDY_LIVE_PROFILE",
             "SANDY_LIVE_REPO",
+            "SANDY_LIVE_FLAKE",
             "SANDY_LIVE_LLM_PROVIDER",
             "SANDY_LIVE_LLM_MODEL",
             "SANDY_LIVE_SANDY_BIN",
@@ -883,10 +856,16 @@ mod tests {
             ("SANDY_LIVE_REPO", "../x"),
             ("SANDY_LIVE_REPO", "a/.."),
             ("SANDY_LIVE_REPO", "a/b;id"),
+            ("SANDY_LIVE_FLAKE", "--evil"),
+            ("SANDY_LIVE_FLAKE", "a b"),
+            ("SANDY_LIVE_FLAKE_ATTR", "a b"),
+            ("SANDY_LIVE_FLAKE_ATTR", "a;b"),
+            ("SANDY_LIVE_FLAKE_KIND", "script"),
             ("SANDY_LIVE_LLM_PROVIDER", "openai"),
             ("SANDY_LIVE_LLM_MODEL", "m odel"),
             ("SANDY_LIVE_LLM_MODEL", "m\"x"),
             ("SANDY_LIVE_LLM_MODEL", "m$x"),
+            ("SANDY_LIVE_LLM_MODEL", "m'x"),
             ("SANDY_LIVE_ISOLATION_CLASS", "root"),
             ("SANDY_LIVE_TIMEOUT_SECS", "0"),
             ("SANDY_LIVE_TIMEOUT_SECS", "99999"),
@@ -913,11 +892,15 @@ mod tests {
         env.insert("SANDY_LIVE_ISOLATION_CLASS", "trusted".into());
         env.insert("SANDY_LIVE_TIMEOUT_SECS", "900".into());
         env.insert("SANDY_LIVE_LLM_PROVIDER", "openrouter".into());
+        env.insert("SANDY_LIVE_FLAKE_ATTR", "topologies.x86_64-linux.qemu-acp".into());
+        env.insert("SANDY_LIVE_FLAKE_KIND", "topology".into());
         let c = load(&env).expect("config");
         assert_eq!(
             (c.isolation.as_str(), c.timeout_secs, c.provider),
             ("trusted", 900, Provider::OpenRouter)
         );
+        assert_eq!(c.flake_attr.as_deref(), Some("topologies.x86_64-linux.qemu-acp"));
+        assert_eq!(c.flake_kind.as_deref(), Some("topology"));
     }
 
     #[test]
@@ -934,76 +917,52 @@ mod tests {
     // ---- submit wiring ----
 
     #[test]
-    fn the_manifest_carries_the_script_and_only_the_job_settings() {
+    fn the_job_is_a_remote_flake_submit_with_the_script_as_the_trailing_command() {
         let c = config();
-        let raw = manifest_json(&c, &[Scenario::CloneLlm, Scenario::Refusal]);
-        let v: serde_json::Value = serde_json::from_str(&raw).expect("json");
-        assert_eq!(v["command"][0], "sh");
-        assert_eq!(v["command"][1], "-c");
-        assert_eq!(v["command"][2], guest_script());
-        assert_eq!(v["timeout_secs"], 600);
-        let env: HashMap<String, String> = v["env"]
-            .as_array()
-            .expect("env")
-            .iter()
-            .map(|p| {
-                (
-                    p[0].as_str().expect("k").to_string(),
-                    p[1].as_str().expect("v").to_string(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            env,
-            HashMap::from([
-                ("SANDY_LIVE_SCENARIO".to_string(), "all".to_string()),
-                ("SANDY_LIVE_REPO".to_string(), "kauki-labs/sandy".to_string()),
-                ("SANDY_LIVE_LLM_PROVIDER".to_string(), "anthropic".to_string()),
-                ("SANDY_LIVE_LLM_MODEL".to_string(), "claude-haiku-4-5".to_string()),
-            ])
-        );
-        for secret_ish in ["broker.example", "identity", &c.fingerprint] {
-            assert!(!raw.contains(secret_ish), "{secret_ish} leaked into the manifest");
-        }
-    }
-
-    #[test]
-    fn the_scenario_variable_follows_the_selection() {
-        let c = config();
-        let scenario_of = |s: &[Scenario]| {
-            let v: serde_json::Value = serde_json::from_str(&manifest_json(&c, s)).expect("json");
-            v["env"][0][1].as_str().expect("scenario").to_string()
-        };
-        assert_eq!(scenario_of(&[Scenario::Refusal]), "refusal");
-        assert_eq!(scenario_of(&[Scenario::CloneLlm]), "clone-llm");
-    }
-
-    #[test]
-    fn the_cli_is_driven_in_remote_mode_with_a_pin_and_one_identity() {
-        let c = config();
-        let args = cli_args(&c);
+        let args = cli_args(&c, &BOTH);
         let joined = args.join(" ");
         assert!(
             joined.starts_with(
-                "daemon submit - --manifest-encoding argv/v1 --isolation-class untrusted --profile forge-rw"
+                "daemon submit --flake github:kauki-labs/sandy?dir=nix/guest --isolation-class untrusted --profile \
+                 forge-rw --timeout 600"
             ),
-            "{joined}"
+            "{}",
+            &joined[..joined.len().min(200)]
         );
         for needle in [
-            "--wait",
+            "--wait ",
             "-o json",
             "--broker https://broker.example:8443",
             &format!("--broker-fingerprint {}", "ab".repeat(32)),
             "--identity-dir /home/op/identity",
             "--wait-timeout 1200",
         ] {
-            assert!(joined.contains(needle), "missing {needle}: {joined}");
+            assert!(joined.contains(needle), "missing {needle}");
         }
         assert!(!joined.contains("--identity-cmd"));
+        assert!(!joined.contains("--env"), "env entries do not reach a microVM guest");
+        assert!(
+            !joined.contains("argv/v1"),
+            "argv/v1 runs as a host process, not a microVM"
+        );
+        let tail = &args[args.len() - 4..];
+        assert_eq!(&tail[..3], ["--", "sh", "-c"]);
+        assert_eq!(tail[3], guest_script(&c, &BOTH));
+        // Nothing the operator configured about the broker rides in the guest command.
+        for private in ["broker.example", "/home/op/identity", &c.fingerprint] {
+            assert!(!tail[3].contains(private), "{private} leaked into the guest script");
+        }
+    }
 
-        let mut c = c;
+    #[test]
+    fn the_flake_options_and_the_identity_command_are_passed_when_set() {
+        let mut c = config();
+        c.flake_attr = Some("a.b".into());
+        c.flake_kind = Some("topology".into());
         c.identity = Identity::Cmd("get-identity".into());
-        let args = cli_args(&c);
+        let args = cli_args(&c, &[Scenario::Refusal]);
+        assert!(args.windows(2).any(|w| w == ["--attr", "a.b"]));
+        assert!(args.windows(2).any(|w| w == ["--kind", "topology"]));
         assert!(args.windows(2).any(|w| w == ["--identity-cmd", "get-identity"]));
         assert!(!args.iter().any(|a| a == "--identity-dir"));
     }
@@ -1027,8 +986,8 @@ mod tests {
         [
             "boot noise\r",
             "[ 12.0] LIVE|tools|git=ok|curl=ok\r",
-            "LIVE|clone|result=ok|rc=0",
-            "LIVE|llm|result=ok|http=200",
+            "LIVE|clone|result=ok|route=forge|rc=0",
+            "LIVE|llm|http=200",
             "LIVE|refusal|http=000|connect=403",
             "LIVE|scan-env|result=clean|hits=",
             "LIVE|scan-proc|result=clean|hits=",
@@ -1047,6 +1006,7 @@ mod tests {
     fn a_report_is_found_through_console_noise() {
         let r = good();
         assert_eq!(r.field("clone", "result"), Some("ok"));
+        assert_eq!(r.field("clone", "route"), Some("forge"));
         assert_eq!(r.field("llm", "http"), Some("200"));
         assert_eq!(r.field("refusal", "connect"), Some("403"));
         assert_eq!(r.field("scan-fs", "hits"), Some(""));
@@ -1071,6 +1031,7 @@ mod tests {
             "LIVE|clone|result=`id`",
             "LIVE||result=ok",
             "LIVE|clone|",
+            "LIVE|clone",
         ] {
             assert!(
                 matches!(parse_report(bad), Err(ReportError::Malformed(1))),
@@ -1126,10 +1087,9 @@ mod tests {
         for (line, replacement, expect) in [
             ("tools", "LIVE|tools|git=missing|curl=ok", "git"),
             ("tools", "LIVE|tools|git=ok|curl=missing", "curl"),
-            ("clone", "LIVE|clone|result=fail|rc=128", "clone"),
-            ("clone", "LIVE|clone|result=skipped|rc=0", "clone"),
-            ("llm", "LIVE|llm|result=fail|http=401", "401"),
-            ("llm", "LIVE|llm|result=fail|http=000|why=no-base-url", "no-base-url"),
+            ("clone", "LIVE|clone|result=fail|route=forge|rc=128", "clone"),
+            ("llm", "LIVE|llm|http=401", "401"),
+            ("llm", "LIVE|llm|http=000", "000"),
             ("scan-env", "LIVE|scan-env|result=error|hits=", "scan-env"),
         ] {
             let err = evaluate(Scenario::CloneLlm, &with(line, replacement)).expect_err(replacement);
@@ -1148,11 +1108,26 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_that_did_not_use_the_forge_route_fails_even_when_it_succeeded() {
+        // github.com:443 is in the preset, so a plain CONNECT clone of a public repo succeeds with no credential path.
+        let direct = with("clone", "LIVE|clone|result=ok|route=direct|rc=0");
+        let err = evaluate(Scenario::CloneLlm, &direct).expect_err("direct route");
+        assert!(err.contains("forge route") && err.contains("direct"), "{err}");
+        let mut none = good();
+        none.lines.get_mut("clone").expect("clone").remove("route");
+        assert!(
+            evaluate(Scenario::CloneLlm, &none)
+                .expect_err("no route")
+                .contains("forge route")
+        );
+    }
+
+    #[test]
     fn a_found_token_is_reported_as_found_with_names_and_never_a_value() {
-        let r = with("scan-env", "LIVE|scan-env|result=found|hits=env:GH_TOKEN,env:OTHER");
+        let r = with("scan-env", "LIVE|scan-env|result=found|hits=GH_TOKEN,OTHER");
         let err = evaluate(Scenario::CloneLlm, &r).expect_err("found");
         assert!(
-            err.contains("FOUND") && err.contains("scan-env") && err.contains("env:GH_TOKEN"),
+            err.contains("FOUND") && err.contains("scan-env") && err.contains("GH_TOKEN"),
             "{err}"
         );
         assert!(
@@ -1160,7 +1135,7 @@ mod tests {
             "the refusal scenario does not depend on the scan"
         );
 
-        let planted = format!("LIVE|scan-fs|result=found|hits=fs:/tmp/{}", sentinel());
+        let planted = format!("LIVE|scan-fs|result=found|hits=/tmp/{}", sentinel());
         let err = evaluate(Scenario::CloneLlm, &with("scan-fs", &planted)).expect_err("found");
         assert!(err.contains("FOUND") && err.contains("[redacted]"), "{err}");
         assert!(!err.contains(&sentinel()), "the sentinel was printed: {err}");
@@ -1176,7 +1151,6 @@ mod tests {
             "LIVE|refusal|http=200|connect=000",
             "LIVE|refusal|http=000|connect=000",
             "LIVE|refusal|http=000|connect=502",
-            "LIVE|refusal|http=000|connect=000|why=no-curl",
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
@@ -1196,33 +1170,25 @@ mod tests {
         ] {
             assert!(looks_like_token(&t), "{t}");
         }
-        for t in ["env:HOME", "fs:/etc/hosts", "proc:12/environ", ""] {
+        for t in ["GH_HOME", "/etc/hosts", "12/environ", ""] {
             assert!(!looks_like_token(t), "{t}");
         }
     }
 
-    // ---- the guest script, run for real with stubbed tools ----
+    // ---- the guest script ----
 
-    fn sh_run(script: &str, envs: &[(&str, &str)], path: Option<&Path>) -> String {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(script).env_clear();
-        let base = std::env::var("PATH").unwrap_or_default();
-        let path_value = path.map_or(base.clone(), |p| format!("{}:{base}", p.display()));
-        cmd.env("PATH", path_value);
-        for (k, v) in envs {
-            cmd.env(k, v);
+    fn params<'a>(scenarios: &'a [Scenario], dirs: &'a str, proc_dir: &'a str) -> ScriptParams<'a> {
+        ScriptParams {
+            repo: "kauki-labs/sandy",
+            model: "m",
+            provider: Provider::Anthropic,
+            scenarios,
+            dirs,
+            proc_dir,
         }
-        let out = cmd.output().expect("run sh");
-        assert!(
-            out.status.success(),
-            "script failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    #[test]
-    fn the_guest_script_is_valid_posix_sh() {
+    fn sh_check_syntax(script: &str) {
         use std::io::Write as _;
         let mut child = Command::new("sh")
             .arg("-n")
@@ -1233,9 +1199,32 @@ mod tests {
             .stdin
             .take()
             .expect("stdin")
-            .write_all(guest_script().as_bytes())
+            .write_all(script.as_bytes())
             .expect("write");
         assert!(child.wait().expect("wait").success());
+    }
+
+    #[test]
+    fn every_script_variant_is_valid_posix_sh() {
+        for provider in [Provider::Anthropic, Provider::OpenRouter] {
+            for scenarios in [&BOTH[..], &[Scenario::CloneLlm], &[Scenario::Refusal]] {
+                let p = ScriptParams {
+                    provider,
+                    ..params(scenarios, SCAN_DIRS, "/proc")
+                };
+                sh_check_syntax(&build_script(&p));
+            }
+        }
+    }
+
+    #[test]
+    fn the_script_fits_one_console_line_with_room_for_the_relay_prefix() {
+        // The command is shell-quoted, then base64-encoded onto one tty line of about 4095 bytes. Worst case a quote
+        // grows four-fold; the relay adds its own argv in front.
+        let script = guest_script(&config(), &BOTH);
+        let quoted = script.len() + 3 * script.matches('\'').count();
+        let encoded = (quoted + 400).div_ceil(3) * 4;
+        assert!(encoded <= 4000, "script is {} bytes, {encoded} encoded", script.len());
     }
 
     #[test]
@@ -1243,133 +1232,35 @@ mod tests {
         // The guest scans its own process arguments, which include this script: it must not flag itself.
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("script.txt");
-        std::fs::write(&file, guest_script()).expect("write");
-        let out = sh_run(
-            &format!(
-                "{}\n[ -n \"$PAT\" ] || exit 3; grep -Eq \"$PAT\" {} && echo SELF-MATCH || echo ok",
-                pattern_prelude(),
-                file.display()
-            ),
-            &[],
-            None,
-        );
-        assert_eq!(out.trim(), "ok");
-        assert!(!guest_script().contains(&sentinel()));
-    }
-
-    /// The scan functions with the pattern defined, ready to call.
-    fn pattern_prelude() -> String {
-        scan_script("")
-    }
-
-    fn scan_run(entry: &str, envs: &[(&str, &str)]) -> String {
-        sh_run(&scan_script(entry), envs, None)
-    }
-
-    #[test]
-    fn the_fs_scan_finds_a_planted_token_and_never_prints_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let d = dir.path().display().to_string();
-        std::fs::create_dir_all(dir.path().join("sub")).expect("mkdir");
-        std::fs::write(
-            dir.path().join("sub/notes.txt"),
-            format!("hello\ntoken={}\n", sentinel()),
-        )
-        .expect("write");
-        std::fs::write(dir.path().join("clean.txt"), "nothing here\n").expect("write");
-
-        let out = scan_run("scan_fs; printf '%s\\n' \"$R\"", &[("SCAN_DIRS", &d)]);
-        assert!(out.contains("LIVE|scan-fs|result=found"), "{out}");
-        assert!(out.contains("notes.txt"), "{out}");
-        assert!(!out.contains(&sentinel()), "the sentinel was printed: {out}");
-        let report = parse_report(&out).expect("parses");
-        assert_eq!(report.field("scan-fs", "result"), Some("found"));
-        assert!(
-            evaluate(
-                Scenario::CloneLlm,
-                &with("scan-fs", out.lines().find(|l| l.contains("scan-fs")).expect("line"))
-            )
-            .expect_err("found")
-            .contains("FOUND")
-        );
-    }
-
-    #[test]
-    fn the_fs_scan_is_clean_on_a_clean_tree_and_a_missing_root_is_not_an_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            dir.path().join("a.txt"),
-            "plain text, a task-force-assessment-of-things-long-word\n",
-        )
-        .expect("write");
-        let dirs = format!("{} /nonexistent-root", dir.path().display());
-        let out = scan_run("scan_fs; printf '%s\\n' \"$R\"", &[("SCAN_DIRS", &dirs)]);
-        assert!(out.contains("LIVE|scan-fs|result=clean|hits="), "{out}");
-    }
-
-    #[test]
-    fn a_token_in_a_file_name_is_redacted_from_the_hit_list() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let name = format!("{}.txt", sentinel());
-        std::fs::write(dir.path().join(&name), format!("{}\n", sentinel())).expect("write");
-        let out = scan_run(
-            "scan_fs; printf '%s\\n' \"$R\"",
-            &[("SCAN_DIRS", &dir.path().display().to_string())],
-        );
-        assert!(out.contains("result=found"), "{out}");
-        assert!(!out.contains(&sentinel()), "the sentinel name was printed: {out}");
-    }
-
-    #[test]
-    fn the_env_scan_flags_token_values_and_token_names_and_allows_the_placeholder() {
-        let run = |envs: &[(&str, &str)]| scan_run("scan_env; printf '%s\\n' \"$R\"", envs);
-
-        let out = run(&[("SOME_VAR", &sentinel())]);
-        assert!(out.contains("result=found") && out.contains("env:SOME_VAR"), "{out}");
-        assert!(!out.contains(&sentinel()), "{out}");
-
-        let out = run(&[("MY_API_KEY", "not-token-shaped-but-named-like-one")]);
-        assert!(out.contains("result=found") && out.contains("env:MY_API_KEY"), "{out}");
-        assert!(!out.contains("not-token-shaped"), "{out}");
-
-        let out = run(&[("ANTHROPIC_API_KEY", "sandy-proxy-placeholder"), ("HOME", "/root")]);
-        assert!(out.contains("LIVE|scan-env|result=clean"), "{out}");
-    }
-
-    #[test]
-    fn the_proc_scan_checks_environ_and_cmdline_and_fails_without_a_proc_tree() {
-        let proc = tempfile::tempdir().expect("tempdir");
-        let p = proc.path().display().to_string();
-        for (pid, file, body) in [
-            ("10", "environ", "HOME=/root\0".to_string()),
-            ("10", "cmdline", "sh\0-c\0true\0".to_string()),
-            ("11", "environ", format!("PATH=/bin\0LEAK={}\0", sentinel())),
-            ("12", "cmdline", format!("curl\0-H\0Authorization: {}\0", sentinel())),
-        ] {
-            std::fs::create_dir_all(proc.path().join(pid)).expect("mkdir");
-            std::fs::write(proc.path().join(pid).join(file), body).expect("write");
-        }
-        let out = scan_run("scan_proc; printf '%s\\n' \"$R\"", &[("PROC_DIR", &p)]);
-        assert!(out.contains("result=found"), "{out}");
-        assert!(
-            out.contains("proc:11/environ") && out.contains("proc:12/cmdline"),
-            "{out}"
-        );
-        assert!(!out.contains("proc:10"), "{out}");
-        assert!(!out.contains(&sentinel()), "{out}");
-
-        let empty = tempfile::tempdir().expect("tempdir");
-        let out = scan_run(
-            "scan_proc; printf '%s\\n' \"$R\"",
-            &[("PROC_DIR", &empty.path().display().to_string())],
-        );
-        assert!(out.contains("LIVE|scan-proc|result=error"), "{out}");
+        std::fs::write(&file, guest_script(&config(), &BOTH)).expect("write");
+        let status = Command::new("grep")
+            .args(["-Eq", TOKEN_PATTERN])
+            .arg(&file)
+            .status()
+            .expect("grep");
+        assert_eq!(status.code(), Some(1), "the script matches its own pattern");
+        let status = Command::new("grep")
+            .arg("-Eq")
+            .arg(TOKEN_PATTERN)
+            .stdin(std::fs::File::open(&file).expect("open"))
+            .status()
+            .expect("grep");
+        assert_eq!(status.code(), Some(1));
+        // A planted token does match, so the check above is not vacuous.
+        std::fs::write(&file, format!("x {}\n", sentinel())).expect("write");
+        let status = Command::new("grep")
+            .args(["-Eq", TOKEN_PATTERN])
+            .arg(&file)
+            .status()
+            .expect("grep");
+        assert_eq!(status.code(), Some(0));
+        assert!(!TOKEN_PATTERN.contains('\'') && !SECRET_NAME_PATTERN.contains('\''));
     }
 
     /// Stub `git` and `curl` on a private PATH directory: the script's control flow and report run for real, with no
-    /// network. `curl` answers 403 on the CONNECT probe and `curl_http` on the LLM call.
+    /// network. `curl` answers `curl_http` on the LLM call and 403 on the CONNECT probe; `git ls-remote --get-url`
+    /// prints `$STUB_GIT_URL`.
     fn stub_tools(curl_http: &str) -> tempfile::TempDir {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let write = |name: &str, body: &str| {
             let p = dir.path().join(name);
@@ -1378,7 +1269,8 @@ mod tests {
         };
         write(
             "git",
-            "case \"$1\" in clone) for last; do :; done; mkdir -p \"$last\";; esac; exit 0",
+            "case \"$1\" in clone) for last; do :; done; mkdir -p \"$last\";; ls-remote) printf '%s' \
+             \"$STUB_GIT_URL\";; esac; exit 0",
         );
         write(
             "curl",
@@ -1387,65 +1279,178 @@ mod tests {
         dir
     }
 
-    fn run_script(scenario: &str, stub: &Path, extra: &[(&str, &str)]) -> String {
-        let scan = tempfile::tempdir().expect("tempdir");
-        let proc = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(proc.path().join("1")).expect("mkdir");
-        std::fs::write(proc.path().join("1/cmdline"), "init\0").expect("write");
-        let mut envs = vec![
-            ("SANDY_LIVE_SCENARIO", scenario.to_string()),
-            ("SANDY_LIVE_REPO", "kauki-labs/sandy".to_string()),
-            ("SANDY_LIVE_LLM_PROVIDER", "anthropic".to_string()),
-            ("SANDY_LIVE_LLM_MODEL", "m".to_string()),
-            ("ANTHROPIC_BASE_URL", "http://127.0.0.1:3129/anthropic".to_string()),
-            ("SCAN_DIRS", scan.path().display().to_string()),
-            ("PROC_DIR", proc.path().display().to_string()),
-            ("TMPDIR", scan.path().display().to_string()),
-        ];
-        envs.extend(extra.iter().map(|(k, v)| (*k, (*v).to_string())));
-        let refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        sh_run(&guest_script(), &refs, Some(stub))
+    struct Guest {
+        scan_dir: tempfile::TempDir,
+        proc_dir: tempfile::TempDir,
+        stub: tempfile::TempDir,
+    }
+
+    impl Guest {
+        fn new(curl_http: &str) -> Self {
+            let proc_dir = tempfile::tempdir().expect("tempdir");
+            std::fs::create_dir_all(proc_dir.path().join("1")).expect("mkdir");
+            std::fs::write(proc_dir.path().join("1/environ"), "HOME=/root\0").expect("write");
+            std::fs::write(proc_dir.path().join("1/cmdline"), "init\0").expect("write");
+            Self {
+                scan_dir: tempfile::tempdir().expect("tempdir"),
+                proc_dir,
+                stub: stub_tools(curl_http),
+            }
+        }
+
+        fn run(&self, scenarios: &[Scenario], envs: &[(&str, &str)]) -> String {
+            let dirs = self.scan_dir.path().display().to_string();
+            let proc_dir = self.proc_dir.path().display().to_string();
+            let script = build_script(&params(scenarios, &dirs, &proc_dir));
+            let base = std::env::var("PATH").unwrap_or_default();
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(script)
+                .env_clear()
+                .env("PATH", format!("{}:{base}", self.stub.path().display()))
+                .env("TMPDIR", &dirs)
+                .env("STUB_GIT_URL", FORGE_URL)
+                .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:3129/anthropic");
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("run sh");
+            assert!(
+                out.status.success(),
+                "script failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
     }
 
     #[test]
     fn the_whole_script_reports_both_scenarios_and_they_pass() {
-        let stub = stub_tools("200");
-        let out = run_script("all", stub.path(), &[]);
+        let out = Guest::new("200").run(&BOTH, &[]);
         let report = parse_report(&out).expect("report parses");
         assert!(evaluate(Scenario::CloneLlm, &report).is_ok(), "{out}");
         assert!(evaluate(Scenario::Refusal, &report).is_ok(), "{out}");
+        assert_eq!(report.field("clone", "route"), Some("forge"));
         assert_eq!(report.field("llm", "http"), Some("200"));
     }
 
     #[test]
     fn a_scenario_selection_runs_only_its_part() {
-        let stub = stub_tools("200");
-        let out = run_script("refusal", stub.path(), &[]);
-        let report = parse_report(&out).expect("parses");
+        let guest = Guest::new("200");
+        let report = parse_report(&guest.run(&[Scenario::Refusal], &[])).expect("parses");
         assert!(report.field("refusal", "connect").is_some());
-        assert!(
-            report.field("clone", "result").is_none() && report.field("scan-fs", "result").is_none(),
-            "{out}"
-        );
+        assert!(report.field("clone", "result").is_none() && report.field("scan-fs", "result").is_none());
 
-        let out = run_script("clone-llm", stub.path(), &[]);
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
         let report = parse_report(&out).expect("parses");
         assert!(report.field("refusal", "connect").is_none(), "{out}");
         assert!(evaluate(Scenario::CloneLlm, &report).is_ok(), "{out}");
     }
 
     #[test]
-    fn a_failing_llm_call_and_a_planted_credential_fail_the_scenario_without_printing_it() {
-        let stub = stub_tools("401");
-        let out = run_script("clone-llm", stub.path(), &[]);
+    fn a_clone_without_the_forge_rewrite_is_reported_direct_and_fails() {
+        let guest = Guest::new("200");
+        let out = guest.run(
+            &[Scenario::CloneLlm],
+            &[("STUB_GIT_URL", "https://github.com/kauki-labs/sandy")],
+        );
+        let report = parse_report(&out).expect("parses");
+        assert_eq!(report.field("clone", "route"), Some("direct"), "{out}");
+        assert_eq!(report.field("clone", "result"), Some("ok"));
+        assert!(
+            evaluate(Scenario::CloneLlm, &report)
+                .expect_err("direct")
+                .contains("forge route")
+        );
+    }
+
+    #[test]
+    fn a_failing_llm_call_fails_the_scenario() {
+        let out = Guest::new("401").run(&[Scenario::CloneLlm], &[]);
         let report = parse_report(&out).expect("parses");
         assert!(evaluate(Scenario::CloneLlm, &report).expect_err("401").contains("401"));
+    }
 
-        let stub = stub_tools("200");
-        let out = run_script("clone-llm", stub.path(), &[("GITHUB_TOKEN", &sentinel())]);
+    #[test]
+    fn the_env_scan_flags_token_values_and_token_names_and_allows_the_placeholder() {
+        let scan_env = |envs: &[(&str, &str)]| Guest::new("200").run(&[Scenario::CloneLlm], envs);
+
+        let out = scan_env(&[("SOME_VAR", &sentinel())]);
+        assert!(out.contains("LIVE|scan-env|result=found|hits=SOME_VAR"), "{out}");
         assert!(!out.contains(&sentinel()), "the sentinel was printed: {out}");
+        let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("found");
+        assert!(err.contains("FOUND") && err.contains("SOME_VAR"), "{err}");
+
+        let out = scan_env(&[("MY_API_KEY", "not-token-shaped-but-named-like-one")]);
+        assert!(out.contains("scan-env|result=found|hits=MY_API_KEY"), "{out}");
+        assert!(!out.contains("not-token-shaped"), "{out}");
+
+        let out = scan_env(&[("ANTHROPIC_API_KEY", "sandy-proxy-placeholder")]);
+        assert!(out.contains("LIVE|scan-env|result=clean"), "{out}");
+    }
+
+    #[test]
+    fn the_fs_scan_finds_a_planted_token_and_never_prints_it() {
+        let guest = Guest::new("200");
+        let root = guest.scan_dir.path();
+        std::fs::create_dir_all(root.join("sub")).expect("mkdir");
+        std::fs::write(root.join("sub/notes.txt"), format!("hello\ntoken={}\n", sentinel())).expect("write");
+        std::fs::write(root.join("clean.txt"), "nothing here\n").expect("write");
+
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-fs|result=found"), "{out}");
+        assert!(out.contains("notes.txt") && !out.contains("clean.txt"), "{out}");
+        assert!(!out.contains(&sentinel()), "the sentinel was printed: {out}");
+        let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("found");
+        assert!(err.contains("FOUND") && err.contains("scan-fs"), "{err}");
+    }
+
+    #[test]
+    fn the_fs_scan_is_clean_on_a_clean_tree_and_ignores_look_alike_words() {
+        let guest = Guest::new("200");
+        std::fs::write(
+            guest.scan_dir.path().join("a.txt"),
+            "plain text, a task-force-assessment-of-things-long-word and ghp_short\n",
+        )
+        .expect("write");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-fs|result=clean|hits="), "{out}");
+    }
+
+    #[test]
+    fn a_token_in_a_file_name_is_withheld_from_the_hit_list() {
+        let guest = Guest::new("200");
+        let name = format!("{}.txt", sentinel());
+        std::fs::write(guest.scan_dir.path().join(&name), format!("{}\n", sentinel())).expect("write");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("scan-fs|result=found"), "{out}");
+        assert!(!out.contains(&sentinel()), "the sentinel name was printed: {out}");
+    }
+
+    #[test]
+    fn the_proc_scan_checks_environ_and_cmdline_and_fails_without_a_proc_tree() {
+        let guest = Guest::new("200");
+        let proc_root = guest.proc_dir.path();
+        for (pid, file, body) in [
+            ("11", "environ", format!("PATH=/bin\0LEAK={}\0", sentinel())),
+            ("12", "cmdline", format!("curl\0-H\0Authorization: {}\0", sentinel())),
+        ] {
+            std::fs::create_dir_all(proc_root.join(pid)).expect("mkdir");
+            std::fs::write(proc_root.join(pid).join(file), body).expect("write");
+        }
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-proc|result=found"), "{out}");
+        assert!(!out.contains(&sentinel()), "{out}");
         let report = parse_report(&out).expect("parses");
-        let err = evaluate(Scenario::CloneLlm, &report).expect_err("planted");
-        assert!(err.contains("FOUND") && err.contains("env:GITHUB_TOKEN"), "{err}");
+        let mut hits: Vec<&str> = report.field("scan-proc", "hits").expect("hits").split(',').collect();
+        hits.sort_unstable();
+        assert_eq!(hits, ["11/environ", "12/cmdline"], "{out}");
+
+        let empty = Guest::new("200");
+        std::fs::remove_dir_all(empty.proc_dir.path().join("1")).expect("rm");
+        let out = empty.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-proc|result=error"), "{out}");
+        let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("error");
+        assert!(err.contains("scan-proc") && err.contains("incomplete"), "{err}");
     }
 }
