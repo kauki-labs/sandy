@@ -256,12 +256,16 @@ pub fn llm_proxy_env(addr: SocketAddr, existing_keys: impl Fn(&str) -> bool) -> 
         ("GOOGLE_GEMINI_BASE_URL", format!("http://{addr}/gemini")),
         ("OPENROUTER_BASE_URL", format!("http://{addr}/openrouter/api/v1")),
     ];
-    for key in [
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "GEMINI_API_KEY",
-        "OPENROUTER_API_KEY",
-    ] {
+    // Use `ANTHROPIC_AUTH_TOKEN` rather than `ANTHROPIC_API_KEY` for the Anthropic placeholder:
+    // headless Claude Code (`claude-agent-acp`) rejects an unapproved `ANTHROPIC_API_KEY`
+    // ("Not logged in"), while `ANTHROPIC_AUTH_TOKEN` routes through `ANTHROPIC_BASE_URL` as a
+    // Bearer header that `sandy-egress-proxy` replaces with the real host credential. Official
+    // Anthropic SDKs accept `ANTHROPIC_AUTH_TOKEN` too. Skip injecting if either variable is
+    // already present so an explicit caller choice never creates a dual-auth conflict.
+    if !existing_keys("ANTHROPIC_AUTH_TOKEN") && !existing_keys("ANTHROPIC_API_KEY") {
+        vars.push(("ANTHROPIC_AUTH_TOKEN", LLM_PROXY_PLACEHOLDER_KEY.to_string()));
+    }
+    for key in ["OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"] {
         if !existing_keys(key) {
             vars.push((key, LLM_PROXY_PLACEHOLDER_KEY.to_string()));
         }
@@ -942,6 +946,16 @@ mod tests {
             with_env.contains(&format!("ANTHROPIC_BASE_URL=http://{llm_addr}/anthropic")),
             "{with_env}"
         );
+        if std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_none() && std::env::var_os("ANTHROPIC_API_KEY").is_none() {
+            assert!(
+                with_env.contains(&format!("ANTHROPIC_AUTH_TOKEN={LLM_PROXY_PLACEHOLDER_KEY}\n")),
+                "{with_env}"
+            );
+            assert!(
+                !with_env.contains(&format!("ANTHROPIC_API_KEY={LLM_PROXY_PLACEHOLDER_KEY}\n")),
+                "{with_env}"
+            );
+        }
         assert!(
             with_env.contains(&format!("OPENAI_BASE_URL=http://{llm_addr}/openai/v1")),
             "{with_env}"
