@@ -105,6 +105,8 @@ tokio = { workspace = true, features = [
   "process",
 ] }
 uuid.workspace = true
+# `live_proxy_credential` reads a certificate's SANs, issuer and validity to check stolen-cert fixtures.
+x509-parser.workspace = true
 # Wipes the identity command's output (the client key) on drop.
 zeroize.workspace = true
 # Raw terminal mode for `sandy daemon attach` (#327): local stdin must be

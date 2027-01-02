@@ -2496,6 +2496,7 @@ dependencies = [
  "tiny_http",
  "tokio",
  "uuid",
+ "x509-parser",
  "zeroize",
 ]
 

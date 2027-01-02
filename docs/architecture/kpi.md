@@ -194,6 +194,26 @@ cargo nextest run -p sandy-cli --features live -E 'not binary(~remote_host)'
 
 or run them deliberately with those two variables set.
 
+### Proxy credential chain (#1011)
+
+`live_proxy_credential` runs the chain end to end against a hosted broker: operator certificate, `sandy --broker`,
+broker, executor, guest behind the egress proxy. Its module docs (`crates/sandy-cli/src/bin/live_proxy_credential/`)
+list every variable and what each scenario proves. It needs `SANDY_LIVE=1` and never runs in the default nextest run.
+The identity command runs once (one browser login); every job shares that certificate and one guest image.
+
+```sh
+cargo build -p sandy-cli --bin sandy --bin live_proxy_credential
+SANDY_LIVE=1 target/debug/live_proxy_credential --quick   # refusal and bypass, under a minute warm
+SANDY_LIVE=1 target/debug/live_proxy_credential           # all six
+```
+
+- `revocation` needs `SANDY_LIVE_REVOKE_CMD`, `SANDY_LIVE_RESTORE_CMD` (they remove and restore a dedicated test
+  operator's broker record and restart the broker) and that operator's certificate in `SANDY_LIVE_REVOKE_IDENTITY_DIR`.
+  It runs last and alone; the restart drops every open broker connection.
+- `stolen-cert` reads `SANDY_LIVE_STOLEN_DIR/<case>/{cert,key}.pem` for `other-operator`, `runner`, `sibling-issuer`
+  (an operator URI from a CA the broker does not trust), `expired` and `two-uris`; test-issued certificates only.
+- Exit `0` only when every selected scenario passed; `4` when nothing failed but a scenario was skipped.
+
 ## Planned: egress proxy
 
 The parity gate for the NIC-less guest with a vsock host proxy

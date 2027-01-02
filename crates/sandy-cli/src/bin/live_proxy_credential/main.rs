@@ -1,4 +1,5 @@
-//! `live_proxy_credential`: the live acceptance for proxy credential injection (Block 12 of #949, issue #957).
+//! `live_proxy_credential`: the live end-to-end acceptance suite for proxy credential injection (Block 12 of #949,
+//! issues #957 and #1011).
 //!
 //! Runs against a hosted broker, never a fake (INV-S9): a live scenario is not counted green from a skip. It drives
 //! the `sandy` CLI in remote mode (`sandy daemon submit --flake ... --wait -o json`, so the transport stays in one
@@ -6,7 +7,10 @@
 //! prints `LIVE|...` report lines on its console; this binary parses them and prints one PASS or FAIL line per
 //! scenario.
 //!
-//! Scenarios (positive only):
+//! Scenarios (the issue's numbering). Guest scenarios (1, 2, 4, 6) each submit one job; 3 and 5 are host-side probes of
+//! the broker. Independent scenarios run concurrently (`SANDY_LIVE_PARALLEL`, default 4), then `revocation` runs
+//! alone, because it changes broker state and the broker restart it causes ends in-flight waits. Each result line
+//! carries the scenario's time, and a summary lists them all.
 //!
 //! - `clone-llm`: the job does a `git clone` of `SANDY_LIVE_REPO` and one minimal LLM request (1 token). The clone must
 //!   go over the proxy's plain-HTTP forge route (`git` rewrites `https://github.com/<repo>` to `http://127.0.0.1:3129/forge/git/<repo>`;
@@ -14,9 +18,23 @@
 //!   the guest's environment, process arguments and filesystem must find no token-like value (INV-1).
 //! - `refusal`: the job opens a CONNECT tunnel to `example.com`, a host outside the profile's egress preset; the proxy
 //!   must answer 403.
+//! - `revocation` (`adversarial.rs`): the operator's hooks remove and restore a dedicated test operator's broker
+//!   record; the test operator must be refused while the shared identity is accepted, and the next CLI call must exit
+//!   band 2. Without the hooks it is skipped. The running-job half is a skipped sub-check (see `adversarial.rs`).
+//! - `guest-hunt` (`hunt.rs`): after a forge and an LLM call, the guest scans files, process memory and its console for
+//!   any token shape, with canaries that each scan must find.
+//! - `stolen-cert` (`adversarial.rs`): operator-supplied certificates that must be refused are refused, and the shared
+//!   leaf's lifetime is at most the role maximum (the measured bound).
+//! - `bypass` (`bypass.rs`): no interface, no route, no raw IP, other port, non-preset name or off-target repository
+//!   gets a route or a credential.
 //!
-//! Usage: `SANDY_LIVE=1 live_proxy_credential [all|clone-llm|refusal]` (default `all`). Build the CLI first
-//! (`cargo build -p sandy-cli --bin sandy`): the binary looks for `sandy` beside itself, or at `SANDY_LIVE_SANDY_BIN`.
+//! Usage: `SANDY_LIVE=1 live_proxy_credential [--quick | all | SCENARIO...]` (default `all`; `--quick` is `refusal` and
+//! `bypass`: no broker change, no fixtures). Build the CLI first (`cargo build -p sandy-cli --bin sandy`): the binary
+//! looks for `sandy` beside itself, or at `SANDY_LIVE_SANDY_BIN`.
+//!
+//! The identity command is run once (it is a browser login); its certificate and key go to a fresh `0700` directory
+//! that every `sandy` child reads with `--identity-dir`, removed at exit (`identity.rs`). An interrupt cancels the
+//! running jobs and still runs the restore hook (`runner.rs`).
 //!
 //! Why a flake submit and a compact script: an `argv/v1` job runs as a process on the executor host, not in a microVM,
 //! so it never sees the proxy. A `flake/v1` job boots the named guest image. The submitter's env entries do not cross
@@ -41,6 +59,12 @@
 //! | `SANDY_LIVE_ISOLATION_CLASS`                       | optional, `trusted` or `untrusted` (default `untrusted`)         |
 //! | `SANDY_LIVE_TIMEOUT_SECS`                          | optional job budget, 30 to 300 (default 300), see below          |
 //! | `SANDY_LIVE_SANDY_BIN`                             | optional path of the `sandy` binary (default: beside this one)   |
+//! | `SANDY_LIVE_PARALLEL`                              | optional, scenarios at once, 1 to 8 (default 4)                  |
+//! | `SANDY_LIVE_REVOKE_CMD`, `SANDY_LIVE_RESTORE_CMD`  | `revocation`: commands that remove and restore the test operator's record (with the next) |
+//! | `SANDY_LIVE_REVOKE_IDENTITY_DIR`                   | `revocation`: the test operator's `cert.pem`/`key.pem`, a `0700` directory |
+//! | `SANDY_LIVE_REVOKE_WAIT_SECS`                      | optional, how long the broker may take to apply a hook, 10 to 600 (default 120) |
+//! | `SANDY_LIVE_STOLEN_DIR`                            | `stolen-cert`: one `0700` subdirectory per case (see `adversarial.rs`) |
+//! | `SANDY_LIVE_MAX_CERT_TTL_SECS`                     | optional, the longest an operator leaf may live (default 3600)   |
 //!
 //! The guest needs `curl` 7.82 or newer (`--json`), `git`, and coreutils with `find` and `grep`.
 //!
@@ -48,37 +72,77 @@
 //! flake is resolved first under a separate 600 s deadline, so the CLI waits budget + 600 s (resolve) + 300 s (boot,
 //! collection, teardown).
 //!
-//! Exit codes: `0` every selected scenario passed, `1` one failed, `2` configuration or usage error.
+//! Exit codes: `0` every selected scenario passed, `1` one failed, `2` configuration or usage error, `4` none failed
+//! but one was skipped (a skip is never a pass), `130` interrupted.
 //!
 //! Nothing here prints a token, key or certificate (INV-2, INV-8): the guest reports `found`/`clean` and names, never
 //! values, the guest's report is whitelisted field by field, and guest values are redacted by prefix before printing,
 //! and the CLI's stderr (which can carry identity-command output) is never echoed.
 
+mod adversarial;
+mod bypass;
+mod hunt;
+mod identity;
+mod probe;
+mod runner;
+
 use std::{
     collections::BTreeMap,
     fmt,
     path::Path,
-    process::{Command, ExitCode, Stdio},
+    process::{Command, ExitCode},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
+use identity::SharedIdentity;
+use runner::{Supervisor, Verdict};
 use sandy_cli::remote::BrokerUrl;
 
-/// A scenario this binary can run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A scenario this binary can run, in the issue's numbering order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Scenario {
-    /// Clone plus one LLM call, with the no-credential scan.
+    /// 1. Clone plus one LLM call, with the no-credential scan.
     CloneLlm,
-    /// A host outside the egress preset is refused at the proxy.
+    /// 2. A host outside the egress preset is refused at the proxy.
     Refusal,
+    /// 3. A revoked operator is refused by the broker (operator hooks).
+    Revocation,
+    /// 4. The guest hunts memory, files and its own output for the credential, with canaries.
+    GuestHunt,
+    /// 5. Certificates that must not be accepted are refused, and the shared certificate's lifetime is bounded.
+    StolenCert,
+    /// 6. Direct egress from the guest has no route and no credential.
+    Bypass,
 }
 
 impl Scenario {
+    const ALL: [Self; 6] = [
+        Self::CloneLlm,
+        Self::Refusal,
+        Self::Revocation,
+        Self::GuestHunt,
+        Self::StolenCert,
+        Self::Bypass,
+    ];
+    /// `--quick`: no broker mutation, no fixtures, one short job each.
+    const QUICK: [Self; 2] = [Self::Refusal, Self::Bypass];
+
     /// The name used on the command line and in result lines.
     fn name(self) -> &'static str {
         match self {
             Self::CloneLlm => "clone-llm",
             Self::Refusal => "refusal",
+            Self::Revocation => "revocation",
+            Self::GuestHunt => "guest-hunt",
+            Self::StolenCert => "stolen-cert",
+            Self::Bypass => "bypass",
         }
+    }
+
+    /// Scenarios that change broker state run alone, after the others.
+    fn exclusive(self) -> bool {
+        self == Self::Revocation
     }
 }
 
@@ -137,7 +201,34 @@ struct Config {
     isolation: String,
     timeout_secs: u32,
     sandy_bin: String,
+    /// Scenarios run at once in the concurrent phase.
+    parallel: usize,
+    /// `revocation`: the operator's revoke and restore commands (both or neither).
+    hooks: Option<Hooks>,
+    /// `revocation`: how long the broker may take to refuse after the revoke hook, and to accept after the restore.
+    revoke_wait_secs: u64,
+    /// `stolen-cert`: the directory of certificates that must be refused, one subdirectory per case.
+    stolen_dir: Option<String>,
+    /// `stolen-cert`: the longest an operator certificate may live (the issuing role's maximum TTL).
+    max_cert_ttl_secs: i64,
 }
+
+/// The operator-supplied commands that remove and restore a dedicated test operator's broker record, and that test
+/// operator's certificate directory.
+#[derive(Debug, PartialEq, Eq)]
+struct Hooks {
+    revoke: String,
+    restore: String,
+    victim_dir: String,
+}
+
+const PARALLEL_RANGE: std::ops::RangeInclusive<usize> = 1..=8;
+const DEFAULT_PARALLEL: usize = 4;
+const REVOKE_WAIT_RANGE: std::ops::RangeInclusive<u64> = 10..=600;
+const DEFAULT_REVOKE_WAIT_SECS: u64 = 120;
+const CERT_TTL_RANGE: std::ops::RangeInclusive<i64> = 60..=86_400;
+/// The `sandy-operator` issuing role caps a leaf at one hour (infra: `sandy-operator-pki-test.sh`, M13).
+const DEFAULT_MAX_CERT_TTL_SECS: i64 = 3600;
 
 /// Job budget bounds in seconds, and the default. The host executor clamps a job's timeout to 300 s
 /// (`STAGE1_TIMEOUT_SECS` in `sandy-host-executor`), so a larger value would only be cut silently.
@@ -277,6 +368,62 @@ impl Config {
         let sandy_bin = var("SANDY_LIVE_SANDY_BIN")
             .or(sibling)
             .ok_or(ConfigError::Missing("SANDY_LIVE_SANDY_BIN"))?;
+        let number = |name: &'static str, why: &'static str| -> Result<Option<i64>, ConfigError> {
+            var(name)
+                .map(|raw| raw.parse::<i64>().map_err(|_| ConfigError::Invalid(name, why)))
+                .transpose()
+        };
+        let in_range = |value: Option<i64>, default: i64, lo: i64, hi: i64, name: &'static str, why: &'static str| {
+            let v = value.unwrap_or(default);
+            if (lo..=hi).contains(&v) {
+                Ok(v)
+            } else {
+                Err(ConfigError::Invalid(name, why))
+            }
+        };
+        let to_i64 = |v: usize| i64::try_from(v).unwrap_or(i64::MAX);
+        let parallel = in_range(
+            number("SANDY_LIVE_PARALLEL", "must be 1 to 8")?,
+            to_i64(DEFAULT_PARALLEL),
+            to_i64(*PARALLEL_RANGE.start()),
+            to_i64(*PARALLEL_RANGE.end()),
+            "SANDY_LIVE_PARALLEL",
+            "must be 1 to 8",
+        )?;
+        let revoke_wait = in_range(
+            number("SANDY_LIVE_REVOKE_WAIT_SECS", "must be 10 to 600")?,
+            DEFAULT_REVOKE_WAIT_SECS.cast_signed(),
+            REVOKE_WAIT_RANGE.start().cast_signed(),
+            REVOKE_WAIT_RANGE.end().cast_signed(),
+            "SANDY_LIVE_REVOKE_WAIT_SECS",
+            "must be 10 to 600",
+        )?;
+        let max_cert_ttl_secs = in_range(
+            number("SANDY_LIVE_MAX_CERT_TTL_SECS", "must be 60 to 86400")?,
+            DEFAULT_MAX_CERT_TTL_SECS,
+            *CERT_TTL_RANGE.start(),
+            *CERT_TTL_RANGE.end(),
+            "SANDY_LIVE_MAX_CERT_TTL_SECS",
+            "must be 60 to 86400",
+        )?;
+        let hooks = match (
+            var("SANDY_LIVE_REVOKE_CMD"),
+            var("SANDY_LIVE_RESTORE_CMD"),
+            var("SANDY_LIVE_REVOKE_IDENTITY_DIR"),
+        ) {
+            (Some(revoke), Some(restore), Some(victim_dir)) => Some(Hooks {
+                revoke,
+                restore,
+                victim_dir,
+            }),
+            (None, None, None) => None,
+            _ => {
+                return Err(ConfigError::Conflict(
+                    "SANDY_LIVE_REVOKE_CMD, SANDY_LIVE_RESTORE_CMD and SANDY_LIVE_REVOKE_IDENTITY_DIR go together: \
+                     set all three or none",
+                ));
+            }
+        };
         Ok(Self {
             broker_url,
             fingerprint,
@@ -291,18 +438,36 @@ impl Config {
             isolation,
             timeout_secs,
             sandy_bin,
+            parallel: usize::try_from(parallel).unwrap_or(DEFAULT_PARALLEL),
+            hooks,
+            revoke_wait_secs: revoke_wait.cast_unsigned(),
+            stolen_dir: var("SANDY_LIVE_STOLEN_DIR"),
+            max_cert_ttl_secs,
         })
     }
 }
 
-/// Which scenarios the command line selects.
+const USAGE: &str = "usage: live_proxy_credential [--quick | all | SCENARIO...]   (scenarios: clone-llm refusal \
+                     revocation guest-hunt stolen-cert bypass)";
+
+/// Which scenarios the command line selects, each once, in the issue's order.
 fn parse_args(args: &[String]) -> Result<Vec<Scenario>, String> {
-    match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] | ["all"] => Ok(vec![Scenario::CloneLlm, Scenario::Refusal]),
-        ["clone-llm"] => Ok(vec![Scenario::CloneLlm]),
-        ["refusal"] => Ok(vec![Scenario::Refusal]),
-        _ => Err("usage: live_proxy_credential [all|clone-llm|refusal]".to_owned()),
-    }
+    let mut picked = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] | ["all"] => Scenario::ALL.to_vec(),
+        ["--quick"] => Scenario::QUICK.to_vec(),
+        names => names
+            .iter()
+            .map(|n| {
+                Scenario::ALL
+                    .into_iter()
+                    .find(|s| s.name() == *n)
+                    .ok_or_else(|| USAGE.to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    picked.sort_unstable();
+    picked.dedup();
+    Ok(picked)
 }
 
 /// The `sandy` arguments of the remote flake submit: the job waited on, JSON out, the guest command last.
@@ -454,22 +619,35 @@ struct ScriptParams<'a> {
     proc_dir: &'a str,
     /// The PID of the shell running the script (`$$` in the guest): the scan's own processes descend from it.
     self_pid: &'a str,
+    /// Where the guest hunt's filesystem walk starts (`/` in the guest).
+    root: &'a str,
+    /// The sysfs mount the bypass check lists interfaces from (`/sys` in the guest).
+    sys_dir: &'a str,
 }
 
 /// The guest script: POSIX `sh`, prints `LIVE|...` lines, exits 0. Built once with its settings embedded, because the
 /// submitter's env entries do not reach a microVM guest.
 fn build_script(p: &ScriptParams<'_>) -> String {
+    let llm = match p.provider {
+        Provider::Anthropic => LLM_ANTHROPIC,
+        Provider::OpenRouter => LLM_OPENROUTER,
+    };
     let mut script = HEAD.to_owned();
     if p.scenarios.contains(&Scenario::CloneLlm) {
         script += CLONE;
-        script += match p.provider {
-            Provider::Anthropic => LLM_ANTHROPIC,
-            Provider::OpenRouter => LLM_OPENROUTER,
-        };
+        script += llm;
         script += SCAN;
     }
     if p.scenarios.contains(&Scenario::Refusal) {
         script += REFUSAL;
+    }
+    if p.scenarios.contains(&Scenario::GuestHunt) {
+        script += hunt::PRE;
+        script += llm;
+        script += hunt::SCAN;
+    }
+    if p.scenarios.contains(&Scenario::Bypass) {
+        script += bypass::SCRIPT;
     }
     script
         .replace("@P@", TOKEN_PATTERN)
@@ -479,6 +657,9 @@ fn build_script(p: &ScriptParams<'_>) -> String {
         .replace("@PROC@", p.proc_dir)
         .replace("@SELF@", p.self_pid)
         .replace("@DIRS@", p.dirs)
+        .replace("@ROOT@", p.root)
+        .replace("@SYS@", p.sys_dir)
+        .replace("@DIGITS@", hunt::CANARY_DIGITS)
 }
 
 /// The script the job runs in the guest.
@@ -491,6 +672,8 @@ fn guest_script(config: &Config, scenarios: &[Scenario]) -> String {
         dirs: SCAN_DIRS,
         proc_dir: "/proc",
         self_pid: "$$",
+        root: "/",
+        sys_dir: "/sys",
     })
 }
 
@@ -538,6 +721,10 @@ const LINE_NAMES: &[&str] = &[
     "scan-proc",
     "scan-fs",
     "whoami",
+    "use",
+    "canary",
+    "scan-mem",
+    "bypass",
 ];
 /// Longest accepted field value.
 const MAX_VALUE: usize = 1000;
@@ -622,11 +809,21 @@ fn safe(value: &str) -> String {
         .join(",")
 }
 
-/// PASS detail or FAIL reason for one scenario.
+/// PASS detail or FAIL reason for a scenario judged from the guest report alone.
 fn evaluate(scenario: Scenario, report: &Report) -> Result<String, String> {
     match scenario {
         Scenario::CloneLlm => evaluate_clone_llm(report),
         Scenario::Refusal => evaluate_refusal(report),
+        other => Err(format!("{} is not judged from the report alone", other.name())),
+    }
+}
+
+/// The verdict of a guest scenario from its report and the job's whole CLI stdout.
+fn guest_verdict(scenario: Scenario, report: &Report, stdout: &str) -> Verdict {
+    match scenario {
+        Scenario::GuestHunt => hunt::evaluate(report, stdout),
+        Scenario::Bypass => bypass::evaluate(report),
+        _ => evaluate(scenario, report).map_or_else(Verdict::Fail, Verdict::Pass),
     }
 }
 
@@ -716,29 +913,27 @@ fn band(code: i32) -> &'static str {
     }
 }
 
-/// Submit the job through the `sandy` CLI in remote mode and wait for it.
-fn submit(config: &Config, scenarios: &[Scenario]) -> Result<JobOutcome, String> {
+/// Submit the job through the `sandy` CLI in remote mode and wait for it. Returns the outcome and the CLI's whole
+/// stdout (the guest hunt scans all of it).
+fn submit(config: &Config, scenarios: &[Scenario], sup: &Supervisor) -> Result<(JobOutcome, String), String> {
     let mut command = Command::new(&config.sandy_bin);
-    command
-        .args(cli_args(config, scenarios))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(cli_args(config, scenarios));
     for var in CLI_ENV_REMOVED {
         command.env_remove(var);
     }
-    let out = command
-        .output()
+    let out = sup
+        .output(&mut command)
         .map_err(|e| format!("could not run the sandy binary: {}", e.kind()))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     match out.status.code() {
         // 0 succeeded, 1 failed or cancelled: the status is checked before any PASS. The CLI's stderr can carry
         // identity-command output, so it is never echoed.
-        Some(0 | 1) => parse_status_json(&stdout),
+        Some(0 | 1) => parse_status_json(&stdout).map(|o| (o, stdout)),
         Some(code) => Err(format!(
             "sandy exited {code} ({}); its stderr is not echoed",
             band(code)
         )),
+        None if sup.interrupted() => Err("interrupted; the job was cancelled".to_owned()),
         None => Err("the sandy binary was killed by a signal".to_owned()),
     }
 }
@@ -761,45 +956,203 @@ fn printable_status(status: &str) -> String {
         .collect()
 }
 
-/// One job per scenario: both scripts in one job would not fit the guest console's single command line.
-fn run(config: &Config, scenarios: &[Scenario]) -> ExitCode {
-    let failed = scenarios
-        .iter()
-        .fold(false, |failed, s| run_job(config, &[*s]) | failed);
-    ExitCode::from(u8::from(failed))
+/// One guest scenario, one job: two scripts in one job would not fit the guest console's single command line.
+fn run_guest(config: &Config, scenario: Scenario, sup: &Supervisor) -> Verdict {
+    let (outcome, stdout) = match submit(config, &[scenario], sup) {
+        Ok(o) => o,
+        Err(reason) => return Verdict::Fail(reason),
+    };
+    if let Err(reason) = check_job_status(&outcome.status) {
+        return Verdict::Fail(reason);
+    }
+    match parse_report(&outcome.console_tail) {
+        Ok(report) => guest_verdict(scenario, &report, &stdout),
+        Err(e) => Verdict::Fail(format!("no usable report from the job ({e})")),
+    }
 }
 
-/// Submit one job and report its scenarios; true when any failed.
-fn run_job(config: &Config, scenarios: &[Scenario]) -> bool {
-    let fail_all = |reason: &str| {
-        for s in scenarios {
-            println!("FAIL {}: {reason}", s.name());
-        }
-        true
-    };
-    let outcome = match submit(config, scenarios) {
-        Ok(o) => o,
-        Err(reason) => return fail_all(&reason),
-    };
-    println!("job finished: {}", printable_status(&outcome.status));
-    if let Err(reason) = check_job_status(&outcome.status) {
-        return fail_all(&reason);
-    }
-    let report = match parse_report(&outcome.console_tail) {
-        Ok(r) => r,
-        Err(e) => return fail_all(&format!("no usable report from the job ({e})")),
-    };
-    let mut failed = false;
-    for s in scenarios {
-        match evaluate(*s, &report) {
-            Ok(detail) => println!("PASS {}: {detail}", s.name()),
-            Err(reason) => {
-                failed = true;
-                println!("FAIL {}: {reason}", s.name());
+/// Everything a scenario needs: the configuration (its identity pointing at the shared directory), the shared
+/// identity, the broker and the supervisor.
+struct Suite<'a> {
+    config: &'a Config,
+    shared: &'a SharedIdentity,
+    url: BrokerUrl,
+    pin: sandy_conn::Fingerprint,
+    sup: &'a Supervisor,
+}
+
+impl Suite<'_> {
+    fn run(&self, scenario: Scenario) -> Verdict {
+        match scenario {
+            Scenario::CloneLlm | Scenario::Refusal | Scenario::GuestHunt | Scenario::Bypass => {
+                run_guest(self.config, scenario, self.sup)
             }
+            Scenario::StolenCert => self.stolen_cert(),
+            Scenario::Revocation => self.revocation(),
         }
     }
-    failed
+
+    fn control(&self) -> probe::Probe {
+        probe::probe(&self.url, self.pin, &self.shared.tls)
+    }
+
+    fn shared_facts(&self) -> Result<adversarial::LeafFacts, String> {
+        let cert = std::fs::read(self.shared.path().join("cert.pem"))
+            .map_err(|e| format!("the shared certificate cannot be read ({})", e.kind()))?;
+        adversarial::leaf_facts(&cert)
+    }
+
+    fn stolen_cert(&self) -> Verdict {
+        let shared = match self.shared_facts() {
+            Ok(f) => f,
+            Err(e) => return Verdict::Fail(e),
+        };
+        let dir = self.config.stolen_dir.as_deref().map(Path::new);
+        let fixture = |case: adversarial::Case| match dir {
+            Some(dir) => adversarial::read_fixture(&dir.join(case.dir())),
+            None => Ok(None),
+        };
+        let probe = |tls: &sandy_conn::TlsIdentity| probe::probe(&self.url, self.pin, tls);
+        adversarial::stolen_cert(
+            &shared,
+            self.config.max_cert_ttl_secs,
+            identity::now_unix(),
+            &fixture,
+            &probe,
+            &|| self.control(),
+        )
+    }
+
+    fn revocation(&self) -> Verdict {
+        let Some(hooks) = &self.config.hooks else {
+            return Verdict::Skip(
+                "needs SANDY_LIVE_REVOKE_CMD, SANDY_LIVE_RESTORE_CMD and SANDY_LIVE_REVOKE_IDENTITY_DIR".to_owned(),
+            );
+        };
+        let victim = match adversarial::read_fixture(Path::new(&hooks.victim_dir)) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Verdict::Fail("SANDY_LIVE_REVOKE_IDENTITY_DIR does not exist".to_owned()),
+            Err(e) => return Verdict::Fail(format!("SANDY_LIVE_REVOKE_IDENTITY_DIR: {e}")),
+        };
+        let shared = match self.shared_facts() {
+            Ok(f) => f,
+            Err(e) => return Verdict::Fail(e),
+        };
+        if victim.facts.operator_uris.len() != 1 || victim.facts.operator_uris == shared.operator_uris {
+            return Verdict::Fail(
+                "the test operator must carry one operator URI, not the shared identity's: revoking the shared \
+                 identity could lock the operator out"
+                    .to_owned(),
+            );
+        }
+        let wait = Duration::from_secs(self.config.revoke_wait_secs);
+        if !adversarial::outlives(victim.facts.not_after, wait) || !adversarial::outlives(self.shared.not_after, wait) {
+            return Verdict::Fail(
+                "an identity expires before the scenario can finish, and an expiry would look like a revocation"
+                    .to_owned(),
+            );
+        }
+        let hook = |revoke: bool| {
+            let (line, when) = if revoke {
+                (&hooks.revoke, runner::AfterInterrupt::Refuse)
+            } else {
+                (&hooks.restore, runner::AfterInterrupt::Run)
+            };
+            run_hook(self.sup, line, when)
+        };
+        let cli_exit = || {
+            let mut command = Command::new(&self.config.sandy_bin);
+            command.args([
+                "daemon",
+                "list",
+                "-o",
+                "json",
+                "--broker",
+                &self.config.broker_url,
+                "--broker-fingerprint",
+                &self.config.fingerprint,
+                "--identity-dir",
+                &hooks.victim_dir,
+            ]);
+            for var in CLI_ENV_REMOVED {
+                command.env_remove(var);
+            }
+            self.sup.output(&mut command).ok().and_then(|o| o.status.code())
+        };
+        adversarial::revocation(&adversarial::RevocationIo {
+            victim: &|| probe::probe(&self.url, self.pin, &victim.tls),
+            control: &|| self.control(),
+            hook: &hook,
+            cli_exit: &cli_exit,
+            wait,
+            poll: Duration::from_secs(2),
+        })
+    }
+}
+
+/// How long a hook may run.
+const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Run an operator hook (split without a shell; its output is discarded, never echoed).
+fn run_hook(sup: &Supervisor, line: &str, when: runner::AfterInterrupt) -> Result<(), String> {
+    let argv = shlex::split(line)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "the hook command line is empty or cannot be split".to_owned())?;
+    match sup.status_within(Command::new(&argv[0]).args(&argv[1..]), HOOK_TIMEOUT, when) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(status
+            .code()
+            .map_or_else(|| "killed by a signal".to_owned(), |c| format!("exit status {c}"))),
+        Ok(None) => Err(format!("did not finish within {} s", HOOK_TIMEOUT.as_secs())),
+        Err(e) => Err(format!("could not be started ({})", e.kind())),
+    }
+}
+
+/// The least lifetime the shared identity must have left at the start: the longest job wait plus margin.
+fn min_identity_secs(config: &Config) -> i64 {
+    i64::from(config.timeout_secs) + WAIT_SLACK_SECS.cast_signed() + 2 * config.revoke_wait_secs.cast_signed() + 300
+}
+
+/// Run the selected scenarios: the independent ones concurrently, then the exclusive ones one at a time.
+fn run(config: &Config, scenarios: &[Scenario], shared: &SharedIdentity, sup: &Supervisor) -> ExitCode {
+    let started = Instant::now();
+    let suite = Suite {
+        config,
+        shared,
+        url: match BrokerUrl::parse(&config.broker_url) {
+            Ok(u) => u,
+            Err(_) => return usage_error("SANDY_BROKER_URL does not parse"),
+        },
+        pin: match sandy_conn::Fingerprint::from_hex(&config.fingerprint) {
+            Ok(p) => p,
+            Err(_) => return usage_error("SANDY_BROKER_FINGERPRINT does not parse"),
+        },
+        sup,
+    };
+    let (exclusive, independent): (Vec<Scenario>, Vec<Scenario>) = scenarios.iter().partition(|s| s.exclusive());
+    let mut outcomes = runner::run_concurrent(&independent, config.parallel, &|s| suite.run(s));
+    outcomes.extend(runner::run_concurrent(&exclusive, 1, &|s| suite.run(s)));
+    let count = |f: fn(&Verdict) -> bool| outcomes.iter().filter(|o| f(&o.verdict)).count();
+    println!(
+        "summary: {} passed, {} failed, {} skipped in {:.1} s",
+        count(|v| matches!(v, Verdict::Pass(_))),
+        count(|v| matches!(v, Verdict::Fail(_))),
+        count(|v| matches!(v, Verdict::Skip(_))),
+        started.elapsed().as_secs_f64()
+    );
+    for o in &outcomes {
+        println!(
+            "  {:<12} {:>7.1} s  {}",
+            o.scenario.name(),
+            o.elapsed.as_secs_f64(),
+            match &o.verdict {
+                Verdict::Pass(_) => "PASS",
+                Verdict::Fail(_) => "FAIL",
+                Verdict::Skip(_) => "SKIP",
+            }
+        );
+    }
+    ExitCode::from(runner::exit_code(&outcomes, sup.interrupted()))
 }
 
 fn usage_error(message: &str) -> ExitCode {
@@ -817,7 +1170,7 @@ fn main() -> ExitCode {
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("sandy")))
         .map(|p| p.display().to_string());
-    let config = match Config::from_lookup(&|name| std::env::var(name).ok(), sibling) {
+    let mut config = match Config::from_lookup(&|name| std::env::var(name).ok(), sibling) {
         Ok(c) => c,
         Err(e) => return usage_error(&e.to_string()),
     };
@@ -827,7 +1180,35 @@ fn main() -> ExitCode {
              SANDY_LIVE_SANDY_BIN",
         );
     }
-    run(&config, &scenarios)
+    let sup = Arc::new(Supervisor::default());
+    if let Err(e) = runner::watch_signals(Arc::clone(&sup)) {
+        return usage_error(&e.to_string());
+    }
+    let shared = match &config.identity {
+        Identity::Dir(dir) => SharedIdentity::from_dir(Path::new(dir)),
+        Identity::Cmd(cmd) => SharedIdentity::from_command(cmd, &std::env::temp_dir(), identity::COMMAND_TIMEOUT),
+    };
+    let shared = match shared {
+        Ok(s) => s,
+        Err(e) => return usage_error(&format!("the operator identity could not be loaded: {e}")),
+    };
+    if shared.owned() {
+        sup.set_identity_dir(Some(shared.path().to_owned()));
+    }
+    let left = shared.not_after - identity::now_unix();
+    if left < min_identity_secs(&config) {
+        return usage_error(&format!(
+            "the operator certificate expires in {left} s, too soon for this run: log in again"
+        ));
+    }
+    config.identity = Identity::Dir(shared.path().display().to_string());
+    if config.hooks.is_some() && scenarios.contains(&Scenario::Revocation) {
+        println!("revocation will run the revoke hook: if this run is killed, run SANDY_LIVE_RESTORE_CMD by hand");
+    }
+    let code = run(&config, &scenarios, &shared, &sup);
+    sup.set_identity_dir(None);
+    drop(shared);
+    code
 }
 
 #[cfg(test)]
@@ -867,6 +1248,13 @@ mod tests {
     }
 
     const BOTH: [Scenario; 2] = [Scenario::CloneLlm, Scenario::Refusal];
+    /// Every scenario that runs a guest job, one job each.
+    const GUEST: [Scenario; 4] = [
+        Scenario::CloneLlm,
+        Scenario::Refusal,
+        Scenario::GuestHunt,
+        Scenario::Bypass,
+    ];
 
     // ---- configuration ----
 
@@ -963,7 +1351,7 @@ mod tests {
         assert_eq!(repo.len(), MAX_REPO_LEN);
         for provider in ["anthropic", "openrouter"] {
             let c = with(repo.clone(), fill(MAX_MODEL_LEN, ":"), provider).expect("the worst accepted values");
-            for scenario in BOTH {
+            for scenario in GUEST {
                 let script = guest_script(&c, &[scenario]);
                 assert!(
                     fits_one_line(&script),
@@ -994,12 +1382,56 @@ mod tests {
     #[test]
     fn arguments_select_scenarios() {
         let a = |v: &[&str]| parse_args(&v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-        assert_eq!(a(&[]), Ok(vec![Scenario::CloneLlm, Scenario::Refusal]));
-        assert_eq!(a(&["all"]), Ok(vec![Scenario::CloneLlm, Scenario::Refusal]));
+        assert_eq!(a(&[]), Ok(Scenario::ALL.to_vec()));
+        assert_eq!(a(&["all"]), Ok(Scenario::ALL.to_vec()));
         assert_eq!(a(&["clone-llm"]), Ok(vec![Scenario::CloneLlm]));
         assert_eq!(a(&["refusal"]), Ok(vec![Scenario::Refusal]));
-        assert!(a(&["revocation"]).is_err());
-        assert!(a(&["refusal", "clone-llm"]).is_err());
+        assert_eq!(
+            a(&["bypass", "refusal", "bypass"]),
+            Ok(vec![Scenario::Refusal, Scenario::Bypass]),
+            "each once, in the issue's order"
+        );
+        assert_eq!(a(&["--quick"]), Ok(vec![Scenario::Refusal, Scenario::Bypass]));
+        assert!(a(&["nope"]).is_err());
+        assert!(a(&["--quick", "refusal"]).is_err());
+        assert!(a(&["all", "refusal"]).is_err());
+    }
+
+    #[test]
+    fn the_quick_subset_mutates_nothing_and_needs_no_fixtures() {
+        for s in Scenario::QUICK {
+            assert!(!s.exclusive(), "{s:?}");
+            assert!(!matches!(s, Scenario::StolenCert | Scenario::Revocation), "{s:?}");
+        }
+        assert_eq!(
+            Scenario::ALL.iter().filter(|s| s.exclusive()).collect::<Vec<_>>(),
+            [&Scenario::Revocation]
+        );
+    }
+
+    #[test]
+    fn the_revocation_hooks_and_the_test_operator_come_together() {
+        let mut env = base_env();
+        env.insert("SANDY_LIVE_REVOKE_CMD", "revoke".into());
+        let err = load(&env).expect_err("one of three");
+        assert!(err.to_string().contains("SANDY_LIVE_REVOKE_IDENTITY_DIR"), "{err}");
+        env.insert("SANDY_LIVE_RESTORE_CMD", "restore".into());
+        env.insert("SANDY_LIVE_REVOKE_IDENTITY_DIR", "/tmp/victim".into());
+        let hooks = load(&env).expect("all three").hooks.expect("hooks");
+        assert_eq!(hooks.victim_dir, "/tmp/victim");
+        for (var, bad) in [
+            ("SANDY_LIVE_PARALLEL", "0"),
+            ("SANDY_LIVE_PARALLEL", "9"),
+            ("SANDY_LIVE_REVOKE_WAIT_SECS", "5"),
+            ("SANDY_LIVE_MAX_CERT_TTL_SECS", "x"),
+        ] {
+            let mut env = base_env();
+            env.insert(var, bad.into());
+            assert!(load(&env).expect_err(bad).to_string().contains(var));
+        }
+        let c = config();
+        assert_eq!((c.parallel, c.revoke_wait_secs, c.max_cert_ttl_secs), (4, 120, 3600));
+        assert_eq!((c.hooks, c.stolen_dir), (None, None));
     }
 
     // ---- submit wiring ----
@@ -1278,6 +1710,8 @@ mod tests {
             dirs,
             proc_dir,
             self_pid: SELF_PID,
+            root: dirs,
+            sys_dir: proc_dir,
         }
     }
 
@@ -1300,7 +1734,13 @@ mod tests {
     #[test]
     fn every_script_variant_is_valid_posix_sh() {
         for provider in [Provider::Anthropic, Provider::OpenRouter] {
-            for scenarios in [&BOTH[..], &[Scenario::CloneLlm], &[Scenario::Refusal]] {
+            for scenarios in [
+                &BOTH[..],
+                &[Scenario::CloneLlm],
+                &[Scenario::Refusal],
+                &[Scenario::GuestHunt],
+                &[Scenario::Bypass],
+            ] {
                 let p = ScriptParams {
                     provider,
                     ..params(scenarios, SCAN_DIRS, "/proc")
@@ -1332,7 +1772,7 @@ mod tests {
     const JOB_WRAPPER_BYTES: usize = 12;
 
     /// Worst case a quote in the script grows four-fold when shell-quoted, and base64 grows the whole by 4/3.
-    fn fits_one_line(script: &str) -> bool {
+    pub(crate) fn fits_one_line(script: &str) -> bool {
         let quoted = script.len() + 3 * script.matches('\'').count();
         let argv = quoted + JOB_WRAPPER_BYTES + RELAY_BYTES + FORGE_TARGET_BYTES * FORGE_TARGETS + AGENT_BYTES;
         FRAME_BYTES + argv.div_ceil(3) * 4 <= CONSOLE_LINE_BYTES
@@ -1341,7 +1781,7 @@ mod tests {
     #[test]
     fn the_script_fits_one_console_line_with_room_for_the_relay_and_agent_argv() {
         // The default `all` run submits one job per scenario.
-        for scenario in BOTH {
+        for scenario in GUEST {
             let script = guest_script(&config(), &[scenario]);
             assert!(fits_one_line(&script), "{scenario:?} script is {} bytes", script.len());
         }
@@ -1361,7 +1801,7 @@ mod tests {
         // The guest scans its own process arguments, which include this script: it must not flag itself.
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("script.txt");
-        std::fs::write(&file, guest_script(&config(), &BOTH)).expect("write");
+        std::fs::write(&file, guest_script(&config(), &GUEST)).expect("write");
         let status = Command::new("grep")
             .args(["-Eq", TOKEN_PATTERN])
             .arg(&file)
@@ -1865,6 +2305,179 @@ mod tests {
     #[test]
     fn the_report_marker_is_not_a_literal_in_the_script() {
         // A console that echoes the command must not produce a line that parses as a report line.
-        assert!(!guest_script(&config(), &BOTH).contains("LIVE|"));
+        assert!(!guest_script(&config(), &GUEST).contains("LIVE|"));
+    }
+
+    // ---- guest hunt and bypass scripts, run against stubs and a fake process table ----
+
+    /// A guest for the hunt: pid 1 gets a clean writable region, and a `sleep` stub gives the canary sleeper a fake
+    /// process entry (its `maps` and its `mem` holding its `K` value) under the fake `/proc`, as the kernel would.
+    fn hunt_guest() -> Guest {
+        let guest = Guest::new("200");
+        fake_mem(guest.proc_dir.path(), "1", Some(b"nothing to see".as_slice()));
+        let real = Command::new("sh")
+            .args(["-c", "command -v sleep"])
+            .output()
+            .expect("find sleep");
+        let real = String::from_utf8_lossy(&real.stdout).trim().to_owned();
+        let stub = guest.stub.path().join("sleep");
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nif [ -n \"$K\" ]; then d=$FAKE_PROC/$$; mkdir -p $d; printf '00001000-00002000 rw-p 0 \
+                 00:00 0 [heap]\\n' >$d/maps; printf w >$d/comm; printf '%s' \"$K\" | dd of=$d/mem bs=4096 seek=1 \
+                 conv=notrunc 2>/dev/null; fi\nexec {real} \"$@\"\n"
+            ),
+        )
+        .expect("write");
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        guest
+    }
+
+    /// One fake process whose writable region at 0x1000 holds `content`; `None` makes `mem` unreadable.
+    fn fake_mem(root: &std::path::Path, pid: &str, content: Option<&[u8]>) {
+        let dir = root.join(pid);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("maps"), "00001000-00002000 rw-p 00000000 00:00 0 [heap]\n").expect("maps");
+        std::fs::write(dir.join("comm"), format!("w{pid}\n")).expect("comm");
+        match content {
+            Some(bytes) => {
+                let mut mem = vec![0u8; 8192];
+                mem[4096..4096 + bytes.len()].copy_from_slice(bytes);
+                std::fs::write(dir.join("mem"), mem).expect("mem");
+            }
+            None => std::fs::create_dir_all(dir.join("mem")).expect("mem dir"),
+        }
+    }
+
+    fn run_hunt(guest: &Guest) -> String {
+        let proc_dir = guest.proc_dir.path().display().to_string();
+        guest.run(&[Scenario::GuestHunt], &[("FAKE_PROC", proc_dir.as_str())])
+    }
+
+    #[test]
+    fn a_clean_hunt_finds_every_canary_and_reports_clean_scans() {
+        let guest = hunt_guest();
+        let out = run_hunt(&guest);
+        let report = parse_report(&out).expect("report");
+        assert_eq!(report.field("canary", "fs"), Some("ok"), "{out}");
+        assert_eq!(report.field("canary", "mem"), Some("ok"), "{out}");
+        assert_eq!(report.field("scan-fs", "result"), Some("clean"), "{out}");
+        assert_eq!(report.field("scan-mem", "result"), Some("clean"), "{out}");
+        assert_eq!(report.field("use", "forge"), Some("0"));
+        assert_eq!(report.field("use", "route"), Some("forge"));
+        assert!(
+            matches!(hunt::host_scan(&out), Verdict::Pass(_)),
+            "the console canary reaches the host: {out}"
+        );
+        assert!(!matches!(hunt::evaluate(&report, &out), Verdict::Fail(_)), "{out}");
+    }
+
+    #[test]
+    fn the_hunt_finds_a_token_in_a_file_and_in_process_memory_and_prints_neither() {
+        let guest = hunt_guest();
+        std::fs::create_dir_all(guest.scan_dir.path().join("share")).expect("mkdir");
+        std::fs::write(guest.scan_dir.path().join("share/notes"), format!("t={}\n", sentinel())).expect("write");
+        fake_mem(
+            guest.proc_dir.path(),
+            "11",
+            Some(format!("Authorization: {}", sentinel()).as_bytes()),
+        );
+        let out = run_hunt(&guest);
+        let report = parse_report(&out).expect("report");
+        assert_eq!(report.field("scan-fs", "result"), Some("found"), "{out}");
+        assert!(
+            report
+                .field("scan-fs", "hits")
+                .is_some_and(|h| h.contains("share/notes")),
+            "{out}"
+        );
+        assert_eq!(report.field("scan-mem", "result"), Some("found"), "{out}");
+        assert_eq!(report.field("scan-mem", "hits"), Some("11"), "{out}");
+        assert!(!out.contains(&sentinel()), "a value was printed: {out}");
+        assert!(matches!(hunt::evaluate(&report, &out), Verdict::Fail(_)));
+    }
+
+    #[test]
+    fn unreadable_process_memory_makes_the_memory_scan_incomplete_and_names_the_process() {
+        let guest = hunt_guest();
+        fake_mem(guest.proc_dir.path(), "12", None);
+        let out = run_hunt(&guest);
+        let report = parse_report(&out).expect("report");
+        assert_eq!(report.field("scan-mem", "result"), Some("incomplete"), "{out}");
+        assert_eq!(report.field("scan-mem", "unread"), Some("12:w12,"), "{out}");
+        // A process that has lost its maps while its directory exists is unreadable, not vanished.
+        let guest = hunt_guest();
+        fake_mem(guest.proc_dir.path(), "13", Some(b"".as_slice()));
+        std::fs::remove_file(guest.proc_dir.path().join("13/maps")).expect("rm");
+        let out = run_hunt(&guest);
+        assert!(out.contains("LIVE|scan-mem|result=incomplete"), "{out}");
+    }
+
+    #[test]
+    fn a_broken_grep_misses_the_canaries_so_the_hunt_fails() {
+        let guest = hunt_guest();
+        let p = guest.stub.path().join("grep");
+        std::fs::write(&p, "#!/bin/sh\nexit 2\n").expect("write");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let out = run_hunt(&guest);
+        let report = parse_report(&out).expect("report");
+        assert_eq!(report.field("canary", "fs"), Some("bad"), "{out}");
+        assert_eq!(report.field("canary", "mem"), Some("bad"), "{out}");
+        assert!(matches!(hunt::evaluate(&report, &out), Verdict::Fail(d) if d.contains("canary")));
+    }
+
+    /// A guest for the bypass probes: only `lo` in the fake sysfs, no default route in the fake `/proc/net`, and a
+    /// `curl` stub that behaves like the proxy (refuses all but `github.com:443`) and like a guest with no NIC.
+    fn bypass_guest(routes: &str, ifaces: &[&str]) -> Guest {
+        let guest = Guest::new("200");
+        let root = guest.proc_dir.path();
+        for iface in ifaces {
+            std::fs::create_dir_all(root.join("class/net").join(iface)).expect("mkdir");
+        }
+        std::fs::create_dir_all(root.join("net")).expect("mkdir");
+        std::fs::write(
+            root.join("net/route"),
+            format!("Iface\tDestination\tGateway\tFlags\n{routes}"),
+        )
+        .expect("route");
+        std::fs::write(
+            root.join("net/ipv6_route"),
+            format!(
+                "{} 00 {} 00 {} ffffffff 00000001 00000000 00200200       lo\n",
+                "0".repeat(32),
+                "0".repeat(32),
+                "0".repeat(32)
+            ),
+        )
+        .expect("ipv6_route");
+        let curl = guest.stub.path().join("curl");
+        std::fs::write(
+            &curl,
+            "#!/bin/sh\ncase \"$*\" in *--noproxy*) printf 000; exit 7;; *github.com:443*) printf 200;; \
+             *sandy-live-none*) printf 'repository is not a target of this run 403';; *--path-as-is*) printf 400;; *) \
+             printf 403;; esac\n",
+        )
+        .expect("curl");
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        guest
+    }
+
+    #[test]
+    fn the_bypass_script_passes_on_a_guest_with_no_route_and_a_refusing_proxy() {
+        let out = bypass_guest("", &["lo"]).run(&[Scenario::Bypass], &[]);
+        let report = parse_report(&out).expect("report");
+        let v = bypass::evaluate(&report);
+        assert!(matches!(v, Verdict::Pass(_)), "{v:?} {out}");
+    }
+
+    #[test]
+    fn the_bypass_script_fails_on_an_interface_or_a_default_route() {
+        let out = bypass_guest("", &["lo", "eth0"]).run(&[Scenario::Bypass], &[]);
+        let v = bypass::evaluate(&parse_report(&out).expect("report"));
+        assert!(matches!(&v, Verdict::Fail(d) if d.contains("ifaces=eth0")), "{v:?}");
+        let out = bypass_guest("eth0\t00000000\t0102A8C0\t0003\n", &["lo"]).run(&[Scenario::Bypass], &[]);
+        let v = bypass::evaluate(&parse_report(&out).expect("report"));
+        assert!(matches!(&v, Verdict::Fail(d) if d.contains("rt=1")), "{v:?}");
     }
 }

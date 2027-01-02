@@ -1,0 +1,433 @@
+//! Scenario scheduling, verdicts, timings, child-process supervision and the exit code.
+//!
+//! Children run in their own process group, so a terminal interrupt reaches only this binary; it forwards exactly one
+//! SIGTERM to each live child. One signal matters: `sandy daemon submit --wait` cancels its job on the first signal
+//! and exits at once on a second one, which would orphan the job. A second interrupt here removes the shared identity
+//! directory and exits without waiting for the children.
+
+use std::{
+    collections::BTreeSet,
+    io,
+    os::unix::process::CommandExt as _,
+    path::PathBuf,
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use crate::Scenario;
+
+/// What one scenario concluded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Every check of the scenario held.
+    Pass(String),
+    /// At least one check failed.
+    Fail(String),
+    /// Nothing failed, but a check could not run, so the property is not shown.
+    Skip(String),
+}
+
+impl Verdict {
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Pass(_) => "PASS",
+            Self::Fail(_) => "FAIL",
+            Self::Skip(_) => "SKIP",
+        }
+    }
+
+    fn detail(&self) -> &str {
+        match self {
+            Self::Pass(d) | Self::Fail(d) | Self::Skip(d) => d,
+        }
+    }
+
+    /// Combine sub-checks: any failure fails, else any skip skips, else pass. Details keep their order.
+    pub(crate) fn combine(parts: Vec<(&str, Self)>) -> Self {
+        let text = |filter: fn(&Self) -> bool| {
+            parts
+                .iter()
+                .filter(|(_, v)| filter(v))
+                .map(|(name, v)| format!("{name}: {}", v.detail()))
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        if parts.iter().any(|(_, v)| matches!(v, Self::Fail(_))) {
+            Self::Fail(text(|v| !matches!(v, Self::Pass(_))))
+        } else if parts.iter().any(|(_, v)| matches!(v, Self::Skip(_))) {
+            Self::Skip(text(|_| true))
+        } else {
+            Self::Pass(text(|_| true))
+        }
+    }
+}
+
+/// One scenario's verdict and how long it took.
+#[derive(Debug, Clone)]
+pub(crate) struct Outcome {
+    pub(crate) scenario: Scenario,
+    pub(crate) verdict: Verdict,
+    pub(crate) elapsed: Duration,
+}
+
+impl Outcome {
+    pub(crate) fn line(&self) -> String {
+        format!(
+            "{} {} ({:.1} s): {}",
+            self.verdict.word(),
+            self.scenario.name(),
+            self.elapsed.as_secs_f64(),
+            self.verdict.detail()
+        )
+    }
+}
+
+/// `0` every selected scenario passed, `1` one failed, `4` none failed but one was skipped, `130` interrupted. Not `3`:
+/// that is the CLI's retryable band, and a skip must not be retried as a transient fault.
+pub(crate) fn exit_code(outcomes: &[Outcome], interrupted: bool) -> u8 {
+    if interrupted {
+        130
+    } else if outcomes.iter().any(|o| matches!(o.verdict, Verdict::Fail(_))) {
+        1
+    } else if outcomes.iter().any(|o| matches!(o.verdict, Verdict::Skip(_))) {
+        4
+    } else {
+        0
+    }
+}
+
+/// Run `scenarios` with at most `limit` at a time, printing each result line as it lands. Results come back in the
+/// order given.
+pub(crate) fn run_concurrent(
+    scenarios: &[Scenario],
+    limit: usize,
+    run: &(dyn Fn(Scenario) -> Verdict + Sync),
+) -> Vec<Outcome> {
+    let permits = Semaphore::new(limit.max(1));
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = scenarios
+            .iter()
+            .map(|&scenario| {
+                let permits = &permits;
+                scope.spawn(move || {
+                    let _permit = permits.acquire();
+                    let started = Instant::now();
+                    let verdict = run(scenario);
+                    let outcome = Outcome {
+                        scenario,
+                        verdict,
+                        elapsed: started.elapsed(),
+                    };
+                    println!("{}", outcome.line());
+                    outcome
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .zip(scenarios)
+            .map(|(h, &scenario)| {
+                h.join().unwrap_or_else(|_| Outcome {
+                    scenario,
+                    verdict: Verdict::Fail("the scenario thread panicked".to_owned()),
+                    elapsed: Duration::ZERO,
+                })
+            })
+            .collect()
+    })
+}
+
+struct Semaphore {
+    free: Mutex<usize>,
+    ready: Condvar,
+}
+
+struct Permit<'a>(&'a Semaphore);
+
+impl Semaphore {
+    fn new(n: usize) -> Self {
+        Self {
+            free: Mutex::new(n),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) -> Permit<'_> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        while *free == 0 {
+            free = self.ready.wait(free).unwrap_or_else(PoisonError::into_inner);
+        }
+        *free -= 1;
+        Permit(self)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+/// Tracks live children so an interrupt can end them, and the identity directory so a second interrupt can remove it.
+#[derive(Default)]
+pub(crate) struct Supervisor {
+    pids: Mutex<BTreeSet<u32>>,
+    interrupted: AtomicBool,
+    identity_dir: Mutex<Option<PathBuf>>,
+}
+
+/// Whether a command may start after an interrupt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterInterrupt {
+    /// A scenario step: refused once interrupted.
+    Refuse,
+    /// Cleanup (the restore hook): runs regardless.
+    Run,
+}
+
+impl Supervisor {
+    pub(crate) fn interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::SeqCst)
+    }
+
+    /// Remember the shared identity directory for the second-interrupt path.
+    pub(crate) fn set_identity_dir(&self, dir: Option<PathBuf>) {
+        *self.identity_dir.lock().unwrap_or_else(PoisonError::into_inner) = dir;
+    }
+
+    /// First interrupt: SIGTERM every live child once. Later ones: remove the identity directory and exit.
+    pub(crate) fn on_signal(&self, code: i32) {
+        if self.interrupted.swap(true, Ordering::SeqCst) {
+            if let Some(dir) = self.identity_dir.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            eprintln!("live_proxy_credential: second interrupt; exiting without waiting for the jobs to cancel");
+            std::process::exit(code);
+        }
+        eprintln!("live_proxy_credential: interrupted; cancelling the running jobs");
+        let pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
+        for pid in pids.iter() {
+            if let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+            }
+        }
+    }
+
+    /// Start `command` in its own process group, registered for the interrupt.
+    fn spawn(&self, command: &mut Command, when: AfterInterrupt) -> io::Result<Child> {
+        let mut pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
+        if when == AfterInterrupt::Refuse && self.interrupted() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+        }
+        let child = command.process_group(0).spawn()?;
+        pids.insert(child.id());
+        Ok(child)
+    }
+
+    fn release(&self, pid: u32) {
+        self.pids.lock().unwrap_or_else(PoisonError::into_inner).remove(&pid);
+    }
+
+    /// Run `command` to completion and collect its output.
+    pub(crate) fn output(&self, command: &mut Command) -> io::Result<Output> {
+        let child = self.spawn(
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+            AfterInterrupt::Refuse,
+        )?;
+        let pid = child.id();
+        let out = child.wait_with_output();
+        self.release(pid);
+        out
+    }
+
+    /// Run `command` with its output discarded, killing its process group after `timeout`. `None` is a timeout.
+    pub(crate) fn status_within(
+        &self,
+        command: &mut Command,
+        timeout: Duration,
+        when: AfterInterrupt,
+    ) -> io::Result<Option<ExitStatus>> {
+        let mut child = self.spawn(
+            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()),
+            when,
+        )?;
+        let pid = child.id();
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) if Instant::now() >= deadline => {
+                    if let Some(group) = rustix::process::Pid::from_raw(pid.cast_signed()) {
+                        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                    }
+                    let _ = child.wait();
+                    break Ok(None);
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(e) => break Err(e),
+            }
+        };
+        self.release(pid);
+        status
+    }
+}
+
+/// Forward SIGINT and SIGTERM to `supervisor` from a background thread.
+pub(crate) fn watch_signals(supervisor: Arc<Supervisor>) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    let (ready_tx, ready_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut int), Ok(mut term)) = (signal(SignalKind::interrupt()), signal(SignalKind::terminate())) else {
+                let _ = ready_tx.send(false);
+                return;
+            };
+            let _ = ready_tx.send(true);
+            loop {
+                let code = tokio::select! {
+                    _ = int.recv() => 130,
+                    _ = term.recv() => 143,
+                };
+                supervisor.on_signal(code);
+            }
+        });
+    });
+    match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(true) => Ok(()),
+        _ => Err(io::Error::other("could not install the signal handlers")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    fn outcome(verdict: Verdict) -> Outcome {
+        Outcome {
+            scenario: Scenario::Refusal,
+            verdict,
+            elapsed: Duration::from_millis(1500),
+        }
+    }
+
+    #[test]
+    fn the_exit_code_is_zero_only_when_every_scenario_passed() {
+        let pass = || outcome(Verdict::Pass("ok".into()));
+        let skip = || outcome(Verdict::Skip("no hooks".into()));
+        let fail = || outcome(Verdict::Fail("bad".into()));
+        assert_eq!(exit_code(&[pass(), pass()], false), 0);
+        assert_eq!(exit_code(&[pass(), skip()], false), 4, "a skip is not a pass");
+        assert_eq!(exit_code(&[skip(), fail()], false), 1);
+        assert_eq!(exit_code(&[pass()], true), 130);
+    }
+
+    #[test]
+    fn a_result_line_names_the_verdict_the_scenario_and_the_time() {
+        assert_eq!(
+            outcome(Verdict::Skip("needs hooks".into())).line(),
+            "SKIP refusal (1.5 s): needs hooks"
+        );
+    }
+
+    #[test]
+    fn combined_sub_checks_fail_on_any_failure_and_skip_on_any_skip() {
+        let p = || Verdict::Pass("p".into());
+        let s = || Verdict::Skip("s".into());
+        let f = || Verdict::Fail("f".into());
+        assert_eq!(
+            Verdict::combine(vec![("a", p()), ("b", p())]),
+            Verdict::Pass("a: p; b: p".into())
+        );
+        assert_eq!(
+            Verdict::combine(vec![("a", p()), ("b", s())]),
+            Verdict::Skip("a: p; b: s".into())
+        );
+        assert_eq!(
+            Verdict::combine(vec![("a", p()), ("b", s()), ("c", f())]),
+            Verdict::Fail("b: s; c: f".into())
+        );
+    }
+
+    #[test]
+    fn independent_scenarios_overlap_up_to_the_limit_and_keep_their_order() {
+        let live = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let scenarios = [
+            Scenario::CloneLlm,
+            Scenario::Refusal,
+            Scenario::GuestHunt,
+            Scenario::Bypass,
+        ];
+        let run = |s: Scenario| {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            live.fetch_sub(1, Ordering::SeqCst);
+            Verdict::Pass(s.name().to_owned())
+        };
+        let started = Instant::now();
+        let out = run_concurrent(&scenarios, 2, &run);
+        assert_eq!(peak.load(Ordering::SeqCst), 2, "the limit holds and scenarios overlap");
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "{:?}",
+            started.elapsed()
+        );
+        let order: Vec<_> = out.iter().map(|o| o.scenario).collect();
+        assert_eq!(order, scenarios);
+        assert!(out.iter().all(|o| o.elapsed >= Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn an_interrupt_terminates_live_children_and_refuses_new_steps_but_not_cleanup() {
+        let sup = Arc::new(Supervisor::default());
+        let worker = {
+            let sup = Arc::clone(&sup);
+            std::thread::spawn(move || sup.output(Command::new("sh").args(["-c", "sleep 30"])))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sup.pids.lock().expect("pids").is_empty() {
+            assert!(Instant::now() < deadline, "the child never registered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        sup.on_signal(130);
+        let out = worker.join().expect("join").expect("output");
+        assert!(!out.status.success(), "the child was terminated");
+        assert!(sup.pids.lock().expect("pids").is_empty());
+        let refused = sup
+            .output(&mut Command::new("true"))
+            .expect_err("refused after the interrupt");
+        assert_eq!(refused.kind(), io::ErrorKind::Interrupted);
+        let cleanup = sup
+            .status_within(&mut Command::new("true"), Duration::from_secs(5), AfterInterrupt::Run)
+            .expect("cleanup runs");
+        assert!(cleanup.is_some_and(|s| s.success()));
+    }
+
+    #[test]
+    fn a_command_over_its_time_limit_is_killed_and_reported_as_a_timeout() {
+        let sup = Supervisor::default();
+        let started = Instant::now();
+        let status = sup
+            .status_within(
+                Command::new("sh").args(["-c", "sleep 30"]),
+                Duration::from_millis(300),
+                AfterInterrupt::Refuse,
+            )
+            .expect("spawn");
+        assert_eq!(status, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
