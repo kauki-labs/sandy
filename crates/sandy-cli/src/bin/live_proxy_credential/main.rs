@@ -1302,6 +1302,10 @@ fn main() -> ExitCode {
     };
     let shared = match shared {
         Ok(s) => s,
+        Err(_) if sup.interrupted() => {
+            eprintln!("live_proxy_credential: interrupted during the identity login");
+            return ExitCode::from(130);
+        }
         Err(e) => return usage_error(&format!("the operator identity could not be loaded: {e}")),
     };
     if shared.owned() {
@@ -2563,7 +2567,7 @@ mod tests {
         let out = run_hunt(&guest);
         let report = parse_report(&out).expect("report");
         assert_eq!(report.field("scan-mem", "result"), Some("incomplete"), "{out}");
-        assert_eq!(report.field("scan-mem", "unread"), Some("12:w12,"), "{out}");
+        assert_eq!(report.field("scan-mem", "unread"), Some("12,"), "{out}");
         // A process that has lost its maps while its directory exists is unreadable, not vanished.
         let guest = hunt_guest();
         fake_mem(guest.proc_dir.path(), "13", Some(b"".as_slice()));

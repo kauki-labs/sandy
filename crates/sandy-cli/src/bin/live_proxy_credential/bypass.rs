@@ -25,7 +25,7 @@ use crate::{Report, runner::Verdict, safe};
 pub(crate) const SCRIPT: &str = r####"R=@REPO@
 j(){ curl -so $n -w %{http_connect} -m10 -p -x http://127.0.0.1:3128 http://$1/;}
 t(){ curl --noproxy "*" -so $n -w %{http_code} -m5 "$1";echo ":$?";}
-i=$(ls @SYS@/class/net 2>$n|grep -vx lo|tr "\n" ,);[ -e @SYS@/class/net/lo ]||i=nolo
+l=$(ls @SYS@/class/net 2>$n)||l=lsfail;i=$(echo "$l"|grep -vx lo|tr "\n" ,);[ -e @SYS@/class/net/lo ]||i=nolo
 g=$(grep -cE "^[^[:space:]]+[[:space:]]+00000000[[:space:]]" @PROC@/net/route 2>$n)
 v=off;[ -e @PROC@/net/ipv6_route ]&&v=$(grep -E "^0{32} 00 " @PROC@/net/ipv6_route|grep -cv " lo$")
 a=$(t https://1.1.1.1/);b=$(t "https://[2606:4700:4700::1111]/")

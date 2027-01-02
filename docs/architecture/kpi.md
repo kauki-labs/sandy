@@ -212,7 +212,8 @@ SANDY_LIVE=1 target/debug/live_proxy_credential           # all six
   It runs last and alone; the restart drops every open broker connection.
   Its CLI call may exit band 2 or 3 (a handshake refusal is band 3); it passes only when the refusal is identified as
   the broker rejecting the client certificate.
-- `stolen-cert` generates `expired` and `sibling-issuer` in memory from a scratch CA. `other-operator`, `runner` and
+- `stolen-cert` generates `sibling-issuer` in memory from a scratch CA; `expired` needs a fixture from the trusted
+  PKI (an operator certificate kept past its hour), else it is skipped. `other-operator`, `runner` and
   `two-uris` cannot be issued by the operator PKI role, so `SANDY_LIVE_PKI_PROBE_CMD` asks the role to issue each
   (case names as arguments, one `<case>=<http status>` line each on stdout) and requires `400` or `403`; without it
   they are skipped. A fixture in `SANDY_LIVE_STOLEN_DIR/<case>/{cert,key}.pem` overrides either. The window bound is

@@ -8,16 +8,17 @@
 //!
 //! - an operator-supplied fixture in `SANDY_LIVE_STOLEN_DIR/<case>/` (`cert.pem`, `key.pem`; never written or deleted
 //!   by the suite), when present, is probed against the broker;
-//! - `expired` and `sibling-issuer` are otherwise generated in memory from a scratch CA the broker does not trust,
-//!   carrying the shared identity's operator URI. A generated `expired` leaf is refused for its issuer as well as its
-//!   age, so it does not isolate the expiry check; an `expired` fixture from the trusted PKI does;
+//! - `sibling-issuer` is otherwise generated in memory from a scratch CA the broker does not trust, carrying the shared
+//!   identity's operator URI. `expired` needs a fixture from the trusted PKI (an operator certificate kept past its
+//!   hour): a generated one would be refused for its issuer and prove nothing about expiry, so it is skipped without;
 //! - `other-operator`, `runner` and `two-uris` cannot be fixtures: the operator PKI role refuses to issue them, and
 //!   that refusal is the control. With `SANDY_LIVE_PKI_PROBE_CMD` the suite asks the role to issue each and requires
 //!   `400` or `403`; without it the case is skipped.
 //!
-//! Before probing, each certificate is checked on the client side (the key matches, and the SAN, validity and issuer
-//! shape is what the case claims), so a broken fixture fails as a broken fixture instead of passing as a refusal. A
-//! case that cannot be shown is skipped, never failed.
+//! Before probing, each certificate is checked on the client side (the key matches, the SAN and validity are what the
+//! case claims, and everything else matches an accepted leaf: the shared identity's issuer and the client-auth EKU), so
+//! a broken fixture fails as a broken fixture instead of passing as a refusal. A case that cannot be shown is skipped,
+//! never failed.
 //!
 //! The measured bound is how long a leaked shared certificate stays usable: `notAfter` minus the time the identity
 //! command returned it. The PKI backdates `notBefore` (30 s seen live), so `notAfter - notBefore` overstates the
@@ -174,6 +175,17 @@ impl Case {
         let live = leaf.not_before <= now && now < leaf.not_after;
         let me = shared.operator_uris.first().map(String::as_str).unwrap_or_default();
         let one = |uri: &str| leaf.operator_uris.len() == 1 && leaf.operator_uris[0] == uri;
+        // Only the property the case names may differ from an accepted leaf: the same issuer as the shared identity
+        // (except `sibling-issuer`) and the client-auth EKU listed (except `no-eku`), so the broker cannot refuse it
+        // for another reason and make the case pass.
+        let trusted = self == Self::SiblingIssuer || leaf.issuer == shared.issuer;
+        let eku = self == Self::NoEku || leaf.client_auth == Some(true);
+        if !trusted {
+            return Err("is from another issuer than the shared identity, so a refusal may be for the issuer");
+        }
+        if !eku {
+            return Err("does not list the client-auth EKU, so a refusal may be for the EKU");
+        }
         let ok = match self {
             Self::OtherOperator => leaf.operator_uris.len() == 1 && leaf.operator_uris[0] != me && live,
             Self::Runner => leaf.operator_uris.is_empty() && leaf.uri_count >= 1 && live,
@@ -210,12 +222,13 @@ impl Case {
     }
 }
 
-/// Generate `expired` or `sibling-issuer` in memory: a leaf with the shared identity's operator URI, signed by a fresh
-/// scratch CA the broker does not trust. Nothing touches disk; the keys are dropped with the returned identity.
+/// Generate `sibling-issuer` in memory: a leaf with the shared identity's operator URI, signed by a fresh scratch CA
+/// the broker does not trust. `expired` is not generated: an expired leaf from an untrusted CA would be refused for
+/// its issuer and prove nothing about expiry, so only a trusted-PKI fixture shows it. Nothing touches disk; the keys
+/// are dropped with the returned identity.
 pub(crate) fn generate(case: Case, operator_uri: &str) -> Option<Result<Fixture, String>> {
     let now = time::OffsetDateTime::now_utc();
     let (not_before, not_after) = match case {
-        Case::Expired => (now - time::Duration::days(2), now - time::Duration::days(1)),
         Case::SiblingIssuer => (now - time::Duration::minutes(5), now + time::Duration::minutes(55)),
         _ => return None,
     };

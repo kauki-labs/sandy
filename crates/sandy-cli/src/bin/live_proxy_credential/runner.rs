@@ -177,8 +177,9 @@ impl Drop for Permit<'_> {
 /// Tracks live children so an interrupt can end them, and the identity directory so a second interrupt can remove it.
 #[derive(Default)]
 pub(crate) struct Supervisor {
-    /// Live children and whether each is cleanup (spared by the interrupt).
-    pids: Mutex<BTreeMap<u32, AfterInterrupt>>,
+    /// Live children: whether each is cleanup (spared by the interrupt) and whether its whole process group is
+    /// signalled.
+    pids: Mutex<BTreeMap<u32, (AfterInterrupt, Target)>>,
     interrupted: AtomicBool,
     identity_dir: Mutex<Option<PathBuf>>,
 }
@@ -192,8 +193,41 @@ pub(crate) enum AfterInterrupt {
     Run,
 }
 
+/// What an interrupt signals for a child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// The child alone, once: `sandy daemon submit --wait` cancels its job on one signal and exits at once on a second.
+    Process,
+    /// The child's whole process group (hooks, the identity command and the PKI probe: wrapper scripts whose children
+    /// must not outlive them). A second interrupt kills the group.
+    Group,
+}
+
+fn group_of(pid: u32) -> Option<rustix::process::Pid> {
+    rustix::process::Pid::from_raw(pid.cast_signed())
+}
+
+/// End what is left of a finished child's process group: SIGTERM, up to 5 s to go, then SIGKILL. A hook's leftover
+/// child (an `ssh` that edits the broker record, say) must not act after the hook has returned.
+pub(crate) fn reap_group(pid: u32) {
+    let Some(group) = group_of(pid) else { return };
+    if rustix::process::test_kill_process_group(group).is_err() {
+        return;
+    }
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if rustix::process::test_kill_process_group(group).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+}
+
 impl Supervisor {
     /// True while any tracked child runs.
+    #[cfg(test)]
     pub(crate) fn has_children(&self) -> bool {
         !self.pids.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
     }
@@ -218,29 +252,44 @@ impl Supervisor {
                 "live_proxy_credential: second interrupt; exiting without waiting for the jobs to cancel (if \
                  revocation was running, run SANDY_LIVE_RESTORE_CMD by hand)"
             );
+            for (pid, _) in self
+                .pids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(_, (_, target))| *target == Target::Group)
+            {
+                if let Some(group) = group_of(*pid) {
+                    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                }
+            }
             std::process::exit(code);
         }
         eprintln!("live_proxy_credential: interrupted; cancelling the running jobs");
         let pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
-        for (pid, _) in pids.iter().filter(|(_, when)| **when == AfterInterrupt::Refuse) {
-            if let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) {
+        for (pid, (_, target)) in pids.iter().filter(|(_, (when, _))| *when == AfterInterrupt::Refuse) {
+            if *target == Target::Group {
+                if let Some(group) = group_of(*pid) {
+                    let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+                }
+            } else if let Some(pid) = rustix::process::Pid::from_raw(pid.cast_signed()) {
                 let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
             }
         }
     }
 
     /// Start `command` in its own process group, registered for the interrupt.
-    fn spawn(&self, command: &mut Command, when: AfterInterrupt) -> io::Result<Child> {
+    pub(crate) fn spawn(&self, command: &mut Command, when: AfterInterrupt, target: Target) -> io::Result<Child> {
         let mut pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
         if when == AfterInterrupt::Refuse && self.interrupted() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
         }
         let child = command.process_group(0).spawn()?;
-        pids.insert(child.id(), when);
+        pids.insert(child.id(), (when, target));
         Ok(child)
     }
 
-    fn release(&self, pid: u32) {
+    pub(crate) fn release(&self, pid: u32) {
         self.pids.lock().unwrap_or_else(PoisonError::into_inner).remove(&pid);
     }
 
@@ -252,9 +301,11 @@ impl Supervisor {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit()),
             AfterInterrupt::Refuse,
+            Target::Group,
         )?;
         let pid = child.id();
         let out = child.wait_with_output();
+        reap_group(pid);
         self.release(pid);
         out
     }
@@ -267,6 +318,7 @@ impl Supervisor {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
             AfterInterrupt::Refuse,
+            Target::Process,
         )?;
         let pid = child.id();
         let out = child.wait_with_output();
@@ -274,7 +326,9 @@ impl Supervisor {
         out
     }
 
-    /// Run `command` with its output discarded, killing its process group after `timeout`. `None` is a timeout.
+    /// Run a hook with its output discarded, killing its process group after `timeout`. `None` is a timeout. An
+    /// interrupt signals the whole group, and whatever is left of the group when the hook exits is ended before this
+    /// returns, so nothing the hook started acts after the restore begins.
     pub(crate) fn status_within(
         &self,
         command: &mut Command,
@@ -284,6 +338,7 @@ impl Supervisor {
         let mut child = self.spawn(
             command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()),
             when,
+            Target::Group,
         )?;
         let pid = child.id();
         let deadline = Instant::now() + timeout;
@@ -301,6 +356,7 @@ impl Supervisor {
                 Err(e) => break Err(e),
             }
         };
+        reap_group(pid);
         self.release(pid);
         status
     }

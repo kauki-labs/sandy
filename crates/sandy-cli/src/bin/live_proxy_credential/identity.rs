@@ -15,10 +15,10 @@ use std::{
 };
 
 use sandy_conn::TlsIdentity;
-
-use crate::runner::Supervisor;
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::runner::{AfterInterrupt, Supervisor, Target};
 
 /// How long the identity command may run (a browser login included).
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
@@ -166,19 +166,32 @@ fn read_capped(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 
 /// Run the command (split without a shell) with its stderr on the terminal for the login prompt, and return its
 /// stdout. The process group is killed on a timeout or once it exits.
-fn run_identity_command(line: &str, timeout: Duration, _sup: &Supervisor) -> Result<Zeroizing<Vec<u8>>, String> {
-    use std::os::unix::process::CommandExt as _;
+/// Registered with the supervisor, so an interrupt reaches the login's whole process group.
+fn run_identity_command(line: &str, timeout: Duration, sup: &Supervisor) -> Result<Zeroizing<Vec<u8>>, String> {
     let argv = shlex::split(line)
         .filter(|a| !a.is_empty())
         .ok_or_else(|| "the identity command line is empty or cannot be split".to_owned())?;
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .process_group(0)
-        .spawn()
+    let mut child = sup
+        .spawn(
+            Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+            AfterInterrupt::Refuse,
+            Target::Group,
+        )
         .map_err(|e| format!("the identity command could not be started ({})", e.kind()))?;
+    let pid = child.id();
+    let result = wait_identity_command(&mut child, timeout);
+    crate::runner::reap_group(pid);
+    sup.release(pid);
+    result
+}
+
+/// Read the command's stdout and wait for it to exit, both within `timeout` of the start.
+fn wait_identity_command(child: &mut std::process::Child, timeout: Duration) -> Result<Zeroizing<Vec<u8>>, String> {
+    let deadline = std::time::Instant::now() + timeout;
     let group = rustix::process::Pid::from_raw(child.id().cast_signed());
     let kill_group = || {
         if let Some(g) = group {
@@ -205,13 +218,24 @@ fn run_identity_command(line: &str, timeout: Duration, _sup: &Supervisor) -> Res
             return Err(format!("the identity command did not finish within {timeout:?}"));
         }
     };
-    let status = child
-        .wait()
-        .map_err(|e| format!("the identity command could not be waited on ({})", e.kind()))?;
-    kill_group();
     if out.len() > MAX_BYTES {
+        kill_group();
+        let _ = child.wait();
         return Err(format!("the identity command wrote more than {MAX_BYTES} bytes"));
     }
+    // The deadline still holds after stdout closes: a command that closes it and keeps running is ended too.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                kill_group();
+                let _ = child.wait();
+                return Err(format!("the identity command did not finish within {timeout:?}"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(format!("the identity command could not be waited on ({})", e.kind())),
+        }
+    };
     if !status.success() {
         return Err(status.code().map_or_else(
             || "the identity command was killed by a signal".to_owned(),

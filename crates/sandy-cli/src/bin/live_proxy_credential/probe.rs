@@ -105,6 +105,8 @@ async fn exchange(conn: Box<dyn sandy_conn::Conn>, authority: &str) -> Probe {
             let _ = response.into_body().collect().await;
             Probe::Status(status)
         }
+        // A reply that is not HTTP is neither a refusal nor a close.
+        Err(send) if send.is_parse() => Probe::Malformed,
         Err(send) => {
             // The alert surfaces on the connection driver, or on the request's own error chain.
             let mut texts = chain(&send);

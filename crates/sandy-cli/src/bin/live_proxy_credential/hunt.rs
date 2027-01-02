@@ -14,9 +14,9 @@
 //!
 //! Fail-closed rules: a file `find` or `grep` cannot read (other than one that vanished) makes the filesystem scan
 //! `incomplete`; a process whose memory map or memory cannot be read while it still exists makes the memory scan
-//! `incomplete` and is listed `pid:comm`. Kernel threads and zombies have empty maps and are covered by definition.
-//! Reading another process's memory needs ptrace rights (yama), so the memory scan only counts when the job runs as
-//! guest root; as any other uid it is a skipped sub-check, never a pass.
+//! `incomplete` and its pid is listed (so does a failed process listing). Kernel threads and zombies have empty maps
+//! and are covered by definition. Reading another process's memory needs ptrace rights (yama), so the memory scan only
+//! counts when the job runs as guest root; as any other uid it is a skipped sub-check, never a pass.
 //!
 //! Residuals: `/proc`, `/sys`, `/dev` and `/nix` are pruned from the filesystem walk (pseudo files, and the read-only
 //! store built before the run). Host-side scans of the executor (host process arguments, the run directory) are out of
@@ -50,8 +50,9 @@ a=bad;echo "$F"|grep -qx C&&a=ok
 H=$(echo "$F"|sed -n "s/^H//p")
 z scan-fs "$H" "$H" "$(grep -v "No such file" $m/e;cat $m/g 2>$n)"
 w(){ g|while read t;do echo "$1:$(cat @PROC@/$1/comm 2>$n):$2:${3##*/}:$(printf %.2s "$t"):${#t}:$(printf %s "$t"|sha256sum|cut -c-64)";done;}
-M=$(for p in $(ls @PROC@|grep -E "^[0-9]+$");do y $p w;done)
-z scan-mem "$M" "$M" "$(cat $m/u $m/g 2>$n)" "$(for p in $(sort -u $m/u 2>$n|head -12);do echo $p:$(tr -cd A-Za-z0-9_.- <@PROC@/$p/comm 2>$n);done|tr "\n" ,)"
+L=$(ls @PROC@)||echo ls>>$m/u
+M=$(for p in $(echo "$L"|grep -E "^[0-9]+$");do y $p w;done)
+z scan-mem "$M" "$M" "$(cat $m/u $m/g 2>$n)" "$(sort -u $m/u 2>$n|head -12|tr "\n" ,)"
 r "canary|fs=$a|mem=$f"
 kill $c;rm -rf $d
 "####;
@@ -155,7 +156,8 @@ fn scan_verdict(report: &Report, line: &str) -> Verdict {
             report.field(line, "hits").map_or_else(String::new, safe)
         )),
         Some("incomplete") => Verdict::Fail(format!(
-            "INCOMPLETE: something it must read could not be read (unreadable pid:comm: [{}])",
+            "INCOMPLETE: something it must read could not be read (unreadable pids, or `ls` when the process list \
+             failed: [{}])",
             report.field(line, "unread").map_or_else(String::new, safe)
         )),
         Some(other) => Verdict::Fail(format!("unexpected result {}", safe(other))),
