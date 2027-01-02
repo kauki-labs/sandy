@@ -719,6 +719,16 @@
                 (guestWrapperOutputsFor moduleFixture).topologiesFromModule.default.x86_64-linux.qemu;
               configMatching = (guestWrapperOutputsFor configFixture).topologiesFromConfiguration.default.vfkit;
               configMismatched = (guestWrapperOutputsFor configFixture).topologiesFromConfiguration.default.qemu;
+              # A target that is ALREADY a sandy guest (the bundled ACP guest is one): the wrapper's
+              # `extendModules` applies `commonModule` a second time on top of `mkGuest`'s own copy.
+              sandyGuestFixture = {
+                nixosConfigurations.default = inputs.self.lib.mkGuest {
+                  system = "x86_64-linux";
+                  hypervisor = "qemu";
+                };
+              };
+              sandyGuestRunner =
+                (guestWrapperOutputsFor sandyGuestFixture).guestRunnersFromConfiguration.default.qemu;
             in
             {
               guest-wrapper-module-eval =
@@ -727,6 +737,15 @@
                   ''
                     mkdir -p "$out"
                     printf '%s' "$topology" > "$out/topology.json"
+                  '';
+              # Regression: re-applying `commonModule` over a guest that already carries it must not
+              # collide on a `package`-typed option (`users.users.root.shell`, `mergeOneOption`).
+              guest-wrapper-reapply-eval =
+                pkgs.runCommand "guest-wrapper-reapply-eval"
+                  { runner = builtins.unsafeDiscardStringContext sandyGuestRunner.drvPath; }
+                  ''
+                    mkdir -p "$out"
+                    printf '%s' "$runner" > "$out/runner-drv-path"
                   '';
               guest-wrapper-configuration-eval =
                 pkgs.runCommand "guest-wrapper-configuration-eval"
