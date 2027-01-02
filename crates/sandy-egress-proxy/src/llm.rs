@@ -9,10 +9,7 @@ use std::{
     error::Error,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -44,16 +41,8 @@ pub type BoxedBody = BoxBody<Bytes, Box<dyn Error + Send + Sync>>;
 /// Maximum size of an LLM secret file (64 KiB).
 pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 
-/// Environment variable enabling transitional fallback to legacy host-file secrets (`1|true`). Default `0` (INV-8).
+/// Retired environment variable that previously enabled legacy host-file secrets (INV-8).
 pub const ALLOW_LEGACY_HOST_SECRETS_ENV: &str = "SANDY_ALLOW_LEGACY_HOST_SECRETS";
-
-/// Whether transitional legacy host-file secrets are enabled.
-///
-/// Always `false`: legacy host-file secrets were retired in Block 7 (INV-8).
-#[must_use]
-pub fn legacy_host_secrets_allowed() -> bool {
-    false
-}
 
 /// Environment variable naming the host operator secrets directory for LLM API keys.
 pub const OPERATOR_SECRETS_DIR_ENV: &str = "SANDY_OPERATOR_SECRETS_DIR";
@@ -88,9 +77,6 @@ pub const CLAUDE_OAUTH_SECRET_NAME: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// Anthropic beta token required on upstream requests authenticating with a Claude subscription OAuth token.
 pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
-
-/// Process-wide round-robin counter for [`CLAUDE_OAUTH_TOKENS_DIR_ENV`] across dispatches.
-static CLAUDE_OAUTH_RR_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 /// A well-known LLM provider route mapping from a host secret file to a pinned upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,7 +123,7 @@ fn ensure_no_llm_secret_staged(staged_guest_secrets: &[String]) -> Result<(), St
     let blocked_names = WELL_KNOWN_LLM_ROUTES
         .iter()
         .map(|route| route.secret_name)
-        .chain(std::iter::once(LLM_GATEWAY_SECRET_NAME));
+        .chain([LLM_GATEWAY_SECRET_NAME, CLAUDE_OAUTH_SECRET_NAME]);
     for secret_name in blocked_names {
         if staged_guest_secrets.iter().any(|s| {
             let leaf = s.rsplit('/').next().unwrap_or(s);
@@ -150,27 +136,6 @@ fn ensure_no_llm_secret_staged(staged_guest_secrets: &[String]) -> Result<(), St
         }
     }
     Ok(())
-}
-
-fn validate_gateway_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed).map_err(|e| format!("{LLM_GATEWAY_URL_ENV} is not a valid URL: {e}"))?;
-    if parsed.scheme() != "https" {
-        return Err(format!(
-            "{LLM_GATEWAY_URL_ENV} must use https:// (got {:?})",
-            parsed.scheme()
-        ));
-    }
-    if parsed.host_str().is_none() {
-        return Err(format!("{LLM_GATEWAY_URL_ENV} must include a host"));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(format!("{LLM_GATEWAY_URL_ENV} must not include userinfo"));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(format!("{LLM_GATEWAY_URL_ENV} must not include a query or fragment"));
-    }
-    Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
 /// Build validated host-side [`LlmRouteConfig`]s from `store_dir`, refusing if any well-known
@@ -202,14 +167,13 @@ pub fn load_llm_routes_from_dir(
     Ok(routes)
 }
 
-/// Build validated [`LlmRouteConfig`]s from explicit gateway and operator-secrets settings.
+/// Build validated [`LlmRouteConfig`]s from explicit operator-secrets settings.
 ///
-/// When `gateway_url` is set, all guest LLM prefixes route exclusively through that `https://` gateway
-/// using `gateway_token_file` (or `LLM_GATEWAY_TOKEN` inside `operator_secrets_dir`). Fails closed on
-/// missing tokens, non-HTTPS URLs, stray `gateway_token_file` without `gateway_url`, or INV-1 violations.
+/// Legacy host-file LLM gateway tokens (`SANDY_LLM_GATEWAY_URL` / `SANDY_LLM_GATEWAY_TOKEN_FILE` /
+/// `LLM_GATEWAY_TOKEN`) were retired in Block 7 in favor of the unified `credential-broker` (`INV-8`).
 ///
 /// # Errors
-/// Returns an error message on INV-1 violation, invalid gateway settings, or unsafe secret file metadata.
+/// Returns an error message on INV-1 violation, retired gateway host-file settings, or unsafe secret file metadata.
 pub fn load_llm_routes_from_settings(
     gateway_url: Option<&str>,
     gateway_token_file: Option<&Path>,
@@ -217,57 +181,10 @@ pub fn load_llm_routes_from_settings(
     staged_guest_secrets: &[String],
 ) -> Result<Vec<LlmRouteConfig>, String> {
     ensure_no_llm_secret_staged(staged_guest_secrets)?;
-    if let Some(raw_url) = gateway_url {
-        let upstream = validate_gateway_url(raw_url)?;
-        let token_path = if let Some(path) = gateway_token_file {
-            path.to_path_buf()
-        } else if let Some(dir) = operator_secrets_dir {
-            let candidate = dir.join(LLM_GATEWAY_SECRET_NAME);
-            if candidate.exists() || candidate.symlink_metadata().is_ok() {
-                candidate
-            } else {
-                return Err(format!(
-                    "{LLM_GATEWAY_URL_ENV} is set without {LLM_GATEWAY_TOKEN_FILE_ENV} (or {LLM_GATEWAY_SECRET_NAME} \
-                     in {OPERATOR_SECRETS_DIR_ENV})"
-                ));
-            }
-        } else {
-            return Err(format!(
-                "{LLM_GATEWAY_URL_ENV} is set without {LLM_GATEWAY_TOKEN_FILE_ENV} (or {LLM_GATEWAY_SECRET_NAME} in \
-                 {OPERATOR_SECRETS_DIR_ENV})"
-            ));
-        };
-        let _ = load_secret_file(&token_path).map_err(|e| e.to_string())?;
-        return Ok(vec![
-            LlmRouteConfig {
-                prefix: "/anthropic".to_owned(),
-                upstream: upstream.clone(),
-                auth_header: LlmAuthHeader::XApiKey,
-                secret_file: token_path.clone(),
-            },
-            LlmRouteConfig {
-                prefix: "/openai".to_owned(),
-                upstream: upstream.clone(),
-                auth_header: LlmAuthHeader::AuthorizationBearer,
-                secret_file: token_path.clone(),
-            },
-            LlmRouteConfig {
-                prefix: "/gemini".to_owned(),
-                upstream: upstream.clone(),
-                auth_header: LlmAuthHeader::XGoogApiKey,
-                secret_file: token_path.clone(),
-            },
-            LlmRouteConfig {
-                prefix: "/openrouter/api".to_owned(),
-                upstream,
-                auth_header: LlmAuthHeader::AuthorizationBearer,
-                secret_file: token_path,
-            },
-        ]);
-    }
-    if gateway_token_file.is_some() {
+    if gateway_url.is_some() || gateway_token_file.is_some() {
         return Err(format!(
-            "{LLM_GATEWAY_TOKEN_FILE_ENV} is set without {LLM_GATEWAY_URL_ENV}"
+            "legacy host-file LLM gateway configuration ({LLM_GATEWAY_URL_ENV} / {LLM_GATEWAY_TOKEN_FILE_ENV}) was \
+             retired in favor of the unified credential-broker (SANDY_CRED_*) (INV-8)"
         ));
     }
     match operator_secrets_dir {
@@ -276,141 +193,8 @@ pub fn load_llm_routes_from_settings(
     }
 }
 
-/// Validate a `0700` non-symlink directory owned by the current UID and return its sorted regular `0600` token files.
-fn load_claude_oauth_dir_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let dir_meta =
-        std::fs::symlink_metadata(dir).map_err(|e| format!("{CLAUDE_OAUTH_TOKENS_DIR_ENV} {}: {e}", dir.display()))?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Err(format!(
-            "{CLAUDE_OAUTH_TOKENS_DIR_ENV} must be a non-symlink directory: {}",
-            dir.display()
-        ));
-    }
-    let current_uid = rustix::process::getuid().as_raw();
-    if dir_meta.uid() != current_uid {
-        return Err(format!(
-            "{CLAUDE_OAUTH_TOKENS_DIR_ENV} {} owner UID ({}) != current UID ({})",
-            dir.display(),
-            dir_meta.uid(),
-            current_uid
-        ));
-    }
-    let mode = dir_meta.mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "{CLAUDE_OAUTH_TOKENS_DIR_ENV} {} has loose permissions 0{mode:o} (must be 0700 or tighter)",
-            dir.display()
-        ));
-    }
-
-    let read_dir =
-        std::fs::read_dir(dir).map_err(|e| format!("reading {CLAUDE_OAUTH_TOKENS_DIR_ENV} {}: {e}", dir.display()))?;
-    let mut files = Vec::new();
-    for entry in read_dir {
-        let entry = entry.map_err(|e| format!("reading entry in {}: {e}", dir.display()))?;
-        let path = entry.path();
-        // Validate every entry fail-closed so an accidental symlink or loose file is never silently skipped.
-        let token = load_secret_file(&path).map_err(|e| e.to_string())?;
-        if token.is_empty() {
-            return Err(format!("Claude OAuth token file is empty: {}", path.display()));
-        }
-        files.push(path);
-    }
-    files.sort();
-    if files.is_empty() {
-        return Err(format!(
-            "{CLAUDE_OAUTH_TOKENS_DIR_ENV} {} contains no token files",
-            dir.display()
-        ));
-    }
-    Ok(files)
-}
-
-/// Resolve an optional host-side Claude subscription OAuth route for `/anthropic` -> `https://api.anthropic.com`.
-///
-/// Mutually exclusive between a single `token_file` and a round-robin `tokens_dir`. Pass `rr_counter: Some(...)`
-/// when selecting a token for a live run; pass `None` for validation-only checks so rotation does not advance.
-/// Enforces INV-1 against `staged_guest_secrets` whenever active so a real `CLAUDE_CODE_OAUTH_TOKEN` is never
-/// staged into the guest.
-///
-/// # Errors
-/// Returns an error if both inputs are set, `CLAUDE_CODE_OAUTH_TOKEN` is staged, or any file/dir fails 0600/0700
-/// checks.
-pub fn load_claude_oauth_route_from_settings(
-    token_file: Option<&Path>,
-    tokens_dir: Option<&Path>,
-    rr_counter: Option<&AtomicUsize>,
-    staged_guest_secrets: &[String],
-) -> Result<Option<LlmRouteConfig>, String> {
-    if token_file.is_some() && tokens_dir.is_some() {
-        return Err(format!(
-            "{CLAUDE_OAUTH_TOKEN_FILE_ENV} and {CLAUDE_OAUTH_TOKENS_DIR_ENV} are mutually exclusive"
-        ));
-    }
-    if token_file.is_none() && tokens_dir.is_none() {
-        return Ok(None);
-    }
-    if staged_guest_secrets.iter().any(|s| {
-        let leaf = s.rsplit('/').next().unwrap_or(s);
-        leaf.eq_ignore_ascii_case(CLAUDE_OAUTH_SECRET_NAME)
-    }) {
-        return Err(format!(
-            "INV-1 violation: {CLAUDE_OAUTH_SECRET_NAME} must never be staged into guest secrets share when host \
-             OAuth proxy is enabled"
-        ));
-    }
-
-    let chosen = match (token_file, tokens_dir) {
-        (Some(path), None) => {
-            let token = load_secret_file(path).map_err(|e| e.to_string())?;
-            if token.is_empty() {
-                return Err(format!("Claude OAuth token file is empty: {}", path.display()));
-            }
-            path.to_path_buf()
-        }
-        (None, Some(dir)) => {
-            let files = load_claude_oauth_dir_files(dir)?;
-            let idx = match rr_counter {
-                Some(counter) => counter.fetch_add(1, Ordering::Relaxed) % files.len(),
-                None => 0,
-            };
-            let chosen = files[idx].clone();
-            if rr_counter.is_some() {
-                let account = chosen.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");
-                tracing::info!(
-                    account = %account,
-                    pool_size = files.len(),
-                    "selected host Claude OAuth token for /anthropic proxy route"
-                );
-            }
-            chosen
-        }
-        _ => unreachable!("checked above"),
-    };
-
-    Ok(Some(LlmRouteConfig {
-        prefix: "/anthropic".to_owned(),
-        upstream: "https://api.anthropic.com".to_owned(),
-        auth_header: LlmAuthHeader::AnthropicOAuthBearer,
-        secret_file: chosen,
-    }))
-}
-
-/// Merge an optional host-side Claude OAuth route into `routes`, replacing any existing `/anthropic` route.
-pub fn merge_claude_oauth_route(
-    mut routes: Vec<LlmRouteConfig>,
-    oauth_route: Option<LlmRouteConfig>,
-) -> Vec<LlmRouteConfig> {
-    if let Some(oauth) = oauth_route {
-        routes.retain(|r| normalize_prefix(&r.prefix) != "/anthropic");
-        routes.push(oauth);
-    }
-    routes
-}
-
 fn read_llm_routes_from_get(
     staged_guest_secrets: &[String],
-    _rr_counter: Option<&AtomicUsize>,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<LlmRouteConfig>, String> {
     for deprecated in [
@@ -419,7 +203,7 @@ fn read_llm_routes_from_get(
         CLAUDE_OAUTH_TOKEN_FILE_ENV,
         LLM_GATEWAY_TOKEN_FILE_ENV,
     ] {
-        if get(deprecated).is_some_and(|v| !v.trim().is_empty()) {
+        if get(deprecated).is_some() {
             return Err(format!(
                 "deprecated host-file environment variable {deprecated} is set: host-file secrets were retired in \
                  favor of the unified credential-broker (SANDY_CRED_*) (INV-8)"
@@ -440,11 +224,8 @@ fn read_llm_routes_from_get(
     )
 }
 
-fn read_llm_routes_from_env(
-    staged_guest_secrets: &[String],
-    rr_counter: Option<&AtomicUsize>,
-) -> Result<Vec<LlmRouteConfig>, String> {
-    read_llm_routes_from_get(staged_guest_secrets, rr_counter, |k| std::env::var(k).ok())
+fn read_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<Vec<LlmRouteConfig>, String> {
+    read_llm_routes_from_get(staged_guest_secrets, |k| std::env::var(k).ok())
 }
 
 /// Build validated [`LlmRouteConfig`]s using an injected environment lookup function.
@@ -452,25 +233,24 @@ pub fn load_llm_routes_from_get(
     staged_guest_secrets: &[String],
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<LlmRouteConfig>, String> {
-    read_llm_routes_from_get(staged_guest_secrets, Some(&CLAUDE_OAUTH_RR_INDEX), get)
+    read_llm_routes_from_get(staged_guest_secrets, get)
 }
 
-/// Build validated [`LlmRouteConfig`]s from `SANDY_LLM_GATEWAY_URL`/`SANDY_LLM_GATEWAY_TOKEN_FILE`,
-/// `SANDY_OPERATOR_SECRETS_DIR`, and optional `SANDY_CLAUDE_OAUTH_TOKEN_FILE`/`SANDY_CLAUDE_OAUTH_TOKENS_DIR`,
-/// always enforcing INV-1 against `staged_guest_secrets` and advancing round-robin selection when active.
+/// Build validated [`LlmRouteConfig`]s from `SANDY_OPERATOR_SECRETS_DIR`, always enforcing INV-1 against
+/// `staged_guest_secrets` and refusing retired host-file LLM gateway / Claude OAuth env vars (INV-8).
 ///
 /// # Errors
-/// Returns an error message on INV-1 violation, invalid gateway/OAuth settings, or unsafe secret file metadata.
+/// Returns an error message on INV-1 violation, retired host-file env vars, or unsafe secret file metadata.
 pub fn load_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<Vec<LlmRouteConfig>, String> {
-    read_llm_routes_from_env(staged_guest_secrets, Some(&CLAUDE_OAUTH_RR_INDEX))
+    read_llm_routes_from_env(staged_guest_secrets)
 }
 
-/// Validate host LLM route settings and INV-1 against `staged_guest_secrets` without advancing round-robin state.
+/// Validate host LLM route settings and INV-1 against `staged_guest_secrets`.
 ///
 /// # Errors
-/// Returns an error message on INV-1 violation, invalid gateway/OAuth settings, or unsafe secret file metadata.
+/// Returns an error message on INV-1 violation, retired host-file env vars, or unsafe secret file metadata.
 pub fn validate_llm_routes_from_env(staged_guest_secrets: &[String]) -> Result<(), String> {
-    let _ = read_llm_routes_from_env(staged_guest_secrets, None)?;
+    let _ = read_llm_routes_from_env(staged_guest_secrets)?;
     Ok(())
 }
 
@@ -1281,82 +1061,32 @@ mod route_loader_tests {
     }
 
     #[test]
-    fn load_llm_routes_should_route_all_providers_to_gateway_when_gateway_url_is_set() -> anyhow::Result<()> {
+    fn load_llm_routes_should_refuse_retired_host_file_gateway_and_deprecated_env_vars() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
-        let tok = dir.path().join("gw.token");
+        let tok = dir.path().join(LLM_GATEWAY_SECRET_NAME);
         std::fs::write(&tok, "gw-client-token-123\n")?;
         std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600))?;
 
-        let routes = load_llm_routes_from_settings(
-            Some("https://llm.example.internal/"),
-            Some(&tok),
-            None,
-            &["GITHUB_TOKEN".to_string()],
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        // Even with LLM_GATEWAY_TOKEN present in operator_secrets_dir, gateway host-file fallback is retired (INV-8).
+        let err = load_llm_routes_from_settings(Some("https://llm.example.internal"), None, Some(dir.path()), &[])
+            .unwrap_err();
+        assert!(err.contains("retired"), "{err}");
 
-        assert_eq!(routes.len(), 4);
-        let by_prefix: std::collections::HashMap<&str, &LlmRouteConfig> =
-            routes.iter().map(|r| (r.prefix.as_str(), r)).collect();
-        assert_eq!(by_prefix["/anthropic"].upstream, "https://llm.example.internal");
-        assert_eq!(by_prefix["/anthropic"].auth_header, LlmAuthHeader::XApiKey);
-        assert_eq!(by_prefix["/openai"].upstream, "https://llm.example.internal");
-        assert_eq!(by_prefix["/openai"].auth_header, LlmAuthHeader::AuthorizationBearer);
-        assert_eq!(by_prefix["/gemini"].upstream, "https://llm.example.internal");
-        assert_eq!(by_prefix["/gemini"].auth_header, LlmAuthHeader::XGoogApiKey);
-        assert_eq!(by_prefix["/openrouter/api"].upstream, "https://llm.example.internal");
-        assert_eq!(
-            by_prefix["/openrouter/api"].auth_header,
-            LlmAuthHeader::AuthorizationBearer
-        );
-        for route in &routes {
-            assert_eq!(route.secret_file, tok);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn load_llm_routes_should_accept_gateway_token_from_operator_secrets_dir() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let tok = dir.path().join(LLM_GATEWAY_SECRET_NAME);
-        std::fs::write(&tok, "gw-client-token-from-dir\n")?;
-        std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600))?;
-
-        let routes = load_llm_routes_from_settings(Some("https://llm.example.internal"), None, Some(dir.path()), &[])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-        assert_eq!(routes.len(), 4);
-        assert!(routes.iter().all(|r| r.secret_file == tok));
-        Ok(())
-    }
-
-    #[test]
-    fn load_llm_routes_should_fail_closed_on_invalid_gateway_settings() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let tok = dir.path().join("gw.token");
-        std::fs::write(&tok, "gw-token")?;
-        std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600))?;
-
-        // Missing token file
-        let err = load_llm_routes_from_settings(Some("https://llm.example.internal"), None, None, &[]).unwrap_err();
-        assert!(err.contains(LLM_GATEWAY_TOKEN_FILE_ENV), "{err}");
-
-        // Non-HTTPS URL rejected
-        let err =
-            load_llm_routes_from_settings(Some("http://llm.example.internal"), Some(&tok), None, &[]).unwrap_err();
-        assert!(err.contains("https"), "{err}");
-
-        // Query / userinfo rejected
-        assert!(
-            load_llm_routes_from_settings(Some("https://user@llm.example.internal"), Some(&tok), None, &[]).is_err()
-        );
-        assert!(
-            load_llm_routes_from_settings(Some("https://llm.example.internal?x=1"), Some(&tok), None, &[]).is_err()
-        );
-
-        // Token file set without URL rejected
         let err = load_llm_routes_from_settings(None, Some(&tok), None, &[]).unwrap_err();
-        assert!(err.contains(LLM_GATEWAY_URL_ENV), "{err}");
+        assert!(err.contains("retired"), "{err}");
+
+        // Every deprecated env var must fail closed even when set to empty or whitespace.
+        for knob in [
+            ALLOW_LEGACY_HOST_SECRETS_ENV,
+            CLAUDE_OAUTH_TOKENS_DIR_ENV,
+            CLAUDE_OAUTH_TOKEN_FILE_ENV,
+            LLM_GATEWAY_TOKEN_FILE_ENV,
+        ] {
+            for blank in ["", "  ", "0"] {
+                let err = load_llm_routes_from_get(&[], |k| (k == knob).then(|| blank.to_string())).unwrap_err();
+                assert!(err.contains(knob), "expected {knob} in error: {err}");
+            }
+        }
         Ok(())
     }
 
@@ -1398,7 +1128,7 @@ mod route_loader_tests {
     }
 
     #[test]
-    fn load_llm_routes_should_refuse_when_llm_gateway_token_is_staged_to_guest() {
+    fn load_llm_routes_should_refuse_when_llm_gateway_or_oauth_token_is_staged_to_guest() {
         let err = load_llm_routes_from_settings(None, None, None, &["LLM_GATEWAY_TOKEN".to_string()]).unwrap_err();
         assert!(err.contains("INV-1"), "{err}");
 
@@ -1406,67 +1136,15 @@ mod route_loader_tests {
             load_llm_routes_from_settings(None, None, None, &["/run/sandy/secrets/LLM_GATEWAY_TOKEN".to_string()])
                 .unwrap_err();
         assert!(path_err.contains("INV-1"), "{path_err}");
-    }
 
-    #[test]
-    fn claude_oauth_should_load_single_file_and_replace_gateway_anthropic_route() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let gw_tok = dir.path().join("gw.token");
-        std::fs::write(&gw_tok, "gw-token\n")?;
-        std::fs::set_permissions(&gw_tok, std::fs::Permissions::from_mode(0o600))?;
-
-        let oauth_tok = dir.path().join("claude.oauth");
-        std::fs::write(&oauth_tok, "sk-ant-oat01-single\n")?;
-        std::fs::set_permissions(&oauth_tok, std::fs::Permissions::from_mode(0o600))?;
-
-        let rr = AtomicUsize::new(0);
-        let base = load_llm_routes_from_settings(Some("https://llm.example.internal"), Some(&gw_tok), None, &[])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let oauth = load_claude_oauth_route_from_settings(Some(&oauth_tok), None, Some(&rr), &[])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let merged = merge_claude_oauth_route(base, oauth);
-
-        assert_eq!(merged.len(), 4);
-        let by_prefix: std::collections::HashMap<&str, &LlmRouteConfig> =
-            merged.iter().map(|r| (r.prefix.as_str(), r)).collect();
-        assert_eq!(by_prefix["/anthropic"].upstream, "https://api.anthropic.com");
-        assert_eq!(by_prefix["/anthropic"].auth_header, LlmAuthHeader::AnthropicOAuthBearer);
-        assert_eq!(by_prefix["/anthropic"].secret_file, oauth_tok);
-        assert_eq!(by_prefix["/openai"].upstream, "https://llm.example.internal");
-        assert_eq!(by_prefix["/gemini"].upstream, "https://llm.example.internal");
-        assert_eq!(by_prefix["/openrouter/api"].upstream, "https://llm.example.internal");
-        Ok(())
-    }
-
-    #[test]
-    fn claude_oauth_dir_should_rotate_round_robin_in_sorted_order() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        let bp = dir.path().join("bp");
-        let hopr = dir.path().join("hopr");
-        for (p, v) in [(&hopr, "sk-ant-oat01-hopr\n"), (&bp, "sk-ant-oat01-bp\n")] {
-            std::fs::write(p, v)?;
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
-        }
-
-        let rr = AtomicUsize::new(0);
-        let r1 = load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[])
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .ok_or_else(|| anyhow::anyhow!("expected route"))?;
-        // Validation-only check (rr_counter = None) must not advance rotation.
-        let _ = load_claude_oauth_route_from_settings(None, Some(dir.path()), None, &[])
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let r2 = load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[])
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .ok_or_else(|| anyhow::anyhow!("expected route"))?;
-        let r3 = load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[])
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .ok_or_else(|| anyhow::anyhow!("expected route"))?;
-
-        assert_eq!(r1.secret_file, bp);
-        assert_eq!(r2.secret_file, hopr);
-        assert_eq!(r3.secret_file, bp);
-        Ok(())
+        let oauth_err = load_llm_routes_from_settings(
+            None,
+            None,
+            None,
+            &["/run/sandy/secrets/CLAUDE_CODE_OAUTH_TOKEN".to_string()],
+        )
+        .unwrap_err();
+        assert!(oauth_err.contains("INV-1"), "{oauth_err}");
     }
 
     #[test]
@@ -1495,52 +1173,6 @@ mod route_loader_tests {
             existing.get("anthropic-beta").and_then(|v| v.to_str().ok()),
             Some("claude-code-20250219,interleaved-thinking-2025-05-14,oauth-2025-04-20")
         );
-        Ok(())
-    }
-
-    #[test]
-    fn claude_oauth_should_fail_closed_on_inv1_ambiguous_or_unsafe_inputs() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        let rr = AtomicUsize::new(0);
-
-        // Empty directory refused
-        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[]).is_err());
-
-        let tok = dir.path().join("bp");
-        std::fs::write(&tok, "sk-ant-oat01-bp\n")?;
-        std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600))?;
-
-        // Both file and dir set refused
-        assert!(load_claude_oauth_route_from_settings(Some(&tok), Some(dir.path()), Some(&rr), &[]).is_err());
-
-        // INV-1: staged CLAUDE_CODE_OAUTH_TOKEN refused when host OAuth proxy is enabled
-        let inv1 = load_claude_oauth_route_from_settings(
-            Some(&tok),
-            None,
-            Some(&rr),
-            &["/run/sandy/secrets/CLAUDE_CODE_OAUTH_TOKEN".to_string()],
-        )
-        .unwrap_err();
-        assert!(inv1.contains("INV-1"), "{inv1}");
-
-        // Loose directory mode (0755) refused
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))?;
-        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[]).is_err());
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-
-        // Symlink inside tokens dir refused
-        let link = dir.path().join("hopr");
-        std::os::unix::fs::symlink(&tok, &link)?;
-        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[]).is_err());
-        std::fs::remove_file(&link)?;
-
-        // Empty token file refused
-        let empty = dir.path().join("empty");
-        std::fs::write(&empty, "\n")?;
-        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o600))?;
-        assert!(load_claude_oauth_route_from_settings(Some(&empty), None, Some(&rr), &[]).is_err());
-        assert!(load_claude_oauth_route_from_settings(None, Some(dir.path()), Some(&rr), &[]).is_err());
         Ok(())
     }
 

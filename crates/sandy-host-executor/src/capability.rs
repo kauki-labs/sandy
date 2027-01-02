@@ -216,7 +216,7 @@ const TRANSFER_FLAG: &str = "SANDY_HOST_TRANSFER";
 const REMOVED_KNOBS: [&str; 2] = ["SANDY_NETWORK", "SANDY_TAP"];
 
 /// Host-secret knobs that were retired in favor of the unified credential-broker (INV-8).
-/// If any of these environment variables is set (and non-empty), executor startup must fail-closed.
+/// If any of these environment variables is set (even empty or whitespace), executor startup must fail-closed.
 pub const DEPRECATED_HOST_SECRET_KNOBS: [&str; 5] = [
     "SANDY_ALLOW_LEGACY_HOST_SECRETS",
     "SANDY_CLAUDE_OAUTH_TOKENS_DIR",
@@ -228,12 +228,10 @@ pub const DEPRECATED_HOST_SECRET_KNOBS: [&str; 5] = [
 /// Check that no retired host-secret environment variables are set.
 ///
 /// # Errors
-/// Returns [`DetectError::DeprecatedKnob`] naming the first non-empty deprecated knob found.
+/// Returns [`DetectError::DeprecatedKnob`] naming the first deprecated knob found.
 pub fn check_no_deprecated_knobs(lookup: impl Fn(&str) -> Option<String>) -> Result<(), DetectError> {
     for knob in DEPRECATED_HOST_SECRET_KNOBS {
-        if let Some(val) = lookup(knob)
-            && !val.trim().is_empty()
-        {
+        if lookup(knob).is_some() {
             return Err(DetectError::DeprecatedKnob(knob));
         }
     }
@@ -1144,14 +1142,17 @@ ECSCtHsCICg8txdIIRcjalNCCb0A1R2895wCQhCJ5G97GZF9o0vr
             );
         }
 
-        // Unset or empty values must not be refused
+        // Unset must succeed; empty or whitespace-only values must still fail closed (INV-8).
         assert!(check_no_deprecated_knobs(|_| None).is_ok());
         for knob in DEPRECATED_HOST_SECRET_KNOBS {
-            let empty_env = |k: &str| (k == knob).then(|| "   ".to_string());
-            assert!(
-                check_no_deprecated_knobs(empty_env).is_ok(),
-                "empty knob {knob} should be ignored"
-            );
+            for blank in ["", "   "] {
+                let blank_env = |k: &str| (k == knob).then(|| blank.to_string());
+                let err = check_no_deprecated_knobs(blank_env).expect_err("blank deprecated knob must fail closed");
+                assert!(
+                    matches!(err, DetectError::DeprecatedKnob(name) if name == knob),
+                    "expected DeprecatedKnob({knob}) for {blank:?}, got: {err:?}"
+                );
+            }
         }
     }
 }

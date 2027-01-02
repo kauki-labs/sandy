@@ -553,9 +553,7 @@ pub fn resolve_llm_routes_and_credentials(
     }
 
     for knob in crate::capability::DEPRECATED_HOST_SECRET_KNOBS {
-        if let Some(val) = get(knob)
-            && !val.trim().is_empty()
-        {
+        if get(knob).is_some() {
             return Err(DispatchError::LlmRoutes(format!(
                 "deprecated host-file environment variable {knob} is set: host-file secrets were retired in favor of \
                  the unified credential-broker (SANDY_CRED_*) (INV-8)"
@@ -1607,9 +1605,7 @@ pub fn resolve_memory_plan_from(
     }
 
     for knob in crate::capability::DEPRECATED_HOST_SECRET_KNOBS {
-        if let Some(val) = get(knob)
-            && !val.trim().is_empty()
-        {
+        if get(knob).is_some() {
             return Err(DispatchError::MemoryToken(format!(
                 "deprecated host-file environment variable {knob} is set: host-file secrets were retired in favor of \
                  the unified credential-broker (SANDY_CRED_*) (INV-8)"

@@ -145,13 +145,13 @@ impl MemoryProxyConfig {
         let Some(raw_url) = get(MEMORY_PROXY_UPSTREAM_URL_ENV).filter(|v| !v.trim().is_empty()) else {
             return Ok(None);
         };
-        if get(MEMORY_TOKEN_FILE_ENV).is_some_and(|v| !v.trim().is_empty()) {
+        if get(MEMORY_TOKEN_FILE_ENV).is_some() {
             return Err(MemoryProxyError::Config(format!(
                 "deprecated host-file environment variable {MEMORY_TOKEN_FILE_ENV} is set: host-file secrets were \
                  retired in favor of the unified credential-broker (SANDY_CRED_*) (INV-8)"
             )));
         }
-        if get(ALLOW_LEGACY_HOST_SECRETS_ENV).is_some_and(|v| !v.trim().is_empty()) {
+        if get(ALLOW_LEGACY_HOST_SECRETS_ENV).is_some() {
             return Err(MemoryProxyError::Config(format!(
                 "deprecated host-file environment variable {ALLOW_LEGACY_HOST_SECRETS_ENV} is set: host-file secrets \
                  were retired in favor of the unified credential-broker (SANDY_CRED_*) (INV-8)"
