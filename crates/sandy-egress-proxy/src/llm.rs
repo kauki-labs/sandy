@@ -281,6 +281,139 @@ fn ensure_anthropic_oauth_beta(headers: &mut HeaderMap) {
     merge_anthropic_beta(headers, ANTHROPIC_OAUTH_BETA);
 }
 
+/// The largest request body a route with a model allow-list reads to check its `model` (4 MiB). A larger body is
+/// refused with `413`: the check must see the whole body it forwards.
+pub const MAX_MODEL_CHECK_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many model checks buffer a body at once, across all connections. With [`MAX_MODEL_CHECK_BODY_BYTES`] this bounds
+/// the host memory a guest can pin through the check (the proxy allows far more connections than this); a request
+/// past it waits for a slot within [`MODEL_CHECK_DEADLINE`].
+pub const MAX_CONCURRENT_MODEL_CHECKS: usize = 4;
+
+/// How long a model check may take to get a slot and read the whole body. A slow-drip body is refused with `408`
+/// instead of holding a slot.
+pub const MODEL_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The body forwarded upstream: streamed as received, or the bytes a model check read.
+enum OutboundBody {
+    Stream(Incoming),
+    Checked(Bytes),
+}
+
+/// The fields of a request body the model check reads. Derived, so a second `model` (or `models`) key is a parse
+/// error rather than a value the check and the upstream could read differently.
+#[derive(Deserialize)]
+struct ModelChoice {
+    model: String,
+    /// OpenRouter's fallback list: it lets the upstream pick another model, so it is refused outright.
+    #[serde(default)]
+    models: Option<serde::de::IgnoredAny>,
+}
+
+/// Read `body` whole and check that its JSON `model` is one of `models` (#1014). Returns the bytes to forward
+/// unchanged. The refusal text names the rule, never a value from the body.
+async fn checked_body(
+    headers: &HeaderMap,
+    body: Incoming,
+    models: &[String],
+    slots: &tokio::sync::Semaphore,
+) -> Result<Bytes, (StatusCode, &'static str)> {
+    // JSON only: a body the upstream could parse as another media type (a form) might name a different model.
+    let json = headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "model allow-list: the request must be Content-Type: application/json",
+        ));
+    }
+    let encoded = headers
+        .get_all(hyper::header::CONTENT_ENCODING)
+        .iter()
+        .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"));
+    if encoded {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "model allow-list: the proxy reads the request body, so a Content-Encoding is refused",
+        ));
+    }
+    let read = async {
+        let _slot = slots.acquire().await.ok()?;
+        Some(
+            http_body_util::Limited::new(body, MAX_MODEL_CHECK_BODY_BYTES)
+                .collect()
+                .await,
+        )
+    };
+    let bytes = match tokio::time::timeout(MODEL_CHECK_DEADLINE, read).await {
+        Ok(Some(Ok(collected))) => collected.to_bytes(),
+        Ok(Some(Err(e))) if e.is::<http_body_util::LengthLimitError>() => {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "model allow-list: the request body is larger than the proxy checks (4 MiB)",
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::REQUEST_TIMEOUT,
+                "model allow-list: the request body did not arrive in time",
+            ));
+        }
+        Ok(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "model allow-list: the request body could not be read",
+            ));
+        }
+    };
+    let choice: ModelChoice = serde_json::from_slice(&bytes).map_err(|_| {
+        (
+            StatusCode::FORBIDDEN,
+            "model allow-list: the request body must be a JSON object naming one `model`",
+        )
+    })?;
+    if choice.models.is_some() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "model allow-list: a `models` fallback list is refused; name one `model`",
+        ));
+    }
+    if !models.contains(&choice.model) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "model allow-list: the request's model is not one the run's LLM target allows",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The `404` text for a path no route serves: for a known provider prefix it names the LLM target the run lacks, so an
+/// empty route table is never silent (#1014). Only fixed text: the guest's path is not echoed.
+fn no_route_reason(path: &str, routes: &[ResolvedRoute]) -> String {
+    let first = path.split('/').nth(1).unwrap_or_default();
+    let provider = sandy_api::llm::LlmProvider::ALL
+        .into_iter()
+        .find(|p| p.segment() == first);
+    match provider {
+        // The run has the target, the guest used another path under it (e.g. `/openrouter/v1` for
+        // `/openrouter/api/v1`).
+        Some(provider) if routes.iter().any(|r| r.prefix == provider.prefix()) => format!(
+            "no LLM route for this path: the run's {provider} route is {prefix}; point the base URL there",
+            prefix = provider.prefix(),
+        ),
+        Some(provider) => format!(
+            "no LLM route for {prefix}: the run has no LLM target for provider {provider} (broker target {target}); \
+             grant it in the delivery = proxy profile's llm_targets",
+            prefix = provider.prefix(),
+            target = provider.broker_target(),
+        ),
+        None => "no matching LLM route".to_owned(),
+    }
+}
+
 /// Supported authentication header types for upstream LLM routes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -329,6 +462,10 @@ pub struct LlmSourceRoute {
     pub auth_header: LlmAuthHeader,
     /// Credential source.
     pub source: RouteSource,
+    /// The models a request may name in its JSON `model` field (#1014). Empty means any: the route forwards the body
+    /// unread, as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 /// One `llm_routes` entry: a host `secret_file` or a broker `source`, exactly one of the two.
@@ -385,6 +522,8 @@ struct RawLlmRoute {
     secret_file: Option<PathBuf>,
     #[serde(default)]
     source: Option<RouteSource>,
+    #[serde(default)]
+    models: Vec<String>,
 }
 
 impl TryFrom<RawLlmRoute> for LlmRoute {
@@ -392,6 +531,8 @@ impl TryFrom<RawLlmRoute> for LlmRoute {
 
     fn try_from(raw: RawLlmRoute) -> Result<Self, Self::Error> {
         match (raw.secret_file, raw.source) {
+            // A file route has no model list; dropping one silently would leave it unenforced.
+            (Some(_), None) if !raw.models.is_empty() => Err("an llm route's models apply to a source route only"),
             (Some(secret_file), None) => Ok(Self::SecretFile(LlmRouteConfig {
                 prefix: raw.prefix,
                 upstream: raw.upstream,
@@ -403,6 +544,7 @@ impl TryFrom<RawLlmRoute> for LlmRoute {
                 upstream: raw.upstream,
                 auth_header: raw.auth_header,
                 source,
+                models: raw.models,
             })),
             _ => Err("an llm route needs exactly one of secret_file and source"),
         }
@@ -429,6 +571,8 @@ pub struct ResolvedRoute {
     pub auth_header: LlmAuthHeader,
     /// Upstream secret, or where to get it.
     pub secret: RouteSecret,
+    /// The models a request may name; empty means any (see [`LlmSourceRoute::models`]).
+    pub models: Arc<[String]>,
 }
 
 /// An error encountered while loading routes or handling proxy requests.
@@ -535,6 +679,7 @@ pub struct LlmProxy {
     routes: Vec<ResolvedRoute>,
     client: reqwest::Client,
     credentials: Option<Arc<CredentialSet>>,
+    model_checks: Arc<tokio::sync::Semaphore>,
 }
 
 impl LlmProxy {
@@ -561,17 +706,23 @@ impl LlmProxy {
         let mut resolved = Vec::with_capacity(routes.len());
 
         for route in routes {
-            let (upstream, auth_header, secret) = match route {
+            let (upstream, auth_header, secret, models) = match route {
                 LlmRoute::SecretFile(file) => (
                     &file.upstream,
                     &file.auth_header,
                     RouteSecret::Static(Arc::new(load_secret_file(&file.secret_file)?)),
+                    Arc::from(Vec::new()),
                 ),
                 LlmRoute::Source(source) => {
                     if credentials.is_none() {
                         return Err(LlmProxyError::MissingCredentials(source.prefix.clone()));
                     }
-                    (&source.upstream, &source.auth_header, RouteSecret::Broker)
+                    (
+                        &source.upstream,
+                        &source.auth_header,
+                        RouteSecret::Broker,
+                        Arc::from(source.models.clone()),
+                    )
                 }
             };
 
@@ -599,6 +750,7 @@ impl LlmProxy {
                 upstream_url,
                 auth_header: auth_header.clone(),
                 secret,
+                models,
             });
         }
 
@@ -624,6 +776,7 @@ impl LlmProxy {
             routes: resolved,
             client,
             credentials,
+            model_checks: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MODEL_CHECKS)),
         })
     }
 
@@ -658,6 +811,7 @@ impl LlmProxy {
             upstream_url,
             auth_header,
             secret: RouteSecret::Static(secret),
+            models: Arc::from(Vec::new()),
         };
 
         let client = reqwest::Client::builder()
@@ -669,6 +823,7 @@ impl LlmProxy {
             routes: vec![route],
             client,
             credentials: None,
+            model_checks: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MODEL_CHECKS)),
         })
     }
 
@@ -707,14 +862,15 @@ impl LlmProxy {
 
     /// Handle an incoming plain HTTP request and reverse-proxy it to the upstream LLM API.
     pub async fn handle_request(&self, req: Request<Incoming>) -> Response<BoxedBody> {
-        let uri = req.uri();
+        let (req, body) = req.into_parts();
+        let uri = &req.uri;
 
         // Reject absolute/authority-form URIs (e.g. POST http://evil.example/v1)
         if uri.host().is_some() || uri.scheme().is_some() {
             return Self::error_response(StatusCode::BAD_REQUEST, "absolute URI rejected");
         }
 
-        if let Some(host_val) = req.headers().get(hyper::header::HOST) {
+        if let Some(host_val) = req.headers.get(hyper::header::HOST) {
             let host_name = host_val.to_str().unwrap_or("").split(':').next().unwrap_or("");
             if host_name != "127.0.0.1" && host_name != "localhost" && !host_name.is_empty() {
                 return Self::error_response(StatusCode::BAD_REQUEST, "unauthorized Host header");
@@ -728,7 +884,17 @@ impl LlmProxy {
 
         let (route, remainder) = match self.match_route(raw_path) {
             Some(matched) => matched,
-            None => return Self::error_response(StatusCode::NOT_FOUND, "no matching LLM route"),
+            None => return Self::error_response(StatusCode::NOT_FOUND, no_route_reason(raw_path, &self.routes)),
+        };
+
+        // Read before any credential is looked up: a refused model never touches a lease.
+        let outbound = if route.models.is_empty() {
+            OutboundBody::Stream(body)
+        } else {
+            match checked_body(&req.headers, body, &route.models, &self.model_checks).await {
+                Ok(bytes) => OutboundBody::Checked(bytes),
+                Err((status, reason)) => return Self::error_response(status, reason),
+            }
         };
 
         let broker_route_and_token = match &route.secret {
@@ -760,7 +926,7 @@ impl LlmProxy {
 
         // Prepare forwarded headers: strip guest auth, host, and injected route headers.
         let mut headers = HeaderMap::new();
-        for (name, value) in req.headers() {
+        for (name, value) in &req.headers {
             let name_str = name.as_str();
             if name_str.eq_ignore_ascii_case("authorization")
                 || name_str.eq_ignore_ascii_case("x-api-key")
@@ -943,11 +1109,19 @@ impl LlmProxy {
             }
         }
 
-        let method = req.method().clone();
+        let method = req.method.clone();
 
-        // Forward request stream unbuffered to upstream
-        let body_stream = req.into_body().into_data_stream();
-        let reqwest_body = reqwest::Body::wrap_stream(body_stream);
+        let reqwest_body = match outbound {
+            // Forward request stream unbuffered to upstream
+            OutboundBody::Stream(body) => reqwest::Body::wrap_stream(body.into_data_stream()),
+            // The exact bytes the model check read, with the framing the client sets for them: a guest
+            // `Transfer-Encoding` or `Content-Length` left next to a fixed body could frame it differently upstream.
+            OutboundBody::Checked(bytes) => {
+                headers.remove(hyper::header::TRANSFER_ENCODING);
+                headers.remove(hyper::header::CONTENT_LENGTH);
+                reqwest::Body::from(bytes)
+            }
+        };
 
         let upstream_req = self
             .client
@@ -984,12 +1158,12 @@ impl LlmProxy {
             .unwrap_or_else(|_| Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed to build response"))
     }
 
-    fn error_response(status: StatusCode, msg: &'static str) -> Response<BoxedBody> {
+    fn error_response(status: StatusCode, msg: impl Into<Bytes>) -> Response<BoxedBody> {
         Response::builder()
             .status(status)
             .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
             .body(
-                Full::new(Bytes::from(msg))
+                Full::new(msg.into())
                     .map_err(|never: std::convert::Infallible| -> Box<dyn Error + Send + Sync> { match never {} })
                     .boxed(),
             )
@@ -1120,6 +1294,7 @@ mod route_loader_tests {
             upstream: "https://a.example".into(),
             auth_header: LlmAuthHeader::XApiKey,
             source: RouteSource::Broker,
+            models: Vec::new(),
         });
         assert!(matches!(
             LlmProxy::with_credentials(&[route], None, false),
@@ -1367,6 +1542,7 @@ Connection: close\r\n\r\n",
             upstream: "http://127.0.0.1:1".into(),
             auth_header: LlmAuthHeader::AuthorizationBearer,
             source: RouteSource::Broker,
+            models: Vec::new(),
         });
 
         let proxy = Arc::new(LlmProxy::with_credentials(&[route], Some(source.credentials()), true)?);
@@ -1538,6 +1714,7 @@ Connection: close\r\n\r\n",
             upstream: format!("http://127.0.0.1:{port}"),
             auth_header: LlmAuthHeader::AuthorizationBearer,
             source: RouteSource::Broker,
+            models: Vec::new(),
         });
 
         let proxy = Arc::new(LlmProxy::with_credentials(&[route], Some(source.credentials()), true)?);

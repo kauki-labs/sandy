@@ -401,6 +401,8 @@ async fn submit(state: &Arc<State>, client: &Client, req: Request<Incoming>) -> 
         egress,
         acp: body.acp,
         profile: body.profile,
+        // Not on the HTTP API yet (#1014): a broker client's job takes its profile's LLM targets as they are.
+        llm_targets: Vec::new(),
     };
     let control_response::Result::Submit(done) = rpc(state, control_request::Op::Submit(submit)).await? else {
         return Err(UNAVAILABLE);

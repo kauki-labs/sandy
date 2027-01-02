@@ -203,11 +203,13 @@ pub enum CredentialError {
     /// The broker client could not be built.
     #[error("broker client: {0}")]
     Client(#[source] BrokerError),
-    /// The mint for a route failed.
-    #[error("mint for route {prefix}: {source}")]
+    /// The mint for a route failed. Names the broker target, so a refusal (`403`) says which grant is missing.
+    #[error("mint for route {prefix} (broker target {target}): {source}")]
     Mint {
         /// Route prefix.
         prefix: String,
+        /// Broker target the mint asked for (a name, never a secret).
+        target: String,
         /// The broker failure.
         #[source]
         source: BrokerError,
@@ -604,6 +606,7 @@ where
                 },
                 Err(err) => CredentialError::Mint {
                     prefix: route.prefix.clone(),
+                    target: route.target.clone(),
                     source: err,
                 },
             };
@@ -1241,6 +1244,22 @@ mod fake_broker {
             other => panic!("expected a mint error, got {other:?}"),
         }
         assert_eq!(broker.releases(), vec!["lease-1".to_string()]);
+        Ok(())
+    }
+
+    /// #1014: a broker refusal at start names the status and the broker target it refused, so the run's failure says
+    /// which grant the runner lacks.
+    #[tokio::test]
+    async fn fetch_should_name_status_and_broker_target_when_broker_refuses_a_mint() -> anyhow::Result<()> {
+        let clock = FakeClock::new();
+        let broker = FakeBroker::with_mint(&clock, Box::new(|_, _| Err(BrokerError::Status { status: 403 })));
+        let Err(err) = fetched(&broker, &clock, &config(vec![route("/openrouter", "openrouter.ai")])).await else {
+            anyhow::bail!("a refused mint must fail the fetch");
+        };
+        let text = err.to_string();
+        assert!(text.contains("403"), "{text}");
+        assert!(text.contains("/openrouter"), "{text}");
+        assert!(text.contains("openrouter.ai"), "{text}");
         Ok(())
     }
 

@@ -760,6 +760,28 @@ mod tests {
         Ok(())
     }
 
+    /// #1014: a source route's model allow-list survives the envelope the backend writes (an empty list means any
+    /// model, so a dropped field would fail open).
+    #[test]
+    fn policy_should_keep_source_route_models_through_the_envelope() -> anyhow::Result<()> {
+        let route = LlmRoute::Source(sandy_egress_proxy::LlmSourceRoute {
+            prefix: "/openrouter/api".to_owned(),
+            upstream: "https://openrouter.ai/api".to_owned(),
+            auth_header: sandy_egress_proxy::LlmAuthHeader::AuthorizationBearer,
+            source: sandy_egress_proxy::RouteSource::Broker,
+            models: vec!["m/allowed".to_owned()],
+        });
+        // The same encoding the VM backend writes to the proxy's stdin.
+        let routes = serde_json::to_string(&[&route])?;
+        let json = format!(
+            r#"{{"llm_routes": {routes}, "credentials": {}}}"#,
+            credentials_json(r#"[{"prefix": "/openrouter/api", "source": "openrouter", "target": "openrouter.ai"}]"#)
+        );
+        let parsed = parse_policy_json(&json).map_err(anyhow::Error::msg)?;
+        assert_eq!(parsed.llm_routes, vec![route]);
+        Ok(())
+    }
+
     const FORGE_LEASE: &str = r#"[{"prefix": "/forge", "source": "github", "target": "api.github.com", "scope": {"repositories": ["widget"], "permissions": {"contents": "write"}}}]"#;
 
     #[test]

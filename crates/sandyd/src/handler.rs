@@ -305,14 +305,25 @@ fn proxy_delivery(
     submit: &mut SubmitRequest,
     registry: &JobRegistry,
 ) -> Result<Option<sandy_executor_proto::ProxyCredentialSpec>, String> {
+    // LLM targets narrow a proxy profile's grant; without one nothing holds a broker key for the guest (#1014).
+    let no_proxy_profile = |submit: &SubmitRequest| {
+        if submit.llm_targets.is_empty() {
+            Ok(None)
+        } else {
+            Err(
+                "llm_targets narrows the LLM targets of a delivery = proxy profile; this Submit names no such profile"
+                    .to_owned(),
+            )
+        }
+    };
     let Some((profiles, _)) = registry.profiles() else {
-        return Ok(None);
+        return no_proxy_profile(submit);
     };
     let Some(profile) = submit.profile.as_deref().and_then(|name| profiles.resolve(name).ok()) else {
-        return Ok(None);
+        return no_proxy_profile(submit);
     };
     if profile.delivery() != sandy::Delivery::Proxy {
-        return Ok(None);
+        return no_proxy_profile(submit);
     }
     if submit.credential.is_some() {
         return Err(
@@ -328,11 +339,42 @@ fn proxy_delivery(
                 .to_owned(),
         );
     }
-    let spec = crate::credential::proxy_credential_spec(profile)?;
-    submit
+    let spec = crate::credential::proxy_credential_spec(profile, &submit.llm_targets)?;
+    let egress = submit
         .egress
         .get_or_insert_with(|| sandy_control_proto::EgressPolicy { rules: Vec::new() });
+    llm_egress_refusal(&spec.llm_targets, egress)?;
     Ok(Some(spec))
+}
+
+/// The executor refuses a broker LLM target whose upstream `host:443` the run's egress policy does not allow (INV-2);
+/// the same check here refuses the Submit before any row, naming the provider and the host to add.
+fn llm_egress_refusal(
+    targets: &[sandy_executor_proto::LlmTarget],
+    egress: &sandy_control_proto::EgressPolicy,
+) -> Result<(), String> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let policy = to_allow_list(egress)
+        .and_then(|list| sandy_egress_proxy::Policy::from_allow_list(&list).map_err(|e| e.to_string()))
+        .map_err(|e| format!("egress: {e}"))?;
+    for target in targets {
+        let provider = target
+            .provider
+            .parse::<sandy_api::llm::LlmProvider>()
+            .map_err(|e| format!("llm_targets: {e}"))?;
+        let host = provider.broker_target();
+        let allowed = sandy_egress_proxy::classify_host(host)
+            .is_some_and(|host| policy.check(&sandy_egress_proxy::Target { host, port: 443 }).is_ok());
+        if !allowed {
+            return Err(format!(
+                "LLM target {provider} needs egress to {host}:443, which the job's egress policy does not allow; add \
+                 it to the profile's egress preset"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The refusal for a `delivery = proxy` profile run with no host to place on.
@@ -2031,6 +2073,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         )
     }
@@ -2121,6 +2164,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         )
     }
@@ -3533,6 +3577,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         );
 
@@ -3589,6 +3634,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         );
 
@@ -3641,6 +3687,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         );
 
@@ -3756,6 +3803,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         )
     }
@@ -4102,6 +4150,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         );
         let (dispatch, job, _registry) = place_and_read(request, capabilities, peer_ip).await?;
@@ -5191,6 +5240,104 @@ mod tests {
         Ok(())
     }
 
+    /// Profiles for the LLM target tests (#1014): `llm` grants openrouter behind a preset that allows its host, `bare`
+    /// grants it with no preset (deny-all), `staged` has the default delivery.
+    const LLM_PROFILES: &str = r#"{"profiles":[
+        {"name":"llm","credential":"github-main","targets":["acme/widget"],"capabilities":["read_code"],
+         "egress_preset":"forge-llm","delivery":"proxy",
+         "llm_targets":[{"provider":"openrouter","models":["m-a","m-b"]}]},
+        {"name":"bare","credential":"github-main","targets":["acme/widget"],"capabilities":["read_code"],
+         "delivery":"proxy","llm_targets":[{"provider":"openrouter"}]},
+        {"name":"staged","credential":"github-main","targets":["acme/widget"],"capabilities":["read_code"]}
+    ]}"#;
+    const LLM_PRESET: &str =
+        r#"{"presets":[{"name":"forge-llm","allow":["github.com:443","api.github.com:443","openrouter.ai:443"]}]}"#;
+
+    async fn run_llm_submit(
+        profile: Option<&str>,
+        llm_targets: Vec<sandy_control_proto::LlmTarget>,
+    ) -> anyhow::Result<ProfileRun> {
+        let profiles = sandy::IdentityProfiles::parse(LLM_PROFILES).context("profiles")?;
+        let presets = sandy::EgressPresets::parse(LLM_PRESET).context("presets")?;
+        let registry = Arc::new(
+            JobRegistry::new()
+                .context("registry")?
+                .with_profiles(Arc::new(profiles), Arc::new(presets)),
+        );
+        let mut request = submit_req_with_profile(profile, None);
+        if let Some(control_request::Op::Submit(submit)) = request.op.as_mut() {
+            submit.llm_targets = llm_targets;
+        }
+        run_profile_submit_on(registry, request, proxy_host()).await
+    }
+
+    fn llm_target(provider: &str, models: &[&str]) -> sandy_control_proto::LlmTarget {
+        sandy_control_proto::LlmTarget {
+            provider: provider.to_owned(),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+        }
+    }
+
+    /// #1014: a proxy profile's LLM targets reach the host in the dispatch's spec, narrowed by the Submit's, and
+    /// the preset lets the proxy reach the provider.
+    #[tokio::test]
+    async fn a_proxy_profile_run_carries_its_llm_targets_narrowed_by_the_submit() -> anyhow::Result<()> {
+        for (requested, models) in [
+            (Vec::new(), vec!["m-a", "m-b"]),
+            (vec![llm_target("openrouter", &["m-b"])], vec!["m-b"]),
+        ] {
+            let run = run_llm_submit(Some("llm"), requested).await?;
+            let spec = run
+                .dispatch
+                .as_ref()
+                .and_then(|d| d.proxy_credentials.as_ref())
+                .with_context(|| format!("expected proxy credentials, got {:?}", run.response.result))?;
+            assert_eq!(
+                spec.llm_targets,
+                vec![sandy_executor_proto::LlmTarget {
+                    provider: "openrouter".to_owned(),
+                    models: models.into_iter().map(str::to_owned).collect(),
+                }]
+            );
+            assert!(dispatched_rules(&run)?.is_some_and(|r| r.contains(&("openrouter.ai".to_owned(), 443))));
+        }
+        Ok(())
+    }
+
+    /// #1014: the executor would refuse a provider host the egress policy does not allow; sandyd refuses it first,
+    /// before any row, naming the host to add.
+    #[tokio::test]
+    async fn a_proxy_profile_whose_llm_host_the_egress_policy_denies_is_refused() -> anyhow::Result<()> {
+        let run = run_llm_submit(Some("bare"), Vec::new()).await?;
+        assert_profile_refused("deny-all", &run, "openrouter.ai:443", &["bare"])
+    }
+
+    /// #1014: LLM targets only narrow a proxy profile's grant: with no such profile, or beyond its grant, the Submit
+    /// is refused before any row, never run with a silent empty route table.
+    #[tokio::test]
+    async fn llm_targets_without_a_proxy_profile_grant_are_refused() -> anyhow::Result<()> {
+        for (what, profile, requested, needle) in [
+            ("no profile", None, llm_target("openrouter", &[]), "llm_targets"),
+            ("staged", Some("staged"), llm_target("openrouter", &[]), "llm_targets"),
+            (
+                "not granted",
+                Some("llm"),
+                llm_target("anthropic", &[]),
+                "grants no LLM target",
+            ),
+            (
+                "wider model",
+                Some("llm"),
+                llm_target("openrouter", &["m-z"]),
+                "model list",
+            ),
+        ] {
+            let run = run_llm_submit(profile, vec![requested]).await?;
+            assert_profile_refused(what, &run, needle, &["m-z"])?;
+        }
+        Ok(())
+    }
+
     /// A profile with no preset keeps the free-form allow-list too (INV-7).
     #[tokio::test]
     async fn a_profile_without_a_preset_keeps_its_free_form_allow_list() -> anyhow::Result<()> {
@@ -5782,6 +5929,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         )
     }
@@ -6116,6 +6264,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         )
     }
@@ -6138,6 +6287,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         )
     }
@@ -6160,6 +6310,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         )
     }
@@ -6379,6 +6530,7 @@ mod tests {
                 egress: None,
                 acp: false,
                 profile: None,
+                llm_targets: Vec::new(),
             }),
         )
     }

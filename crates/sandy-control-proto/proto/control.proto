@@ -171,6 +171,18 @@ message SubmitRequest {
   // `egress_preset`, the job's egress policy is that preset, narrowed by `egress` when `egress` names a subset; a rule
   // outside the preset refuses the Submit before any row is written. Absent keeps today's free-form `egress`.
   optional string profile = 14;
+  // Narrow the `delivery = proxy` profile's LLM targets for this job (#1014, `sandy daemon submit --llm-target`):
+  // each names a provider the profile grants, with a model list inside the profile's. Empty takes the profile's
+  // targets as they are. `sandyd` refuses a target the profile does not grant, and any target without such a profile.
+  repeated LlmTarget llm_targets = 15;
+}
+
+// One LLM target: a provider and its model allow-list. Names only, never a key.
+message LlmTarget {
+  // `anthropic`, `openai`, `gemini` or `openrouter`.
+  string provider = 1;
+  // The models the guest may ask for; empty means every model the profile grants.
+  repeated string models = 2;
 }
 
 // A job's egress allow-list: the only destinations the guest may reach.

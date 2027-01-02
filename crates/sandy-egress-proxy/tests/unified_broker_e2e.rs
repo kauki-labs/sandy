@@ -298,24 +298,28 @@ async fn unified_broker_e2e_should_serve_all_llm_routes_inject_tokens_and_releas
             upstream: "http://127.0.0.1:9".into(), // overridden by broker route
             auth_header: LlmAuthHeader::AuthorizationBearer,
             source: RouteSource::Broker,
+            models: Vec::new(),
         }),
         LlmRoute::Source(LlmSourceRoute {
             prefix: "/gemini".into(),
             upstream: "http://127.0.0.1:9".into(),
             auth_header: LlmAuthHeader::XGoogApiKey,
             source: RouteSource::Broker,
+            models: Vec::new(),
         }),
         LlmRoute::Source(LlmSourceRoute {
             prefix: "/openai".into(),
             upstream: "http://127.0.0.1:9".into(),
             auth_header: LlmAuthHeader::AuthorizationBearer,
             source: RouteSource::Broker,
+            models: Vec::new(),
         }),
         LlmRoute::Source(LlmSourceRoute {
             prefix: "/openrouter/api".into(),
             upstream: "http://127.0.0.1:9".into(),
             auth_header: LlmAuthHeader::AuthorizationBearer,
             source: RouteSource::Broker,
+            models: Vec::new(),
         }),
     ];
 

@@ -27,6 +27,7 @@ pub mod cred;
 pub mod discovery;
 pub mod egress;
 pub mod environment;
+pub mod llm;
 pub mod provision;
 pub mod result;
 pub mod seed;
