@@ -428,39 +428,23 @@ fn the_binary_refuses_a_wrong_pin() -> Result<()> {
     Ok(())
 }
 
-/// Commands that are not wired over the broker yet say so instead of silently using the local socket.
+/// `doctor` never uses a broker: an explicit remote flag on it is refused rather than silently dropped.
 #[test]
-fn commands_not_wired_over_the_broker_are_refused() -> Result<()> {
+fn doctor_refuses_remote_flags() -> Result<()> {
     let ca = Ca::root("apps-ca")?;
     let broker = start(&ca, Mode::Normal)?;
     let (dir, _) = identity_dir(&ca)?;
     let home = tempfile::tempdir()?;
-    for args in [
-        vec!["doctor"],
-        vec!["ls"],
-        vec!["daemon", "status", "job-1"],
-        vec!["status", "job-1"],
-    ] {
-        let out = sandy(home.path())
-            .args(remote_args(&broker, dir.path()))
-            .args(&args)
-            .output()?;
-        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out.stderr));
-        let err = text(&out.stderr);
-        let want = if args[0] == "doctor" {
-            "does not use a broker"
-        } else {
-            "not available over --broker"
-        };
-        assert!(err.contains(want), "{args:?}: {err}");
-    }
-    // `--wait` is refused before anything is sent.
     let out = sandy(home.path())
         .args(remote_args(&broker, dir.path()))
-        .args(SUBMIT)
-        .arg("--wait")
+        .arg("doctor")
         .output()?;
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("does not use a broker"),
+        "{}",
+        text(&out.stderr)
+    );
     assert!(broker.requests().is_empty());
     Ok(())
 }

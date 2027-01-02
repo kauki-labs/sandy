@@ -9,6 +9,14 @@ use std::time::Duration;
 use sandy::{ProcessExit, ResultEnvelope};
 use sandy_control_proto::{JobStatus, StatusResponse};
 
+use crate::output::{JobStatusReport, OutputFormat, emit};
+
+/// How often a waiting client asks for the job's status.
+pub const WAIT_POLL: Duration = Duration::from_millis(500);
+
+/// How long a client waits for the job to end after it cancelled it on Ctrl-C.
+pub const CANCEL_SETTLE: Duration = Duration::from_secs(15);
+
 /// Why a wait ended without a terminal status.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WaitError {
@@ -43,6 +51,25 @@ pub fn exit_band(status: &StatusResponse) -> Option<ProcessExit> {
     } else {
         ProcessExit::TaskFailure
     })
+}
+
+/// Print `status` as `daemon status` does and return the exit band it gives. A job still not terminal here is an
+/// infrastructure fault (the wait gave up).
+#[must_use]
+pub fn report_and_band(status: &StatusResponse, output: OutputFormat) -> i32 {
+    let band = exit_band(status).unwrap_or(ProcessExit::InfraFault);
+    match JobStatusReport::from_response(status) {
+        Ok(report) => {
+            if emit(&report, output).is_err() {
+                return ProcessExit::InfraFault.code();
+            }
+            band.code()
+        }
+        Err(e) => {
+            eprintln!("sandy: sandyd sent a status reply with a result envelope that does not decode: {e}");
+            ProcessExit::InfraFault.code()
+        }
+    }
 }
 
 /// Whether `status` is a state a job can no longer leave.

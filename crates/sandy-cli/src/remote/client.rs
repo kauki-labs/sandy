@@ -1,21 +1,25 @@
 //! The HTTP client over the mutual-TLS stream: one connection per request, JSON in and out.
 //!
-//! Every broker route is a [`RemoteClient::request`] away. This unit wires the submit path
-//! ([`RemoteClient::submit_job`], [`RemoteClient::job_status`]); the other routes follow the same shape.
+//! Every broker route is a [`RemoteClient::request`] away. The job routes the CLI has a command for are wrapped here
+//! ([`RemoteClient::submit_job`], [`RemoteClient::job_status`], [`RemoteClient::list_jobs`],
+//! [`RemoteClient::cancel_job`], [`RemoteClient::attach_job`] and [`RemoteClient::open_stream`]).
 
 use std::time::Duration;
 
 use base64::Engine as _;
 use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::{Method, Request, body::Bytes, header};
+use hyper::{
+    Method, Request, Response,
+    body::{Bytes, Incoming},
+    header,
+};
 use hyper_util::rt::TokioIo;
 use sandy::ProcessExit;
 use sandy_conn::TlsIdentity;
-use sandy_control_proto::{IsolationClass, SubmitRequest, control_request};
+use sandy_control_proto::{IsolationClass, SubmitRequest};
 use serde_json::{Value, json};
 
-use super::{RemoteConfig, identity};
-use crate::output::{OutputFormat, SubmittedJob, emit};
+use super::{RemoteConfig, identity, stream::Lines};
 
 /// The longest response body read: a job record is small.
 const MAX_RESPONSE: usize = 1024 * 1024;
@@ -50,7 +54,11 @@ pub enum RemoteError {
     #[error("the broker did not answer within {0:?}")]
     TimedOut(Duration),
     /// The broker refused the request.
-    #[error("the broker answered {status}{}", .code.as_deref().map(|c| format!(" ({c})")).unwrap_or_default())]
+    #[error(
+        "the broker answered {status}{}{}",
+        .code.as_deref().map(|c| format!(" ({c})")).unwrap_or_default(),
+        refusal_note(*.status)
+    )]
     Refused {
         /// The HTTP status.
         status: u16,
@@ -66,6 +74,24 @@ pub enum RemoteError {
     /// A job id that is not a plain token.
     #[error("not a job id")]
     BadJobId,
+    /// The job's output stream broke the documented framing. The text is fixed, never the broker's.
+    #[error("the job stream failed: {0}")]
+    Stream(&'static str),
+}
+
+/// What a refusal usually means, so the message helps without the broker's own free text (which is not shown). The
+/// broker answers `403 forbidden` alike for a profile the client may not use, an isolation class above its limit and
+/// a host path outside its roots, so the note names all three.
+fn refusal_note(status: u16) -> &'static str {
+    match status {
+        401 => ": the client certificate was not accepted or has expired",
+        403 => {
+            ": this client may not do that; check the profile, the isolation class, and that every host path lies \
+             under one of the client's broker-side roots"
+        }
+        404 => ": no such job for this client (it may belong to another client, or the broker may have restarted)",
+        _ => "",
+    }
 }
 
 /// A client bound to one broker and one identity.
@@ -99,6 +125,24 @@ impl RemoteClient {
     }
 
     async fn exchange(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Reply, RemoteError> {
+        let response = self.send(method, path, body).await?;
+        let status = response.status().as_u16();
+        let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
+            .collect()
+            .await
+            .map_err(|_| RemoteError::Http("response body"))?
+            .to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        Ok(Reply { status, body })
+    }
+
+    /// Connect, handshake and send one request; the response head is back, its body is not read yet.
+    async fn send(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response<Incoming>, RemoteError> {
         let url = &self.config.url;
         let target = url.authority();
         let mut last = None;
@@ -142,23 +186,10 @@ impl RemoteClient {
         let request = request
             .body(Full::new(Bytes::from(payload)))
             .map_err(|_| RemoteError::Http("request"))?;
-        let response = sender
+        sender
             .send_request(request)
             .await
-            .map_err(|_| RemoteError::Http("send"))?;
-        let status = response.status().as_u16();
-        let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
-            .collect()
-            .await
-            .map_err(|_| RemoteError::Http("response body"))?
-            .to_bytes();
-        let body = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
-        };
-        Ok(Reply { status, body })
+            .map_err(|_| RemoteError::Http("send"))
     }
 
     /// `POST /v1/jobs`. Returns the new job's id.
@@ -188,10 +219,80 @@ impl RemoteClient {
         let reply = self.request(Method::GET, &format!("/v1/jobs/{job_id}"), None).await?;
         Ok(refuse_unless(reply, &[200])?.body)
     }
+
+    /// `GET /v1/jobs`: the caller's own jobs, as `{"jobs": [...]}`.
+    ///
+    /// # Errors
+    /// [`RemoteError::Refused`] for any status but `200`.
+    pub async fn list_jobs(&self) -> Result<Value, RemoteError> {
+        let reply = self.request(Method::GET, "/v1/jobs", None).await?;
+        Ok(refuse_unless(reply, &[200])?.body)
+    }
+
+    /// `POST /v1/jobs/{id}/cancel`. The broker holds the attach token, so none is sent.
+    ///
+    /// # Errors
+    /// [`RemoteError::BadJobId`] for an id that is not a plain token, [`RemoteError::Refused`] for any status but
+    /// `200`.
+    pub async fn cancel_job(&self, job_id: &str) -> Result<(), RemoteError> {
+        if !is_token(job_id) {
+            return Err(RemoteError::BadJobId);
+        }
+        let reply = self
+            .request(Method::POST, &format!("/v1/jobs/{job_id}/cancel"), None)
+            .await?;
+        refuse_unless(reply, &[200]).map(drop)
+    }
+
+    /// `POST /v1/jobs/{id}/attach`: the single-use path of the job's output stream.
+    ///
+    /// The path is checked to be exactly `/v1/jobs/{id}/stream/{ticket}` for this job and a plain-token ticket, so
+    /// a hostile answer cannot make the client request another route, host or query.
+    ///
+    /// # Errors
+    /// [`RemoteError::BadJobId`], [`RemoteError::Refused`] for any status but `200`, [`RemoteError::Shape`] for a
+    /// stream location that is not the expected path.
+    pub async fn attach_job(&self, job_id: &str) -> Result<String, RemoteError> {
+        if !is_token(job_id) {
+            return Err(RemoteError::BadJobId);
+        }
+        let reply = self
+            .request(Method::POST, &format!("/v1/jobs/{job_id}/attach"), None)
+            .await?;
+        let reply = refuse_unless(reply, &[200])?;
+        let prefix = format!("/v1/jobs/{job_id}/stream/");
+        reply.body["stream_url"]
+            .as_str()
+            .filter(|url| url.strip_prefix(&prefix).is_some_and(is_token))
+            .map(str::to_owned)
+            .ok_or(RemoteError::Shape)
+    }
+
+    /// `GET` a stream path from [`RemoteClient::attach_job`]: the response head is awaited under the request timeout,
+    /// the body is then read line by line for as long as the broker keeps it open.
+    ///
+    /// # Errors
+    /// [`RemoteError`] for a failure before the body starts; [`RemoteError::Refused`] for any status but `200`.
+    pub async fn open_stream(&self, path: &str) -> Result<Lines, RemoteError> {
+        let response = tokio::time::timeout(REQUEST_TIMEOUT, self.send(Method::GET, path, None))
+            .await
+            .map_err(|_| RemoteError::TimedOut(REQUEST_TIMEOUT))??;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
+                .collect()
+                .await
+                .map(|b| b.to_bytes())
+                .unwrap_or_default();
+            let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+            return Err(refusal(&Reply { status, body }));
+        }
+        Ok(Lines::new(response.into_body()))
+    }
 }
 
 /// A job id or error code as the broker issues them: short, ASCII letters, digits, `-`, `_` and `.`.
-fn is_token(s: &str) -> bool {
+pub(super) fn is_token(s: &str) -> bool {
     // An alphanumeric first byte keeps `.` and `..` out of the path.
     s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && s.len() <= 128
@@ -203,11 +304,15 @@ fn refuse_unless(reply: Reply, ok: &[u16]) -> Result<Reply, RemoteError> {
     if ok.contains(&reply.status) {
         return Ok(reply);
     }
-    let code = reply.body["code"].as_str().filter(|c| is_token(c)).map(str::to_owned);
-    Err(RemoteError::Refused {
+    Err(refusal(&reply))
+}
+
+/// The refusal a non-success reply is. The broker's free text is not kept; only a plain-token `code` is.
+fn refusal(reply: &Reply) -> RemoteError {
+    RemoteError::Refused {
         status: reply.status,
-        code,
-    })
+        code: reply.body["code"].as_str().filter(|c| is_token(c)).map(str::to_owned),
+    }
 }
 
 /// The broker's `POST /v1/jobs` body for the fields of a control-protocol submit. Fields the broker has no field for
@@ -257,72 +362,16 @@ pub fn job_body(request: &SubmitRequest) -> Result<Value, RemoteError> {
 ///
 /// INV-11: band 3 is the only retryable band. A 4xx refusal repeats unchanged (bad request, authentication, a
 /// forbidden profile), so it is band 2; 408 and 429 ask for a retry, and 5xx and transport failures are band 3.
-fn exit_band(e: &RemoteError) -> ProcessExit {
+pub(super) fn exit_band(e: &RemoteError) -> ProcessExit {
     match e {
         RemoteError::Refused { status: 400..=499, .. }
             if !matches!(e, RemoteError::Refused { status: 408 | 429, .. }) =>
         {
             ProcessExit::InvalidPlan
         }
+        // A bad id or an unsupported flag is the caller's input and repeats unchanged.
+        RemoteError::BadJobId | RemoteError::Unsupported(_) => ProcessExit::InvalidPlan,
         _ => ProcessExit::InfraFault,
-    }
-}
-
-/// Run one control operation over the broker and print its result like the local path does. Only a submit is wired
-/// so far; the rest say so. Returns the process exit code.
-pub async fn dispatch(config: &RemoteConfig, op: control_request::Op, output: OutputFormat, wait: bool) -> i32 {
-    let fail = |e: &RemoteError| {
-        eprintln!("sandy: {e}");
-        exit_band(e).code()
-    };
-    let control_request::Op::Submit(request) = op else {
-        eprintln!("sandy: this command is not available over --broker yet; only `daemon submit` is");
-        return ProcessExit::InvalidPlan.code();
-    };
-    if wait {
-        eprintln!("sandy: waiting for a job is not available over --broker yet; submit without --wait");
-        return ProcessExit::InvalidPlan.code();
-    }
-    let body = match job_body(&request) {
-        Ok(body) => body,
-        Err(e @ (RemoteError::Unsupported(_) | RemoteError::Shape)) => {
-            eprintln!("sandy: {e}");
-            return ProcessExit::InvalidPlan.code();
-        }
-        Err(e) => return fail(&e),
-    };
-    // An interrupt ends the process, so the work runs under a select: dropping it ends the identity command's group.
-    let work = async {
-        let client = RemoteClient::open(config, identity::Limits::default()).await?;
-        client.submit_job(&body).await
-    };
-    let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("sandy: could not install the interrupt handlers: {e}");
-            return ProcessExit::InfraFault.code();
-        }
-    };
-    let submitted = tokio::select! {
-        r = work => r,
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("sandy: interrupted");
-            return 130;
-        }
-        _ = term.recv() => {
-            eprintln!("sandy: terminated");
-            return 143;
-        }
-    };
-    match submitted {
-        Ok(job_id) => {
-            let shown = SubmittedJob {
-                job_id,
-                acp_socket: None,
-            };
-            emit(&shown, output).map_or_else(|code| code, |()| ProcessExit::Succeeded.code())
-        }
-        Err(e) => fail(&e),
     }
 }
 

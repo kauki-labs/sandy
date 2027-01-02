@@ -896,11 +896,7 @@ fn run_wait_bound(job_timeout_secs: Option<u32>) -> u64 {
     DEFAULT_WAIT_TIMEOUT_SECS.max(job.saturating_add(RUN_WAIT_SLACK_SECS))
 }
 
-/// How often a waiting client asks the daemon for the job's status.
-const WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// How long a client waits for the job to end after it cancelled it on Ctrl-C.
-const CANCEL_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
+use sandy_cli::wait::{CANCEL_SETTLE, WAIT_POLL, report_and_band};
 
 /// One `Status` call on `stream`, as the wait loop's fetch: the daemon's answer, or a message naming what went wrong.
 async fn status_call(
@@ -918,24 +914,6 @@ async fn status_call(
             other => Err(format!("the daemon answered a status request with {other:?}")),
         },
         Err(e) => Err(format!("the daemon call failed: {e}")),
-    }
-}
-
-/// Print `status` as `daemon status` does and return the exit band it gives. A job still not terminal here is an
-/// infrastructure fault (the wait gave up).
-fn report_and_band(status: &sandy_control_proto::StatusResponse, output: OutputFormat) -> i32 {
-    let band = sandy_cli::wait::exit_band(status).unwrap_or(ProcessExit::InfraFault);
-    match JobStatusReport::from_response(status) {
-        Ok(report) => {
-            if emit(&report, output).is_err() {
-                return ProcessExit::InfraFault.code();
-            }
-            band.code()
-        }
-        Err(e) => {
-            eprintln!("sandy: sandyd sent a status reply with a result envelope that does not decode: {e}");
-            ProcessExit::InfraFault.code()
-        }
     }
 }
 
@@ -1304,6 +1282,8 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
     };
 
     // Remote mode has no local socket to resolve or dial; the request goes to the broker after it is built below.
+    // Over a broker the attach token stays with the broker: none is read here, and no local warning applies.
+    let over_broker = matches!(transport, Transport::Remote(_));
     let link = match transport {
         Transport::Remote(config) => Link::Remote(config),
         Transport::Local => {
@@ -1343,7 +1323,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
 
     // `daemon wait`, and `daemon submit --wait` after its Submit: poll Status to a terminal state within this bound.
     // The interrupt handlers go in first, so a Ctrl-C during the Submit still cancels the job it creates.
-    let interrupts = if wait_bound_of(&op).is_some() {
+    let interrupts = if wait_bound_of(&op).is_some() && !over_broker {
         match Interrupts::install() {
             Ok(i) => Some(i),
             Err(e) => {
@@ -1417,8 +1397,12 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
         DaemonOp::Cancel { job_id } => {
             // Cancel needs the job's attach token (#540), read back from where `submit` persisted it,
             // the same way `attach` does.
-            let attach_token = sandy_cli::attach::read_attach_token(&job_id);
-            if attach_token.is_none() {
+            let attach_token = if over_broker {
+                None
+            } else {
+                sandy_cli::attach::read_attach_token(&job_id)
+            };
+            if attach_token.is_none() && !over_broker {
                 // Not the job id: the daemon's refusal says nothing about the job either (#540).
                 eprintln!(
                     "sandy: no attach token is saved on this host for that job; sandyd cancels a job only for the \
@@ -1434,7 +1418,11 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
             // invocation). `None` (no file, or any read failure) just falls
             // back to `session_matches` server-side, same as before this
             // existed.
-            let attach_token = sandy_cli::attach::read_attach_token(&job_id);
+            let attach_token = if over_broker {
+                None
+            } else {
+                sandy_cli::attach::read_attach_token(&job_id)
+            };
             control_request::Op::Attach(AttachRequest {
                 job_id,
                 attach_token,
@@ -1453,7 +1441,7 @@ async fn dispatch_daemon_async(op: DaemonOp, output: OutputFormat, transport: Tr
     let (socket, mut stream) = match link {
         Link::Local { socket, stream } => (socket, stream),
         Link::Remote(config) => {
-            return sandy_cli::remote::dispatch(&config, request_op, output, wait_bound.is_some()).await;
+            return sandy_cli::remote::dispatch(&config, request_op, output, wait_bound).await;
         }
     };
     let response = match sandy_control_proto::client::call(&mut stream, 1, request_op).await {

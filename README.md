@@ -132,8 +132,8 @@ sandy daemon list
 
 `sandy daemon submit` can reach a hosted broker's `/v1/*` API over mutual TLS
 instead of the local socket ([`docs/decisions/broker-api.md`](docs/decisions/broker-api.md), decisions 10 and 11).
-Only `daemon submit` without `--wait` is wired so far (`sandy run` waits, so it is not); every other command refuses the remote flags rather than
-fall back to the local socket. Without any remote flag or variable the local socket is used exactly as before, and
+Every job verb that has a broker route goes over it (table below); every other command refuses the remote flags rather
+than fall back to the local socket. Without any remote flag or variable the local socket is used exactly as before, and
 remote flags together with `$SANDY_SOCK` are refused.
 
 | Flag                       | Env                        | Effect                                                                                                                                                                                                                                                                           |
@@ -147,6 +147,54 @@ remote flags together with `$SANDY_SOCK` are refused.
 
 Give exactly one of `--identity-cmd` and `--identity-dir`. Errors name the failure class and never print certificate
 or key bytes.
+
+##### Routes
+
+Every broker route that has a command on the local socket too:
+
+| Command                       | Broker route                                                          | Over a broker                                                                                                                                                                                       |
+| ----------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `daemon submit`               | `POST /v1/jobs`                                                       | prints the job id                                                                                                                                                                                   |
+| `daemon submit --wait`, `run` | `POST /v1/jobs`, then `GET /v1/jobs/{id}` every 0.5 s                 | exits by the job's state; Ctrl-C or SIGTERM cancels the job (`POST .../cancel`), then reports it                                                                                                    |
+| `status`, `daemon status`     | `GET /v1/jobs/{id}`                                                   | prints state, exit code and (`-o json`) console tail                                                                                                                                                |
+| `wait`, `daemon wait`         | `GET /v1/jobs/{id}` until terminal                                    | Ctrl-C stops the wait only, exit 1                                                                                                                                                                  |
+| `ls`, `daemon list`           | `GET /v1/jobs`                                                        | only this client's jobs                                                                                                                                                                             |
+| `kill`, `daemon cancel`       | `POST /v1/jobs/{id}/cancel`                                           | the broker holds the attach token, so none is read or needed                                                                                                                                        |
+| `daemon attach`               | `POST /v1/jobs/{id}/attach`, then `GET /v1/jobs/{id}/stream/{ticket}` | copies the job's output to stdout as it arrives; `-o json` is NDJSON (`output`, then `exit`); Ctrl-C drops the stream and leaves the job running (exit 130); a `fault:` end or a cut stream exits 3 |
+
+Exit bands match the local path: a refusal the caller can only fix (`401`, `403`, `404`, any other 4xx but `408` and
+`429`, a bad job id, an unsupported flag) is `2`; a broker or transport fault, a malformed answer, a timeout and a cut
+stream is `3`; a waited job exits `0` succeeded and `1` failed or cancelled.
+
+Remote submit:
+
+- The manifest travels base64 in the body. `--input`, `--out` and `--secret` host paths must be absolute with no `..`;
+  they are checked here and resolved by the broker against your broker-side roots, and nothing is uploaded. A path
+  outside the roots gets `403`, which the broker also uses for a profile or isolation class your record does not allow;
+  the message names all three causes.
+- A flake reference (`--flake`, or a template) is sent as typed and resolved by the executor on its own host. A path
+  reference such as `./x` or `.` names the executor's filesystem, not this machine's directory, and is not uploaded.
+- `--credential`, `--cred-capability`, `--digests` and `--cap-file` have no field in the broker API and are refused.
+
+Known limits:
+
+- Environments (`POST/GET /v1/environments`, `GET/DELETE /v1/environments/{id}`, `.../cancel`, `.../stop`, `.../resume`,
+  `.../link`), `POST /v1/tasks/end` and `GET /v1/jobs/{id}/output` have no `sandy` command on the local socket either,
+  so none was added; use the HTTP API directly.
+- `gc` and `daemon prune` have no broker route and are refused.
+- The broker sends no result envelope, so a failed job over `--wait` exits `1` (the local path can exit `3` for a
+  retryable failure) and `-o json` shows `"result": null`.
+- `attach` is read-only: no stdin, no terminal mode, no cap, no `attached` JSON line and no transcript archive.
+- Plain `attach` writes the job's raw output bytes to your terminal, as the local `attach` does (stripping escape
+  codes would break colour). A job's own escape sequences therefore reach your terminal: attach only to jobs you
+  trust, or use `-o json`, which carries the bytes base64-encoded.
+- The attach stream has no idle timeout: the broker sends only `output` and `exit` lines, no keepalive, so a quiet job
+  is indistinguishable from a stalled connection. Ctrl-C drops the stream.
+- A second Ctrl-C (or SIGTERM) while the submit request of `submit --wait`, or the cancel request after a first
+  signal, is in flight exits at once (130 or 143) instead of waiting out the 60 s request timeout. The job may
+  already exist or still be running; for `submit --wait` its id is unknown until the reply.
+- A job the broker no longer knows (older than its restart) is `404`. A short-lived identity certificate that expires
+  during a long wait ends the wait with exit 3 (a poll error is a fault, as locally).
 
 ### Running `sandyd` across multiple hosts
 
