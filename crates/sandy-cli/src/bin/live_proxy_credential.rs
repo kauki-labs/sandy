@@ -213,7 +213,10 @@ impl Config {
         }
         let repo = need("SANDY_LIVE_REPO")?;
         if repo.len() > MAX_REPO_LEN || !repo.split_once('/').is_some_and(|(o, n)| repo_part(o) && repo_part(n)) {
-            return Err(ConfigError::Invalid("SANDY_LIVE_REPO", "must be owner/name"));
+            return Err(ConfigError::Invalid(
+                "SANDY_LIVE_REPO",
+                "must be owner/name, at most 36 characters",
+            ));
         }
         let flake = need("SANDY_LIVE_FLAKE")?;
         if flake.len() > 300 || flake.starts_with('-') || flake.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -253,7 +256,7 @@ impl Config {
         if !all_of(&model, "._:/-", MAX_MODEL_LEN) {
             return Err(ConfigError::Invalid(
                 "SANDY_LIVE_LLM_MODEL",
-                "letters, digits and '._:/-' only",
+                "letters, digits and '._:/-' only, at most 24 characters",
             ));
         }
         let isolation = var("SANDY_LIVE_ISOLATION_CLASS").unwrap_or_else(|| "untrusted".to_owned());
@@ -758,12 +761,21 @@ fn printable_status(status: &str) -> String {
         .collect()
 }
 
+/// One job per scenario: both scripts in one job would not fit the guest console's single command line.
 fn run(config: &Config, scenarios: &[Scenario]) -> ExitCode {
+    let failed = scenarios
+        .iter()
+        .fold(false, |failed, s| run_job(config, &[*s]) | failed);
+    ExitCode::from(u8::from(failed))
+}
+
+/// Submit one job and report its scenarios; true when any failed.
+fn run_job(config: &Config, scenarios: &[Scenario]) -> bool {
     let fail_all = |reason: &str| {
         for s in scenarios {
             println!("FAIL {}: {reason}", s.name());
         }
-        ExitCode::from(1)
+        true
     };
     let outcome = match submit(config, scenarios) {
         Ok(o) => o,
@@ -787,7 +799,7 @@ fn run(config: &Config, scenarios: &[Scenario]) -> ExitCode {
             }
         }
     }
-    ExitCode::from(u8::from(failed))
+    failed
 }
 
 fn usage_error(message: &str) -> ExitCode {
@@ -940,8 +952,10 @@ mod tests {
         let over_repo = format!("{}/x", fill(MAX_REPO_LEN - 1, "a"));
         let err = with(over_repo, "m".into(), "anthropic").expect_err("repo over the bound");
         assert!(err.to_string().contains("SANDY_LIVE_REPO"), "{err}");
+        assert!(err.to_string().contains("at most 36 characters"), "{err}");
         let err = with("a/b".into(), fill(MAX_MODEL_LEN + 1, "m"), "anthropic").expect_err("model over the bound");
         assert!(err.to_string().contains("SANDY_LIVE_LLM_MODEL"), "{err}");
+        assert!(err.to_string().contains("at most 24 characters"), "{err}");
 
         // The largest accepted values, with the characters that quote worst, still fit on one line.
         let owner = 19;
@@ -949,8 +963,14 @@ mod tests {
         assert_eq!(repo.len(), MAX_REPO_LEN);
         for provider in ["anthropic", "openrouter"] {
             let c = with(repo.clone(), fill(MAX_MODEL_LEN, ":"), provider).expect("the worst accepted values");
-            let script = guest_script(&c, &BOTH);
-            assert!(fits_one_line(&script), "{provider}: {} bytes", script.len());
+            for scenario in BOTH {
+                let script = guest_script(&c, &[scenario]);
+                assert!(
+                    fits_one_line(&script),
+                    "{provider} {scenario:?}: {} bytes",
+                    script.len()
+                );
+            }
         }
     }
 
@@ -1290,17 +1310,50 @@ mod tests {
         }
     }
 
-    /// The command is shell-quoted, then base64-encoded onto one tty line of about 4095 bytes. Worst case a quote
-    /// grows four-fold; the relay adds its own argv in front.
+    /// The guest console takes the whole command as one tty line of about 4095 bytes (canonical mode; see
+    /// `MAX_SERVICE_ENV_BYTES` in `sandy-host-executor`). `build_frame` (impls/vm console/protocol.rs) shell-quotes the
+    /// argv, base64-encodes it and wraps it in a shell frame; a flake dispatch puts the relay and agent argv in front
+    /// of the job. Each part below is a deliberate over-estimate of what that code emits.
+    const CONSOLE_LINE_BYTES: usize = 4095;
+    /// `build_frame` text around the payload: two split-literal sentinels (`printf '%s%s' '..' '..'` plus a
+    /// `<<SANDY-<uuid>-START>>` marker, about 70 each), `printf '%s' '' | base64 -d | sh`, `__rc=$?` and `exit=%d`.
+    const FRAME_BYTES: usize = 230;
+    /// `egress_relay_argv` before the forge targets: the sandy-agent store path (about 80), `egress-relay`,
+    /// `--vsock-port N`, `--llm-vsock-port N` and `--`, each quoted.
+    const RELAY_BYTES: usize = 160;
+    /// One `'--forge-target' 'owner/name'` pair with a repository at `MAX_REPO_LEN`.
+    const FORGE_TARGET_BYTES: usize = 60;
+    /// Forge targets a run may carry: the profile's repository and one more.
+    const FORGE_TARGETS: usize = 2;
+    /// `agent_command_argv`: `env SANDY_HISTORY_LINES=N`, the second sandy-agent store path, `--vsock-listen N`
+    /// and `--`. The optional `SANDY_SERVICE=` entry is not budgeted: this job's flake has no service spec.
+    const AGENT_BYTES: usize = 170;
+    /// The job's own `'sh' '-c'` and the quotes around the script.
+    const JOB_WRAPPER_BYTES: usize = 12;
+
+    /// Worst case a quote in the script grows four-fold when shell-quoted, and base64 grows the whole by 4/3.
     fn fits_one_line(script: &str) -> bool {
         let quoted = script.len() + 3 * script.matches('\'').count();
-        (quoted + 400).div_ceil(3) * 4 <= 4000
+        let argv = quoted + JOB_WRAPPER_BYTES + RELAY_BYTES + FORGE_TARGET_BYTES * FORGE_TARGETS + AGENT_BYTES;
+        FRAME_BYTES + argv.div_ceil(3) * 4 <= CONSOLE_LINE_BYTES
     }
 
     #[test]
-    fn the_script_fits_one_console_line_with_room_for_the_relay_prefix() {
-        let script = guest_script(&config(), &BOTH);
-        assert!(fits_one_line(&script), "script is {} bytes", script.len());
+    fn the_script_fits_one_console_line_with_room_for_the_relay_and_agent_argv() {
+        // The default `all` run submits one job per scenario.
+        for scenario in BOTH {
+            let script = guest_script(&config(), &[scenario]);
+            assert!(fits_one_line(&script), "{scenario:?} script is {} bytes", script.len());
+        }
+    }
+
+    #[test]
+    fn the_budget_counts_the_frame_and_the_agent_argv_not_just_the_relay_prefix() {
+        // Fits the old helper (400 bytes of prefix, 4000 encoded) but overflows the real line once the frame and
+        // the agent argv are counted.
+        let script = "a".repeat(2500);
+        assert!((script.len() + 400).div_ceil(3) * 4 <= 4000);
+        assert!(!fits_one_line(&script));
     }
 
     #[test]
