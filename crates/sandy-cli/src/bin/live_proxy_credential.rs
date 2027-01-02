@@ -673,6 +673,11 @@ fn submit(config: &Config, scenarios: &[Scenario]) -> Result<JobOutcome, String>
     }
 }
 
+/// Only a job that ended `JOB_STATUS_SUCCEEDED` can pass: a failed or cancelled job is not "both succeed".
+fn check_job_status(_status: &str) -> Result<(), String> {
+    todo!()
+}
+
 /// A job state name made printable: the wire names are upper-case words and underscores.
 fn printable_status(status: &str) -> String {
     status
@@ -995,7 +1000,8 @@ mod tests {
             "[ 12.0] LIVE|tools|git=ok|curl=ok\r",
             "LIVE|clone|result=ok|route=forge|rc=0",
             "LIVE|llm|http=200",
-            "LIVE|refusal|http=000|connect=403",
+            "LIVE|refusal|http=000|connect=403|allowed=200",
+            "LIVE|scan-tool|result=ok",
             "LIVE|scan-env|result=clean|hits=",
             "LIVE|scan-proc|result=clean|hits=",
             "LIVE|scan-fs|result=clean|hits=",
@@ -1281,7 +1287,10 @@ mod tests {
         );
         write(
             "curl",
-            &format!("case \"$*\" in *example.com*) printf '000 403';; *) printf '{curl_http}';; esac"),
+            &format!(
+                "case \"$*\" in *example.com*) printf '000 403';; *api.github.com*) printf 200;; *) printf \
+                 '{curl_http}';; esac"
+            ),
         );
         dir
     }
@@ -1459,5 +1468,71 @@ mod tests {
         assert!(out.contains("LIVE|scan-proc|result=error"), "{out}");
         let err = evaluate(Scenario::CloneLlm, &parse_report(&out).expect("parses")).expect_err("error");
         assert!(err.contains("scan-proc") && err.contains("incomplete"), "{err}");
+    }
+
+    #[test]
+    fn a_route_under_another_repository_is_not_the_forge_route() {
+        let out = Guest::new("200").run(
+            &[Scenario::CloneLlm],
+            &[("STUB_GIT_URL", "http://127.0.0.1:3129/forge/git/other/repo")],
+        );
+        assert!(out.contains("route=direct"), "{out}");
+    }
+
+    #[test]
+    fn a_broken_grep_fails_the_scans_instead_of_reporting_clean() {
+        let guest = Guest::new("200");
+        let p = guest.stub.path().join("grep");
+        std::fs::write(&p, "#!/bin/sh\nexit 2\n").expect("write");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        let report = parse_report(&out).expect("parses");
+        assert_eq!(report.field("scan-tool", "result"), Some("bad"), "{out}");
+        assert!(
+            evaluate(Scenario::CloneLlm, &report)
+                .expect_err("bad")
+                .contains("scan-tool")
+        );
+    }
+
+    #[test]
+    fn a_working_grep_passes_the_scan_canary_and_leaves_no_canary_behind() {
+        let guest = Guest::new("200");
+        let out = guest.run(&[Scenario::CloneLlm], &[]);
+        assert!(out.contains("LIVE|scan-tool|result=ok"), "{out}");
+        assert!(
+            out.contains("scan-fs|result=clean"),
+            "the canary file was left in the scanned tree: {out}"
+        );
+    }
+
+    #[test]
+    fn the_refusal_needs_an_allowed_host_to_connect_as_a_control() {
+        let ok = |l: &str| evaluate(Scenario::Refusal, &with("refusal", l));
+        assert!(ok("LIVE|refusal|http=000|connect=403|allowed=200").is_ok());
+        for bad in [
+            "LIVE|refusal|http=000|connect=403|allowed=403",
+            "LIVE|refusal|http=000|connect=403|allowed=000",
+            "LIVE|refusal|http=000|connect=403",
+        ] {
+            let err = ok(bad).expect_err(bad);
+            assert!(err.contains("control"), "{bad}: {err}");
+        }
+        let out = Guest::new("200").run(&[Scenario::Refusal], &[]);
+        assert!(out.contains("connect=403|allowed=200"), "{out}");
+    }
+
+    #[test]
+    fn only_a_succeeded_job_can_pass() {
+        assert!(check_job_status("JOB_STATUS_SUCCEEDED").is_ok());
+        for s in ["JOB_STATUS_FAILED", "JOB_STATUS_CANCELLED", "JOB_STATUS_RUNNING", ""] {
+            assert!(check_job_status(s).is_err(), "{s}");
+        }
+    }
+
+    #[test]
+    fn the_report_marker_is_not_a_literal_in_the_script() {
+        // A console that echoes the command must not produce a line that parses as a report line.
+        assert!(!guest_script(&config(), &BOTH).contains("LIVE|"));
     }
 }
