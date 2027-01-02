@@ -78,6 +78,8 @@ struct Script {
     hold_stream: bool,
     /// The submit answer comes this late.
     submit_delay: Duration,
+    /// The cancel answer comes this late.
+    cancel_delay: Duration,
 }
 
 impl Default for Script {
@@ -89,6 +91,7 @@ impl Default for Script {
             stream_url: None,
             hold_stream: false,
             submit_delay: Duration::ZERO,
+            cancel_delay: Duration::ZERO,
         }
     }
 }
@@ -136,7 +139,7 @@ fn jobs(script: Script) -> (Handler, Arc<AtomicBool>) {
             ),
             ("POST", "/v1/jobs/job-1/cancel") => {
                 flag.store(true, Ordering::SeqCst);
-                Canned::json("200 OK", r#"{"job_id":"job-1","state":"cancelled"}"#)
+                Canned::json("200 OK", r#"{"job_id":"job-1","state":"cancelled"}"#).after(script.cancel_delay)
             }
             ("POST", "/v1/jobs/job-denied/cancel") => Canned::json("403 Forbidden", r#"{"code":"forbidden"}"#),
             ("GET", "/v1/jobs/job-down") => Canned::json("503 Service Unavailable", r#"{"code":"unavailable"}"#),
@@ -357,8 +360,108 @@ fn finish(mut child: std::process::Child) -> Result<std::process::ExitStatus> {
 }
 
 fn interrupt(child: &std::process::Child) -> Result<()> {
-    let sent = Command::new("kill").args(["-INT", &child.id().to_string()]).status()?;
-    anyhow::ensure!(sent.success(), "kill -INT failed");
+    signal(child, "INT")
+}
+
+fn signal(child: &std::process::Child, name: &str) -> Result<()> {
+    let sent = Command::new("kill")
+        .args([&format!("-{name}"), &child.id().to_string()])
+        .status()?;
+    anyhow::ensure!(sent.success(), "kill -{name} failed");
+    Ok(())
+}
+
+/// The exit status, or an error when the client is still running after `limit` (it is killed then).
+fn exit_within(mut child: std::process::Child, limit: Duration) -> Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            anyhow::bail!("the client was still running {limit:?} after the second signal");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The second signal while a request is in flight ends the command at once, well before the stalled answer, with
+/// the signal's code and one line saying the job may exist.
+fn double_signal(rig: &Rig, args: &[&str], first: &str, second: &str, await_line: &str) -> Result<(i32, String)> {
+    let mut child = rig.cmd(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    wait_for(rig, await_line)?;
+    signal(&child, first)?;
+    std::thread::sleep(Duration::from_millis(300));
+    signal(&child, second)?;
+    let mut stderr = child.stderr.take().context("stderr")?;
+    let status = exit_within(child, Duration::from_secs(8))?;
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut err)?;
+    Ok((status.code().context("no exit code")?, err))
+}
+
+/// A second Ctrl-C while `submit --wait` still waits for the job id leaves at once: the job id is unknown.
+#[test]
+fn a_second_interrupt_during_the_submit_request_exits_at_once() -> Result<()> {
+    let rig = make_rig(Script {
+        submit_delay: Duration::from_secs(20),
+        ..Script::default()
+    })?;
+    let (code, err) = double_signal(
+        &rig,
+        &[&SUBMIT[..], &["--wait"]].concat(),
+        "INT",
+        "INT",
+        "POST /v1/jobs",
+    )?;
+    assert_eq!(code, 130, "{err}");
+    assert!(err.contains("job id is not known"), "{err}");
+    Ok(())
+}
+
+/// SIGTERM as the second signal exits `143`.
+#[test]
+fn a_second_sigterm_during_the_submit_request_exits_143() -> Result<()> {
+    let rig = make_rig(Script {
+        submit_delay: Duration::from_secs(20),
+        ..Script::default()
+    })?;
+    let (code, err) = double_signal(
+        &rig,
+        &[&SUBMIT[..], &["--wait"]].concat(),
+        "INT",
+        "TERM",
+        "POST /v1/jobs",
+    )?;
+    assert_eq!(code, 143, "{err}");
+    Ok(())
+}
+
+/// A second Ctrl-C while the cancel call is in flight leaves at once and names the job, which may still run.
+#[test]
+fn a_second_interrupt_during_the_cancel_call_exits_at_once() -> Result<()> {
+    let rig = make_rig(Script {
+        polls: usize::MAX,
+        cancel_delay: Duration::from_secs(20),
+        ..Script::default()
+    })?;
+    let mut child = rig
+        .cmd(&[&SUBMIT[..], &["--wait"]].concat())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    wait_for(&rig, "GET /v1/jobs/job-1")?;
+    interrupt(&child)?;
+    wait_for(&rig, "POST /v1/jobs/job-1/cancel")?;
+    std::thread::sleep(Duration::from_millis(300));
+    interrupt(&child)?;
+    let mut stderr = child.stderr.take().context("stderr")?;
+    let status = exit_within(child, Duration::from_secs(8))?;
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut err)?;
+    assert_eq!(status.code(), Some(130), "{err}");
+    assert!(err.contains("job-1") && err.contains("may still be running"), "{err}");
     Ok(())
 }
 
