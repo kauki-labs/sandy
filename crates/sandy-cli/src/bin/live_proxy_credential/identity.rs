@@ -67,7 +67,8 @@ pub(crate) fn now_unix() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Load a chain and key from PEM and check the leaf is not expired. Errors name a class, never bytes.
+/// Load a chain and key from PEM and read the leaf's `notAfter`; expiry is not checked here (the `expired` case needs
+/// an expired leaf to reach the broker). Errors name a class, never bytes.
 pub(crate) fn load_pem(cert: &[u8], key: &[u8]) -> Result<(TlsIdentity, i64), String> {
     let tls = TlsIdentity::from_pem(cert, key).map_err(|_| "the certificate or key was refused".to_owned())?;
     let not_after = tls
@@ -83,6 +84,7 @@ impl SharedIdentity {
     }
 
     /// True when this run created the directory.
+    #[cfg(test)]
     pub(crate) fn owned(&self) -> bool {
         self.owned.is_some()
     }
@@ -112,6 +114,8 @@ impl SharedIdentity {
             .prefix("sandy-live-identity-")
             .tempdir_in(parent)
             .map_err(|e| format!("could not create the identity directory ({})", e.kind()))?;
+        // Registered before any key byte is written, so a second interrupt from here on removes it.
+        sup.set_identity_dir(Some(dir.path().to_owned()));
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("could not restrict the identity directory ({})", e.kind()))?;
         write_private(&dir.path().join("cert.pem"), issued.cert.as_bytes())?;

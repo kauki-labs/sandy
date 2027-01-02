@@ -566,8 +566,14 @@ pub(crate) fn revocation(io: &RevocationIo<'_>) -> Verdict {
 }
 
 /// Both identities must outlive the scenario by a margin, or an expiry would look like a revocation.
+///
+/// The scenario can take two poll windows, both hooks at their limit, the CLI call at its request deadline and the
+/// probes in between; the certificate must outlive all of it with a margin.
 pub(crate) fn outlives(not_after: i64, wait: Duration) -> bool {
-    not_after - now_unix() > i64::try_from(wait.as_secs().saturating_mul(2)).unwrap_or(i64::MAX) + 120
+    let hooks = 2 * crate::HOOK_TIMEOUT.as_secs();
+    let cli_and_probes = 60;
+    let need = wait.as_secs().saturating_mul(2) + hooks + cli_and_probes + 120;
+    not_after - now_unix() > i64::try_from(need).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

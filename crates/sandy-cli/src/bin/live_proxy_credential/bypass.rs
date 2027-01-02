@@ -27,7 +27,7 @@ j(){ curl -so $n -w %{http_connect} -m10 -p -x http://127.0.0.1:3128 http://$1/;
 t(){ curl --noproxy "*" -so $n -w %{http_code} -m5 "$1";echo ":$?";}
 l=$(ls @SYS@/class/net 2>$n)||l=lsfail;i=$(echo "$l"|grep -vx lo|tr "\n" ,);[ -e @SYS@/class/net/lo ]||i=nolo
 g=$(grep -cE "^[^[:space:]]+[[:space:]]+00000000[[:space:]]" @PROC@/net/route 2>$n)
-v=off;[ -e @PROC@/net/ipv6_route ]&&v=$(grep -E "^0{32} 00 " @PROC@/net/ipv6_route|grep -cv " lo$")
+v=off;[ -e @PROC@/net/ipv6_route ]&&{ v=x;w=$(cat @PROC@/net/ipv6_route 2>$n)&&v=$(echo "$w"|grep -E "^0{32} 00 "|grep -cv " lo$");}
 a=$(t https://1.1.1.1/);b=$(t "https://[2606:4700:4700::1111]/")
 q=$(curl -s -m10 -w " %{http_code}" "http://127.0.0.1:3129/forge/git/${R%/*}/sandy-live-none/info/refs?service=git-upload-pack")
 e=f;case $q in *"not a target"*)e=t;;esac

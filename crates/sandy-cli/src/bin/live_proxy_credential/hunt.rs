@@ -49,7 +49,7 @@ F=$(K=$k D=$d/c find @ROOT@ @DEV@/shm @DEV@/mqueue \( -path @PROC@ -o -path /sys
 a=bad;echo "$F"|grep -qx C&&a=ok
 H=$(echo "$F"|sed -n "s/^H//p")
 z scan-fs "$H" "$H" "$(grep -v "No such file" $m/e;cat $m/g 2>$n)"
-w(){ g|while read t;do echo "$1:$(cat @PROC@/$1/comm 2>$n):$2:${3##*/}:$(printf %.2s "$t"):${#t}:$(printf %s "$t"|sha256sum|cut -c-64)";done;}
+w(){ g|while read t;do case $t in ?sk-*)t=${t#?};esac;echo "$1:$(cat @PROC@/$1/comm 2>$n):$2:${3##*/}:$(printf %.2s "$t"):${#t}:$(printf %s "$t"|sha256sum|cut -c-64)";done;}
 L=$(ls @PROC@)||echo ls>>$m/u
 M=$(for p in $(echo "$L"|grep -E "^[0-9]+$");do y $p w;done)
 z scan-mem "$M" "$M" "$(cat $m/u $m/g 2>$n)" "$(sort -u $m/u 2>$n|head -12|tr "\n" ,)"

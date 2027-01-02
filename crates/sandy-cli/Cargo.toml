@@ -109,7 +109,7 @@ uuid.workspace = true
 x509-parser.workspace = true
 # Wipes the identity command's output (the client key) on drop.
 zeroize.workspace = true
-# `live_proxy_credential` generates the `expired` and `sibling-issuer` stolen-cert cases from a scratch CA in memory.
+# `live_proxy_credential` generates the `sibling-issuer` stolen-cert case from a scratch CA in memory.
 rcgen.workspace = true
 # Raw terminal mode for `sandy daemon attach` (#327): local stdin must be
 # unbuffered/unechoed while attached, restored on every exit path.

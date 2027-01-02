@@ -19,8 +19,9 @@
 //! - `refusal`: the job opens a CONNECT tunnel to `example.com`, a host outside the profile's egress preset; the proxy
 //!   must answer 403.
 //! - `revocation` (`adversarial.rs`): the operator's hooks remove and restore a dedicated test operator's broker
-//!   record; the test operator must be refused while the shared identity is accepted, and the next CLI call must exit
-//!   band 2. Without the hooks it is skipped. The running-job half is a skipped sub-check (see `adversarial.rs`).
+//!   record; the test operator must be refused while the shared identity is accepted, and the next CLI call must fail
+//!   in band 2 or 3 with the refusal identified as the broker rejecting the client certificate. Without the hooks it is
+//!   skipped. The running-job half is a skipped sub-check (see `adversarial.rs`).
 //! - `guest-hunt` (`hunt.rs`): after a forge and an LLM call, the guest scans files, process memory and its console for
 //!   any token shape, with canaries that each scan must find.
 //! - `stolen-cert` (`adversarial.rs`): operator-supplied certificates that must be refused are refused, and the shared
@@ -91,6 +92,7 @@ mod runner;
 use std::{
     collections::BTreeMap,
     fmt,
+    io::Write as _,
     path::Path,
     process::{Command, ExitCode},
     sync::Arc,
@@ -1022,7 +1024,10 @@ impl Suite<'_> {
     fn run(&self, scenario: Scenario) -> Verdict {
         match scenario {
             Scenario::CloneLlm | Scenario::Refusal | Scenario::GuestHunt | Scenario::Bypass => {
-                run_guest(self.config, scenario, self.sup)
+                match guest_identity_left(self.config, identity::now_unix(), self.shared.not_after) {
+                    Ok(()) => run_guest(self.config, scenario, self.sup),
+                    Err(e) => Verdict::Fail(e),
+                }
             }
             Scenario::StolenCert => self.stolen_cert(),
             Scenario::Revocation => self.revocation(),
@@ -1200,13 +1205,22 @@ fn parse_pki_probe(stdout: &str, cases: &[adversarial::Case]) -> Result<Vec<(adv
 const PKI_PROBE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Whether the shared identity outlives one more guest job's wait; checked before each submit, because with
-/// `SANDY_LIVE_PARALLEL` below the number of guest scenarios the jobs run in waves (stub).
-fn guest_identity_left(_config: &Config, _now: i64, _not_after: i64) -> Result<(), String> {
-    Ok(())
+/// `SANDY_LIVE_PARALLEL` below the number of guest scenarios the jobs run in waves.
+fn guest_identity_left(config: &Config, now: i64, not_after: i64) -> Result<(), String> {
+    let need = i64::from(config.timeout_secs) + WAIT_SLACK_SECS.cast_signed() + 60;
+    if not_after - now >= need {
+        Ok(())
+    } else {
+        Err(format!(
+            "not submitted: the operator identity is too close to expiry ({} s left, one job may take {need} s); log \
+             in again",
+            not_after - now
+        ))
+    }
 }
 
 /// How long a hook may run.
-const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const HOOK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Run an operator hook (split without a shell; its output is discarded, never echoed).
 fn run_hook(sup: &Supervisor, line: &str, when: runner::AfterInterrupt) -> Result<(), String> {
@@ -1223,7 +1237,8 @@ fn run_hook(sup: &Supervisor, line: &str, when: runner::AfterInterrupt) -> Resul
     }
 }
 
-/// The least lifetime the shared identity must have left at the start: the longest job wait plus margin.
+/// The least lifetime the shared identity must have left at the start: the longest job wait plus margin. It covers
+/// one job only; each guest job checks again before it is submitted (`guest_identity_left`).
 fn min_identity_secs(config: &Config) -> i64 {
     i64::from(config.timeout_secs) + WAIT_SLACK_SECS.cast_signed() + 2 * config.revoke_wait_secs.cast_signed() + 300
 }
@@ -1255,7 +1270,10 @@ fn run(config: &Config, scenarios: &[Scenario], shared: &SharedIdentity, sup: &S
         }
     }));
     let count = |f: fn(&Verdict) -> bool| outcomes.iter().filter(|o| f(&o.verdict)).count();
-    println!(
+    // Best-effort writes: a closed stdout must not lose the exit code.
+    let mut out = std::io::stdout();
+    let _ = writeln!(
+        out,
         "summary: {} passed, {} failed, {} skipped in {:.1} s",
         count(|v| matches!(v, Verdict::Pass(_))),
         count(|v| matches!(v, Verdict::Fail(_))),
@@ -1263,7 +1281,8 @@ fn run(config: &Config, scenarios: &[Scenario], shared: &SharedIdentity, sup: &S
         started.elapsed().as_secs_f64()
     );
     for o in &outcomes {
-        println!(
+        let _ = writeln!(
+            out,
             "  {:<12} {:>7.1} s  {}",
             o.scenario.name(),
             o.elapsed.as_secs_f64(),
@@ -1318,9 +1337,6 @@ fn main() -> ExitCode {
         }
         Err(e) => return usage_error(&format!("the operator identity could not be loaded: {e}")),
     };
-    if shared.owned() {
-        sup.set_identity_dir(Some(shared.path().to_owned()));
-    }
     let left = shared.not_after - identity::now_unix();
     if left < min_identity_secs(&config) {
         return usage_error(&format!(
@@ -1332,8 +1348,9 @@ fn main() -> ExitCode {
         println!("revocation will run the revoke hook: if this run is killed, run SANDY_LIVE_RESTORE_CMD by hand");
     }
     let code = run(&config, &scenarios, &shared, &sup);
-    sup.set_identity_dir(None);
+    // Removed first, unregistered after: a second interrupt in between removes a directory that is already gone.
     drop(shared);
+    sup.set_identity_dir(None);
     code
 }
 

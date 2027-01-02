@@ -7,7 +7,7 @@
 
 use std::{
     collections::BTreeMap,
-    io,
+    io::{self, Read as _, Write as _},
     os::unix::process::CommandExt as _,
     path::PathBuf,
     process::{Child, Command, ExitStatus, Output, Stdio},
@@ -123,7 +123,8 @@ pub(crate) fn run_concurrent(
                         verdict,
                         elapsed: started.elapsed(),
                     };
-                    println!("{}", outcome.line());
+                    // Best effort: a closed stdout must not turn a finished scenario into a panic.
+                    let _ = writeln!(io::stdout(), "{}", outcome.line());
                     outcome
                 })
             })
@@ -253,16 +254,13 @@ impl Supervisor {
         self.on_signal_to(code, &mut io::stderr());
     }
 
-    /// [`Self::on_signal`] with its messages to `out` (stub: not yet used).
-    pub(crate) fn on_signal_to(&self, code: i32, _out: &mut dyn io::Write) {
+    /// [`Self::on_signal`] with its messages to `out`. Children are signalled first and the writes are best effort: a
+    /// closed terminal must not stop the cancellation (`eprintln!` panics on a failed write).
+    pub(crate) fn on_signal_to(&self, code: i32, out: &mut dyn io::Write) {
         if self.interrupted.swap(true, Ordering::SeqCst) {
             if let Some(dir) = self.identity_dir.lock().unwrap_or_else(PoisonError::into_inner).take() {
                 let _ = std::fs::remove_dir_all(dir);
             }
-            eprintln!(
-                "live_proxy_credential: second interrupt; exiting without waiting for the jobs to cancel (if \
-                 revocation was running, run SANDY_LIVE_RESTORE_CMD by hand)"
-            );
             for (pid, _) in self
                 .pids
                 .lock()
@@ -274,9 +272,13 @@ impl Supervisor {
                     let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
                 }
             }
+            let _ = writeln!(
+                out,
+                "live_proxy_credential: second interrupt; exiting without waiting for the jobs to cancel (if \
+                 revocation was running, run SANDY_LIVE_RESTORE_CMD by hand)"
+            );
             std::process::exit(code);
         }
-        eprintln!("live_proxy_credential: interrupted; cancelling the running jobs");
         let pids = self.pids.lock().unwrap_or_else(PoisonError::into_inner);
         for (pid, (_, target)) in pids.iter().filter(|(_, (when, _))| *when == AfterInterrupt::Refuse) {
             if *target == Target::Group {
@@ -287,6 +289,8 @@ impl Supervisor {
                 let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
             }
         }
+        drop(pids);
+        let _ = writeln!(out, "live_proxy_credential: interrupted; cancelling the running jobs");
     }
 
     /// Start `command` in its own process group, registered for the interrupt.
@@ -305,8 +309,10 @@ impl Supervisor {
     }
 
     /// Run `command` to completion and collect its stdout; its stderr goes to the terminal (a login prompt).
-    pub(crate) fn output_to_terminal(&self, command: &mut Command, _timeout: Duration) -> io::Result<Option<Output>> {
-        let child = self.spawn(
+    /// `None` when it did not exit within `timeout`. Whatever is left of its process group is ended once it exits or
+    /// times out, before the output is collected, so a helper holding stdout cannot block the wait.
+    pub(crate) fn output_to_terminal(&self, command: &mut Command, timeout: Duration) -> io::Result<Option<Output>> {
+        let mut child = self.spawn(
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -315,10 +321,37 @@ impl Supervisor {
             Target::Group,
         )?;
         let pid = child.id();
-        let out = child.wait_with_output();
+        let mut stdout = child.stdout.take();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(s) = stdout.as_mut() {
+                let _ = s.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) if Instant::now() >= deadline => break Ok(None),
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => break Err(e),
+            }
+        };
         reap_group(pid);
+        if matches!(status, Ok(None)) {
+            let _ = child.wait();
+        }
         self.release(pid);
-        out.map(Some)
+        let stdout = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+        status.map(|s| {
+            s.map(|status| Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            })
+        })
     }
 
     /// Run `command` to completion and collect its output.
@@ -585,6 +618,7 @@ mod tests {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
                 Err(io::Error::from(io::ErrorKind::BrokenPipe))
             }
+
             fn flush(&mut self) -> io::Result<()> {
                 Err(io::Error::from(io::ErrorKind::BrokenPipe))
             }
